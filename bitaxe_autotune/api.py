@@ -46,6 +46,16 @@ class AxeOSClient:
                 with urllib.request.urlopen(req, timeout=self.timeout) as resp:
                     body = resp.read().decode("utf-8", "replace")
                     return json.loads(body) if body.strip() else {}
+            except urllib.error.HTTPError as err:
+                # auth/config errors will not fix themselves with a retry
+                if err.code in (401, 403):
+                    logger.warning("%s %s: HTTP %d, check the AxeOS "
+                                   "password for %s", method, path, err.code,
+                                   self.base)
+                    return None
+                last_err = err
+                if attempt < self.retries - 1:
+                    time.sleep(self.retry_sleep)
             except (urllib.error.URLError, OSError, ValueError) as err:
                 last_err = err
                 if attempt < self.retries - 1:

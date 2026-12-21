@@ -124,6 +124,36 @@ def load_config(path):
         if entry["thermal"]["target_temp"] >= lim["max_temp"]:
             raise ValueError(f"miners[{i}]: thermal.target_temp must be "
                              "< limits.max_temp")
+        tun = entry["tuning"]
+        # guard against configs that would make the daemon misbehave:
+        # a 0 sample interval = busy loop hammering the API, a 0 gh_per_mhz
+        # = ZeroDivisionError in the wizard, 1 hang read = restart on every
+        # single sample
+        if tun["sample_interval_s"] <= 0:
+            raise ValueError(f"miners[{i}]: tuning.sample_interval_s must "
+                             "be > 0")
+        if tun["gh_per_mhz"] <= 0:
+            raise ValueError(f"miners[{i}]: tuning.gh_per_mhz must be > 0")
+        if tun["stability_ratio"] <= 0:
+            raise ValueError(f"miners[{i}]: tuning.stability_ratio must be "
+                             "> 0")
+        if int(tun["hang_identical_reads"]) < 2:
+            raise ValueError(f"miners[{i}]: tuning.hang_identical_reads must "
+                             "be >= 2")
+        if tun["freq_step"] <= 0 or tun["volt_step"] <= 0:
+            raise ValueError(f"miners[{i}]: freq_step and volt_step must "
+                             "be > 0")
+        cw = entry["corewatch"]
+        if int(cw["num_cores"]) < 1:
+            raise ValueError(f"miners[{i}]: corewatch.num_cores must be >= 1")
+        if cw["window_s"] <= 0:
+            raise ValueError(f"miners[{i}]: corewatch.window_s must be > 0")
+        if int(cw["min_silent_run"]) < 1:
+            raise ValueError(f"miners[{i}]: corewatch.min_silent_run must be "
+                             ">= 1")
+        if int(cw["max_backoffs"]) < 0:
+            raise ValueError(f"miners[{i}]: corewatch.max_backoffs must be "
+                             ">= 0")
         cfg["miners"].append(entry)
 
     logger.info("Config loaded: %d miner(s): %s",

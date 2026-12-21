@@ -67,6 +67,7 @@ class MinerTuner(threading.Thread):
         self.volt = float(miner_cfg["start"]["coreVoltage"])
         self._api_failures = 0
         self._hashrate_hist = deque(maxlen=int(self.tuning["hang_identical_reads"]))
+        self._ever_positive_hashrate = False
         self._last_climb = 0.0
         self._backoffs = 0
         self._ceiling_backoffs = 0
@@ -161,15 +162,31 @@ class MinerTuner(threading.Thread):
         return False
 
     def _check_hang(self, info):
-        hashrate = pick_hashrate(info)
-        if hashrate is None:
+        # raw value including 0: a miner whose API still answers but whose
+        # hashrate is stuck at 0 GH/s is hung too (pick_hashrate ignores 0,
+        # so handle the zero case explicitly here)
+        raw = None
+        for key in ("hashRate1m", "hashRate", "hashRate10m"):
+            value = info.get(key)
+            if isinstance(value, (int, float)) and value >= 0:
+                raw = float(value)
+                break
+        if raw is None:
             return False
-        self._hashrate_hist.append(round(hashrate, 2))
+        if raw > 0:
+            self._ever_positive_hashrate = True
+        self._hashrate_hist.append(round(raw, 2))
         hist = list(self._hashrate_hist)
+        # a frozen 0 is only conclusive if this miner was seen hashing
+        # before (otherwise a booting miner would be restarted in a loop)
+        frozen_zero = hist[0] == 0 and self._ever_positive_hashrate
         if (len(hist) == int(self.tuning["hang_identical_reads"])
-                and len(set(hist)) == 1 and hist[0] > 0
+                and len(set(hist)) == 1 and (hist[0] > 0 or frozen_zero)
                 and self.tuning.get("hang_restart_enabled", True)):
             self._hashrate_hist.clear()
+            # require seeing hashrate > 0 again before another zero-hang
+            # can fire (avoids a restart loop while the miner reboots)
+            self._ever_positive_hashrate = False
             self.alerter.alert(self.cfg["name"], "hang",
                                f"hashrate frozen at {hist[0]} GH/s, "
                                f"restarting miner", level="WARN")
@@ -349,6 +366,8 @@ class MinerTuner(threading.Thread):
             self.stream.start()
 
         if self.global_cfg.get("restore_on_start") and self._restore_snapshot():
+            # baseline voltage follows the restored value, not the config
+            self._base_volt = self.volt
             self._apply("restored snapshot")
         else:
             # adopt the miner's current settings as baseline (do not fight
@@ -361,10 +380,11 @@ class MinerTuner(threading.Thread):
             # baseline voltage: speculative "support" bumps are reverted to
             # this value whenever a core-related backoff fires
             self._base_volt = self.volt
-            if self.cfg["mode"] == "hold":
-                self.freq = float(self.cfg["start"]["frequency"])
-                self.volt = float(self.cfg["start"]["coreVoltage"])
-                self._apply("hold mode baseline")
+        if self.cfg["mode"] == "hold":
+            self.freq = float(self.cfg["start"]["frequency"])
+            self.volt = float(self.cfg["start"]["coreVoltage"])
+            self._base_volt = self.volt
+            self._apply("hold mode baseline")
 
         sample_s = float(self.tuning.get("sample_interval_s", 15))
         self._state = "running"
@@ -372,10 +392,12 @@ class MinerTuner(threading.Thread):
             info = self.api.get_info()
             if info is None:
                 self._api_failures += 1
-                if self._api_failures == 10:
+                # every 10 consecutive failures (the alerter throttles the
+                # repetition, so this stays quiet but keeps reminding)
+                if self._api_failures % 10 == 0:
                     self.alerter.alert(self.cfg["name"], "unreachable",
-                                       "API unreachable (10 consecutive "
-                                       "failures)")
+                                       f"API unreachable ({self._api_failures} "
+                                       "consecutive failures)")
             else:
                 self._api_failures = 0
                 acted = self._check_hang(info)

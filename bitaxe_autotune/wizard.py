@@ -65,6 +65,10 @@ def scan(cidr, port=80, timeout=PROBE_TIMEOUT, workers=SCAN_WORKERS,
          on_found=None):
     """Scan a CIDR for Bitaxes. Returns a sorted list of (ip, info)."""
     network = ipaddress.ip_network(cidr, strict=False)
+    if network.num_addresses > 65536:  # /16 max: a /8 would exhaust memory
+        raise ValueError(f"CIDR {cidr} is too large to scan "
+                         f"({network.num_addresses} addresses); "
+                         "use a /16 or smaller")
     hosts = [str(h) for h in network.hosts()]
     found = []
     with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:

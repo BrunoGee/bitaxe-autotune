@@ -41,8 +41,12 @@ class Alerter:
             return
         self._last_alert.setdefault(miner_name, {})[code] = now
 
-        logger.log(logging.ERROR if level == "ALERT" else logging.WARNING,
-                   "[%s] %s: %s", miner_name, code, message)
+        levelno = {"INFO": logging.INFO,
+                   "WARN": logging.WARNING, "WARNING": logging.WARNING,
+                   "ALERT": logging.ERROR, "ERROR": logging.ERROR,
+                   "CRITICAL": logging.CRITICAL}.get(str(level).upper(),
+                                                     logging.WARNING)
+        logger.log(levelno, "[%s] %s: %s", miner_name, code, message)
 
         payload = {
             "miner": miner_name,

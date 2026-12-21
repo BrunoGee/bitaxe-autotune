@@ -1,11 +1,16 @@
 """Unit tests for CoreWatcher, including the real-world case cores 32-95."""
 
+import time
 import unittest
 
 from bitaxe_autotune.corewatcher import CoreWatcher
 
 
-def feed(watcher, cores, ts=1000.0, dt=0.01):
+def feed(watcher, cores, ts=None, dt=0.01):
+    # default: base timestamps on the real monotonic clock so the events
+    # are always inside the sliding window, whatever the machine uptime
+    if ts is None:
+        ts = time.monotonic()
     for i, core in enumerate(cores):
         watcher.add(core, timestamp=ts + i * dt)
 

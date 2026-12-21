@@ -11,6 +11,7 @@ lazy and failure is non-fatal: without the library, core watching is simply
 disabled while tuning keeps running.
 """
 
+import base64
 import logging
 import re
 import threading
@@ -48,11 +49,18 @@ class LogStream(threading.Thread):
                 "for %s (pip install websocket-client)", self.ip)
             return
 
+        headers = []
+        if self.password:
+            # same Basic auth as the HTTP API: empty user, password as-is
+            token = base64.b64encode(f":{self.password}".encode()).decode()
+            headers.append(f"Authorization: Basic {token}")
+
         while not self._halt.is_set():
             try:
                 url = f"ws://{self.ip}/api/ws"
                 ws = websocket.WebSocketApp(
                     url,
+                    header=headers,
                     on_open=lambda w: self._on_open(),
                     on_message=self._on_message,
                     on_error=lambda w, err: logger.debug(
@@ -72,6 +80,10 @@ class LogStream(threading.Thread):
 
     def _on_message(self, _ws, message):
         if not self.on_result:
+            return
+        if isinstance(message, bytes):  # binary frame: decode defensively
+            message = message.decode("utf-8", "replace")
+        if not isinstance(message, str):
             return
         for match in RESULT_RE.finditer(message):
             try:

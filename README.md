@@ -36,7 +36,7 @@ you if the cores do not come back.
     adapts by itself to seasons and ambient temperature)
   - `hold`: fixed settings, watchdogs only
 - **Watchdogs** (always on): chip/VR temperature ceilings, power cap, 5V
-  input rail, frozen hashrate (restart)
+  input rail, frozen hashrate (restart, including a frozen **0 GH/s**)
 - **Silent-core detection** over the WebSocket log stream, with automatic
   frequency backoff (3 attempts) then alert; backoff budget rebuilds once
   the core window is conclusively clean
@@ -158,11 +158,15 @@ DEGRADED / OK / INCONCLUSIVE verdict.
 ## Tests
 
 ```bash
-python3 -m unittest discover -s tests
+python3 -m unittest discover -s tests        # unit tests (35)
+python3 tools/sim_e2e.py                    # end-to-end simulation
 ```
 
-Covers the core watcher (including a real-world 64-silent-core case) and the
-thermal-mode decisions.
+Unit tests cover the core watcher (including a real-world 64-silent-core
+case), the thermal-mode decisions, hang detection (frozen hashrate, frozen
+0 GH/s) and config validation. `tools/sim_e2e.py` runs a real `MinerTuner`
+thread against a fake AxeOS HTTP server: overtemp backoff, climb on cooldown,
+restart on frozen hashrate, status file.
 
 ## Credits & license
 
