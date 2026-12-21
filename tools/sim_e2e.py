@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """End-to-end simulation: fake AxeOS server + real MinerTuner thread.
 
-Scenario: the miner reports 70 C (above the 66 C ceiling) at 600 MHz.
-Expected: the tuner adopts the current settings, then backs the frequency
-off every cycle (PATCH calls with decreasing frequency) and emits throttled
-overtemp alerts. Then the temp drops to 50 C and mode=climb should raise
-the frequency again. Later phases cover the soft margin at 64 C and the
-safe preset applied on a clean shutdown.
+The eleven phases cover overtemp backoff, climbing after cooldown, frozen
+hashrate restart, status output, invalid-sensor fail-safe, --no-apply,
+soft temperature and input-rail margins, safe preset on clean shutdown, a
+validated envelope rejecting 900/1210 both at startup and after an
+external change, and measured J/TH optimization with restore after rejection.
+The fake server tracks PATCHes so the envelope test models a real external
+tool reapplying the forbidden pair.
 
 Run: python3 tools/sim_e2e.py
 """
@@ -26,7 +27,9 @@ from bitaxe_autotune.config import load_config
 from bitaxe_autotune.tuner import MinerTuner
 
 STATE = {"temp": 70.0, "hashRate": 1200.0, "patches": [], "restarts": 0,
-         "gets": 0, "vary": True}
+         "gets": 0, "vary": True, "frequency": 600, "coreVoltage": 1160,
+         "voltage": 5020, "track_patches": False,
+         "efficiency_model": False}
 
 
 class FakeAxeOS(BaseHTTPRequestHandler):
@@ -44,15 +47,26 @@ class FakeAxeOS(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path == "/api/system/info":
             STATE["gets"] += 1
-            # real miners fluctuate; only freeze the hashrate on demand
-            hr = STATE["hashRate"]
-            if STATE["vary"]:
-                hr = hr + (STATE["gets"] % 5) * 0.37
+            # Real miners fluctuate; only freeze the hashrate on demand.
+            # The efficiency phase uses a deterministic synthetic model so
+            # the expected local-search transitions are reproducible.
+            if STATE["efficiency_model"]:
+                frequency = STATE["frequency"]
+                core_voltage = STATE["coreVoltage"]
+                hr = frequency * 2.06
+                power = (5 + frequency * 0.01
+                         + (core_voltage - 1150) * 0.02)
+            else:
+                hr = STATE["hashRate"]
+                power = 15.0
+                if STATE["vary"]:
+                    hr = hr + (STATE["gets"] % 5) * 0.37
             self._json({
                 "asicModel": "BM1370", "version": "2.15.4",
-                "frequency": 600, "coreVoltage": 1160,
+                "frequency": STATE["frequency"],
+                "coreVoltage": STATE["coreVoltage"],
                 "hashRate": hr, "temp": STATE["temp"],
-                "vrTemp": 55, "power": 15.0, "voltage": 5020,
+                "vrTemp": 55, "power": power, "voltage": STATE["voltage"],
                 "bestDiff": "1.2T", "sharesAccepted": 100,
                 "sharesRejected": 0,
             })
@@ -64,6 +78,9 @@ class FakeAxeOS(BaseHTTPRequestHandler):
             length = int(self.headers.get("Content-Length", 0))
             body = json.loads(self.rfile.read(length) or b"{}")
             STATE["patches"].append(body)
+            if STATE["track_patches"]:
+                STATE["frequency"] = body["frequency"]
+                STATE["coreVoltage"] = body["coreVoltage"]
             self._json({"success": True})
         else:
             self._json({}, 404)
@@ -226,6 +243,159 @@ def main():
         assert safe_patches[-1]["coreVoltage"] == 1150, safe_patches
         print("phase 8 OK: clean shutdown applied safe preset last",
               safe_patches[-1])
+
+        # phase 9: a validated envelope rejects 900/1210 both at startup and
+        # when an external tool applies it again while the daemon is running.
+        validated_raw = json.loads(json.dumps(cfg_raw))
+        validated_raw["status_dir"] = tempfile.mkdtemp()
+        validated_raw["snapshot_dir"] = tempfile.mkdtemp()
+        validated_raw["miners"][0]["limits"]["max_frequency"] = 900
+        validated_raw["miners"][0]["limits"]["max_core_voltage"] = 1300
+        validated_raw["miners"][0]["tuning"]["climb_interval_s"] = 60
+        validated_raw["miners"][0]["validated"] = {
+            "max_frequency": 875,
+            "min_core_voltage": 1150,
+            "max_core_voltage": 1210,
+        }
+        validated_raw["miners"][0]["safe"] = {
+            "frequency": 525, "coreVoltage": 1150,
+            "on_exit": False, "on_unreachable": False,
+            "unreachable_after_s": 300,
+        }
+        with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as fh:
+            json.dump(validated_raw, fh)
+            validated_path = fh.name
+        try:
+            validated_cfg = load_config(validated_path)
+        finally:
+            os.unlink(validated_path)
+        STATE.update({"temp": 50.0, "hashRate": 2000.0, "vary": True,
+                      "frequency": 900, "coreVoltage": 1210,
+                      "voltage": 5020, "track_patches": True})
+        before = len(STATE["patches"])
+        validated_tuner = MinerTuner(
+            validated_cfg["miners"][0], validated_cfg["global"],
+            Alerter(validated_cfg["global"]["status_dir"]))
+        running_tuners.append(validated_tuner)
+        validated_tuner.start()
+        time.sleep(0.8)
+        STATE["frequency"] = 900       # external benchmark/tool changes it
+        STATE["coreVoltage"] = 1210
+        time.sleep(0.6)
+        validated_tuner.stop()
+        validated_tuner.join(timeout=5)
+        assert not validated_tuner.is_alive(), "validated tuner did not stop"
+        validated_patches = STATE["patches"][before:]
+        assert len(validated_patches) >= 2, validated_patches
+        for patch in (validated_patches[0], validated_patches[-1]):
+            assert patch["frequency"] == 525, validated_patches
+            assert patch["coreVoltage"] == 1150, validated_patches
+        print("phase 9 OK: validated envelope rejected 900/1210 at startup "
+              "and after an external change")
+
+        # phase 10: 4.85 V is above the 4.80 V hard minimum but inside the
+        # configured 0.10 V soft margin -> gradual frequency backoff.
+        rail_raw = json.loads(json.dumps(cfg_raw))
+        rail_raw["status_dir"] = tempfile.mkdtemp()
+        rail_raw["snapshot_dir"] = tempfile.mkdtemp()
+        rail_raw["miners"][0]["limits"]["max_frequency"] = 600
+        rail_raw["miners"][0]["limits"]["input_margin_v"] = 0.1
+        rail_raw["miners"][0]["tuning"]["climb_interval_s"] = 60
+        with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as fh:
+            json.dump(rail_raw, fh)
+            rail_path = fh.name
+        try:
+            rail_cfg = load_config(rail_path)
+        finally:
+            os.unlink(rail_path)
+        STATE.update({"temp": 50.0, "hashRate": 2000.0, "vary": True,
+                      "frequency": 600, "coreVoltage": 1160,
+                      "voltage": 4850, "track_patches": True})
+        before = len(STATE["patches"])
+        rail_tuner = MinerTuner(
+            rail_cfg["miners"][0], rail_cfg["global"],
+            Alerter(rail_cfg["global"]["status_dir"]))
+        running_tuners.append(rail_tuner)
+        rail_tuner.start()
+        time.sleep(1.4)
+        rail_tuner.stop()
+        rail_tuner.join(timeout=5)
+        assert not rail_tuner.is_alive(), "rail tuner did not stop"
+        rail_patches = STATE["patches"][before:]
+        rail_freqs = [p["frequency"] for p in rail_patches]
+        assert rail_freqs and rail_freqs[0] == 575, rail_freqs
+        assert all(f < 600 for f in rail_freqs), rail_freqs
+        print(f"phase 10 OK: soft 5V margin backoff {rail_freqs}")
+
+        # phase 11: synthetic J/TH model. The first downward frequency
+        # candidate is worse, so the best pair must be restored and measured
+        # again. The next downward voltage candidate improves J/TH and meets
+        # the optional 9.0 J/TH ceiling, then the evaluation budget stops.
+        eff_raw = json.loads(json.dumps(cfg_raw))
+        eff_raw["log_level"] = "WARNING"
+        eff_raw["status_dir"] = tempfile.mkdtemp()
+        eff_raw["snapshot_dir"] = tempfile.mkdtemp()
+        eff_raw["miners"][0].update({
+            "name": "eff", "mode": "efficiency",
+            "start": {"frequency": 600, "coreVoltage": 1160},
+            "efficiency": {
+                "window_s": 0.4, "min_samples": 3,
+                "min_improvement_ratio": 0.02,
+                "max_evaluations": 2, "max_j_per_th": 9.0,
+            },
+        })
+        eff_raw["miners"][0]["tuning"].update({
+            "sample_interval_s": 0.1, "settle_s": 0.2,
+            "climb_interval_s": 60, "hang_identical_reads": 1000,
+            "hang_restart_enabled": False,
+        })
+        with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as fh:
+            json.dump(eff_raw, fh)
+            eff_path = fh.name
+        try:
+            eff_cfg = load_config(eff_path)
+        finally:
+            os.unlink(eff_path)
+        STATE.update({"temp": 50.0, "hashRate": 1236.0, "vary": False,
+                      "frequency": 600, "coreVoltage": 1160,
+                      "voltage": 5020, "track_patches": True,
+                      "efficiency_model": True})
+        before = len(STATE["patches"])
+        eff_tuner = MinerTuner(
+            eff_cfg["miners"][0], eff_cfg["global"],
+            Alerter(eff_cfg["global"]["status_dir"]))
+        running_tuners.append(eff_tuner)
+        eff_tuner.start()
+        eff_status_path = os.path.join(eff_cfg["global"]["status_dir"],
+                                       "eff.json")
+        eff_status = {}
+        deadline = time.monotonic() + 12
+        while time.monotonic() < deadline:
+            try:
+                with open(eff_status_path, encoding="utf-8") as fh:
+                    eff_status = json.load(fh)
+            except (OSError, ValueError):
+                eff_status = {}
+            efficiency_status = eff_status.get("efficiency") or {}
+            if (efficiency_status.get("state") == "hold"
+                    and efficiency_status.get("evaluations") >= 2):
+                break
+            time.sleep(0.1)
+        eff_tuner.stop()
+        eff_tuner.join(timeout=5)
+        assert not eff_tuner.is_alive(), "efficiency tuner did not stop"
+        eff_patches = STATE["patches"][before:]
+        assert [(p["frequency"], p["coreVoltage"]) for p in eff_patches] == [
+            (575, 1160), (600, 1160), (600, 1140)], eff_patches
+        efficiency_status = eff_status.get("efficiency") or {}
+        assert efficiency_status.get("hold_reason") == "max_evaluations_reached", eff_status
+        assert efficiency_status.get("best_frequency_mhz") == 600, eff_status
+        assert efficiency_status.get("best_core_voltage_mv") == 1140, eff_status
+        assert efficiency_status.get("ceiling_met") is True, eff_status
+        assert abs(efficiency_status["best_j_per_th"] - 8.737864) < 0.001, eff_status
+        print("phase 11 OK: J/TH rejection, restore, voltage improvement "
+              "and ceiling", [(p["frequency"], p["coreVoltage"])
+                              for p in eff_patches])
     finally:
         for item in running_tuners:
             item.stop()

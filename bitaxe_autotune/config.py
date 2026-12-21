@@ -5,6 +5,8 @@ import json
 import logging
 import math
 
+from .envelope import VALIDATED_KEYS, pair_violation
+
 logger = logging.getLogger(__name__)
 
 DEFAULT_GLOBAL = {
@@ -53,6 +55,9 @@ DEFAULT_LIMITS = {
     "power_margin_w": 2.0,
     "min_input_v": 4.8,
     "max_input_v": 5.5,
+    # Optional low-rail soft margin in volts.  Zero preserves the legacy
+    # behaviour; a positive value starts backing off before min_input_v.
+    "input_margin_v": 0.0,
 }
 
 DEFAULT_TUNING = {
@@ -73,6 +78,14 @@ DEFAULT_THERMAL = {
     "hysteresis_c": 2,
 }
 
+DEFAULT_EFFICIENCY = {
+    "window_s": 300,
+    "min_samples": 3,
+    "min_improvement_ratio": 0.02,
+    "max_evaluations": 12,
+    "max_j_per_th": None,
+}
+
 DEFAULT_COREWATCH = {
     "enabled": True,
     "num_cores": 128,
@@ -83,7 +96,16 @@ DEFAULT_COREWATCH = {
     "backoff_freq_step": 25,
 }
 
-MODES = ("climb", "hold", "thermal")
+MODES = ("climb", "hold", "thermal", "efficiency")
+
+
+def _finite_number(value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        return math.isfinite(value)
+    except (OverflowError, ValueError):
+        return False
 
 
 def _deep_merge(base, override):
@@ -123,6 +145,11 @@ def load_config(path):
         if not isinstance(miner, dict) or "ip" not in miner:
             raise ValueError(f"miners[{i}] must be an object with at least "
                              "an 'ip' field")
+        efficiency_override = miner.get("efficiency")
+        if efficiency_override is None:
+            efficiency_override = {}
+        if not isinstance(efficiency_override, dict):
+            raise ValueError(f"miners[{i}].efficiency must be an object")
         entry = {
             "name": miner.get("name") or f"bitaxe-{miner['ip']}",
             "ip": miner["ip"],
@@ -135,9 +162,24 @@ def load_config(path):
             "limits": _deep_merge(DEFAULT_LIMITS, miner.get("limits", {})),
             "tuning": _deep_merge(DEFAULT_TUNING, miner.get("tuning", {})),
             "thermal": _deep_merge(DEFAULT_THERMAL, miner.get("thermal", {})),
+            "efficiency": _deep_merge(DEFAULT_EFFICIENCY,
+                                      efficiency_override),
             "corewatch": _deep_merge(DEFAULT_COREWATCH, miner.get("corewatch", {})),
             "safe": _deep_merge(DEFAULT_SAFE, miner.get("safe") or {}),
         }
+        # Optional validated operating envelope.  Missing bounds inherit the
+        # hard limits; when present, the envelope is always narrower than or
+        # equal to those limits and requires an explicit safe fallback pair.
+        validated_override = miner.get("validated")
+        if validated_override is not None:
+            if not isinstance(validated_override, dict):
+                raise ValueError(f"miners[{i}].validated must be an object")
+            validated_base = {key: entry["limits"][key]
+                              for key in VALIDATED_KEYS}
+            entry["validated"] = _deep_merge(validated_base,
+                                             validated_override)
+        else:
+            entry["validated"] = None
         # whether num_cores was explicitly set by the user: if not, the
         # tuner derives it from the asicModel reported by the miner
         entry["corewatch"]["num_cores_auto"] = \
@@ -150,6 +192,39 @@ def load_config(path):
             raise ValueError(f"miners[{i}]: min_frequency must be < max_frequency")
         if lim["min_core_voltage"] >= lim["max_core_voltage"]:
             raise ValueError(f"miners[{i}]: min_core_voltage must be < max_core_voltage")
+        validated = entry["validated"]
+        if validated is not None:
+            for key in VALIDATED_KEYS:
+                value = validated[key]
+                if (isinstance(value, bool) or
+                        not isinstance(value, (int, float)) or
+                        not math.isfinite(value) or value <= 0 or
+                        int(value) != value):
+                    raise ValueError(f"miners[{i}]: validated.{key} must be "
+                                     "a positive whole number")
+                validated[key] = int(value)
+            if (validated["min_frequency"] >
+                    validated["max_frequency"]):
+                raise ValueError(f"miners[{i}]: validated.min_frequency must "
+                                 "be <= validated.max_frequency")
+            if (validated["min_core_voltage"] >
+                    validated["max_core_voltage"]):
+                raise ValueError(f"miners[{i}]: validated.min_core_voltage "
+                                 "must be <= validated.max_core_voltage")
+            if (validated["min_frequency"] < lim["min_frequency"] or
+                    validated["max_frequency"] > lim["max_frequency"]):
+                raise ValueError(f"miners[{i}]: validated frequency bounds "
+                                 "must stay inside the hard limits")
+            if (validated["min_core_voltage"] < lim["min_core_voltage"] or
+                    validated["max_core_voltage"] > lim["max_core_voltage"]):
+                raise ValueError(f"miners[{i}]: validated voltage bounds "
+                                 "must stay inside the hard limits")
+            start_violation = pair_violation(
+                entry["start"]["frequency"],
+                entry["start"]["coreVoltage"], validated)
+            if start_violation:
+                raise ValueError(f"miners[{i}]: start is outside the "
+                                 f"validated envelope: {start_violation}")
         if entry["thermal"]["target_temp"] >= lim["max_temp"]:
             raise ValueError(f"miners[{i}]: thermal.target_temp must be "
                              "< limits.max_temp")
@@ -172,6 +247,38 @@ def load_config(path):
         if tun["freq_step"] <= 0 or tun["volt_step"] <= 0:
             raise ValueError(f"miners[{i}]: freq_step and volt_step must "
                              "be > 0")
+        eff = entry["efficiency"]
+        window_s = eff["window_s"]
+        if not _finite_number(window_s) or window_s <= 0:
+            raise ValueError(f"miners[{i}]: efficiency.window_s must be "
+                             "a finite number > 0")
+        ratio = eff["min_improvement_ratio"]
+        if not _finite_number(ratio) or not 0 <= ratio < 1:
+            raise ValueError(f"miners[{i}]: efficiency.min_improvement_ratio "
+                             "must be in [0, 1[")
+        for key, minimum in (("min_samples", 2), ("max_evaluations", 1)):
+            value = eff[key]
+            if (not _finite_number(value) or int(value) != value
+                    or value < minimum):
+                raise ValueError(f"miners[{i}]: efficiency.{key} must be a "
+                                 f"whole number >= {minimum}")
+            eff[key] = int(value)
+        ceiling = eff["max_j_per_th"]
+        if ceiling is not None:
+            if not _finite_number(ceiling) or ceiling <= 0:
+                raise ValueError(f"miners[{i}]: efficiency.max_j_per_th must "
+                                 "be null or a finite number > 0")
+            eff["max_j_per_th"] = float(ceiling)
+        if entry["mode"] == "efficiency":
+            settle_s = tun["settle_s"]
+            if not _finite_number(settle_s) or settle_s < 0:
+                raise ValueError(f"miners[{i}]: tuning.settle_s must be "
+                                 "a finite number >= 0 in efficiency mode")
+            min_window = (tun["sample_interval_s"]
+                          * (eff["min_samples"] - 1))
+            if window_s < min_window:
+                raise ValueError(f"miners[{i}]: efficiency.window_s is too "
+                                 "short for sample_interval_s and min_samples")
         cw = entry["corewatch"]
         if int(cw["num_cores"]) < 1:
             raise ValueError(f"miners[{i}]: corewatch.num_cores must be >= 1")
@@ -193,7 +300,8 @@ def load_config(path):
 
         # Soft safety margins are numeric and must leave a positive band
         # between the soft threshold and zero.  A zero margin disables it.
-        for key in ("temp_margin_c", "vr_temp_margin_c", "power_margin_w"):
+        for key in ("temp_margin_c", "vr_temp_margin_c", "power_margin_w",
+                    "input_margin_v"):
             value = lim[key]
             if (isinstance(value, bool) or
                     not isinstance(value, (int, float)) or
@@ -203,7 +311,8 @@ def load_config(path):
         for margin_key, ceiling_key in (
                 ("temp_margin_c", "max_temp"),
                 ("vr_temp_margin_c", "max_vr_temp"),
-                ("power_margin_w", "max_power_w")):
+                ("power_margin_w", "max_power_w"),
+                ("input_margin_v", "min_input_v")):
             if lim[margin_key] >= lim[ceiling_key]:
                 raise ValueError(f"miners[{i}]: limits.{margin_key} must be "
                                  f"< limits.{ceiling_key}")
@@ -242,6 +351,14 @@ def load_config(path):
             if not lim["min_core_voltage"] <= safe["coreVoltage"] <= lim["max_core_voltage"]:
                 raise ValueError(f"miners[{i}]: safe.coreVoltage must be within "
                                  "the configured voltage limits")
+        if validated is not None:
+            if safe_freq is None:
+                raise ValueError(f"miners[{i}]: a validated envelope requires "
+                                 "safe.frequency and safe.coreVoltage")
+            safe_violation = pair_violation(safe_freq, safe_volt, validated)
+            if safe_violation:
+                raise ValueError(f"miners[{i}]: safe pair is outside the "
+                                 f"validated envelope: {safe_violation}")
         if (safe["on_exit"] or safe["on_unreachable"]) and safe_freq is None:
             raise ValueError(f"miners[{i}]: safe.on_exit/on_unreachable "
                              "require safe.frequency and safe.coreVoltage")

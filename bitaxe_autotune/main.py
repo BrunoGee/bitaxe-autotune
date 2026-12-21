@@ -65,6 +65,24 @@ def main(argv=None):
                   f"{m['limits']['max_frequency']} MHz, "
                   f"max {m['limits']['max_temp']}°C, "
                   f"max {m['limits']['max_power_w']} W")
+            if m["mode"] == "efficiency":
+                eff = m["efficiency"]
+                ceiling = ("none" if eff["max_j_per_th"] is None
+                           else f"{eff['max_j_per_th']:g} J/TH")
+                print(f"    efficiency: window {eff['window_s']:g}s, "
+                      f"min samples {eff['min_samples']}, "
+                      f"improvement {eff['min_improvement_ratio'] * 100:g}%, "
+                      f"max evaluations {eff['max_evaluations']}, "
+                      f"ceiling {ceiling}")
+            validated = m.get("validated")
+            if validated:
+                print(f"    validated envelope: "
+                      f"{validated['min_frequency']}-"
+                      f"{validated['max_frequency']} MHz / "
+                      f"{validated['min_core_voltage']}-"
+                      f"{validated['max_core_voltage']} mV; "
+                      f"safe {m['safe']['frequency']} MHz / "
+                      f"{m['safe']['coreVoltage']} mV")
         return 0
 
     if args.status:

@@ -9,22 +9,23 @@ Run on the machine that will host the daemon:
 
 Scans the network, lets you pick which Bitaxes to monitor, asks the few
 settings that matter per miner (mode, target temperature, optional target
-hashrate, power cap), then writes a validated config.json. A target hashrate
-is translated into a frequency ceiling (hashrate / gh_per_mhz, rounded to
-the frequency step).
+hashrate, power cap, optional J/TH ceiling), then writes config.json and runs
+its offline --dry-run validation. A target hashrate is translated into a
+frequency ceiling (hashrate / gh_per_mhz, rounded to the frequency step).
 """
 
 import argparse
 import concurrent.futures
 import ipaddress
 import json
+import math
 import socket
 import sys
 import urllib.request
 
-from .config import (DEFAULT_COREWATCH, DEFAULT_GLOBAL, DEFAULT_LIMITS,
-                     DEFAULT_SAFE, DEFAULT_THERMAL, DEFAULT_TUNING,
-                     _deep_merge, load_config)
+from .config import (DEFAULT_COREWATCH, DEFAULT_EFFICIENCY, DEFAULT_GLOBAL,
+                     DEFAULT_LIMITS, DEFAULT_SAFE, DEFAULT_THERMAL,
+                     DEFAULT_TUNING, _deep_merge)
 from .corewatcher import cores_for_model
 
 PROBE_PATH = "/api/system/info"
@@ -131,6 +132,25 @@ def ask_int(prompt, default, lo=None, hi=None, optional=False):
         return value
 
 
+def ask_float(prompt, default, lo=None, hi=None, optional=False):
+    while True:
+        raw = ask(prompt, "" if optional else str(default))
+        if optional and raw == "":
+            return None
+        try:
+            value = float(raw)
+        except ValueError:
+            print("  enter a number")
+            continue
+        if not math.isfinite(value):
+            print("  enter a finite number")
+            continue
+        if (lo is not None and value < lo) or (hi is not None and value > hi):
+            print(f"  must be between {lo} and {hi}")
+            continue
+        return value
+
+
 def ask_choice(prompt, choices, default):
     while True:
         raw = ask(prompt, default).lower()
@@ -154,6 +174,7 @@ def build_entry(ip, info, answers):
     limits = _deep_merge(DEFAULT_LIMITS, {})
     tuning = _deep_merge(DEFAULT_TUNING, {})
     thermal = _deep_merge(DEFAULT_THERMAL, {})
+    efficiency = _deep_merge(DEFAULT_EFFICIENCY, {})
     corewatch = _deep_merge(DEFAULT_COREWATCH, {})
     safe = _deep_merge(DEFAULT_SAFE, {})
     safe_frequency = answers.get("safe_frequency")
@@ -193,6 +214,8 @@ def build_entry(ip, info, answers):
     if isinstance(info.get("coreVoltage"), (int, float)) and info["coreVoltage"] > 0:
         start["coreVoltage"] = int(info["coreVoltage"])
     start["frequency"] = min(start["frequency"], limits["max_frequency"])
+    if answers.get("max_j_per_th") is not None:
+        efficiency["max_j_per_th"] = float(answers["max_j_per_th"])
 
     return {
         "name": answers.get("name") or f"bitaxe-{ip}",
@@ -201,6 +224,7 @@ def build_entry(ip, info, answers):
         "mode": answers.get("mode") or "thermal",
         "start": start,
         "thermal": thermal,
+        "efficiency": efficiency,
         "limits": limits,
         "tuning": tuning,
         "corewatch": corewatch,
@@ -234,12 +258,17 @@ def prompt_entry(ip, info):
     default_name = info.get("hostname") or f"bitaxe-{ip}"
     answers = {
         "name": ask("name", default_name),
-        "mode": ask_choice("mode (climb / thermal / hold)",
-                           ("climb", "thermal", "hold"), "thermal"),
+        "mode": ask_choice("mode (climb / thermal / hold / efficiency)",
+                           ("climb", "thermal", "hold", "efficiency"),
+                           "thermal"),
     }
     if answers["mode"] == "thermal":
         answers["target_temp"] = ask_int(
             "target chip temperature (°C)", 58, lo=40, hi=70)
+    if answers["mode"] == "efficiency":
+        answers["max_j_per_th"] = ask_float(
+            "maximum J/TH (efficiency ceiling, empty = no ceiling)", None,
+            lo=0.001, hi=10000, optional=True)
     answers["target_hashrate"] = ask_int(
         "target hashrate (GH/s, caps the frequency; empty = no cap)",
         None, lo=100, hi=3000, optional=True)
@@ -273,6 +302,7 @@ def default_entry_answers(ip, info):
         "name": info.get("hostname") or f"bitaxe-{ip}",
         "mode": "thermal",
         "target_temp": 58,
+        "max_j_per_th": None,
         "target_hashrate": None,
         "max_power": 40,
         "safe_frequency": None,
@@ -285,6 +315,13 @@ def default_entry_answers(ip, info):
 
 
 # ------------------------------------------------------------------ main
+
+def run_dry_run(path):
+    """Execute the daemon's offline config check in the current process."""
+    # Lazy import keeps --scan-only independent from the daemon stack.
+    from .main import main as daemon_main
+    return daemon_main(["-c", path, "--dry-run"])
+
 
 def main(argv=None):
     parser = argparse.ArgumentParser(
@@ -350,20 +387,22 @@ def main(argv=None):
         fh.write("\n")
     print(f"\nwrote {args.out} ({len(miners)} miner(s))")
 
-    # validate what we just wrote
-    try:
-        load_config(args.out)
-    except (OSError, ValueError) as err:
-        print(f"WARNING: generated config failed validation: {err}",
-              file=sys.stderr)
-        return 2
+    # Run the same offline check as `python -m bitaxe_autotune.main ...`.
+    # --dry-run returns before any API client or tuner thread is created.
+    dry_run_status = run_dry_run(args.out)
+    if dry_run_status != 0:
+        print("WARNING: generated config failed validation; "
+              "see the dry-run error above.", file=sys.stderr)
+        return dry_run_status
 
     print("config validated. Next steps:")
     print(f"  1. review/edit {args.out} if needed")
     print("  2. pip install -r requirements.txt (websocket-client)")
-    print("  3. test: python -m bitaxe_autotune.main -c "
+    print("  3. after any edit, rerun: python -m bitaxe_autotune.main -c "
           f"{args.out} --dry-run")
-    print("  4. install the systemd unit (see README) and start the daemon")
+    print("  4. rehearse without changes: python -m bitaxe_autotune.main -c "
+          f"{args.out} --no-apply")
+    print("  5. install the systemd unit (see README) and start the daemon")
     return 0
 
 

@@ -1,11 +1,17 @@
-"""Unit tests for the configuration wizard (scan + selection + building)."""
+"""Unit tests for the wizard, including its automatic offline dry-run."""
 
+import contextlib
+import io
 import json
+import os
 import socketserver
+import tempfile
 import threading
 import unittest
 from http.server import BaseHTTPRequestHandler
+from unittest import mock
 
+from bitaxe_autotune import wizard
 from bitaxe_autotune.wizard import (build_entry, hashrate_to_max_frequency,
                                     local_cidr, probe, scan,
                                     select_miners)
@@ -36,6 +42,13 @@ def serve_once(port):
     srv = socketserver.TCPServer(("127.0.0.1", port), H)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     return srv
+
+
+def detected_miner():
+    return ("127.0.0.1", {
+        "asicModel": "BM1370", "version": "2.15.4",
+        "frequency": 525, "coreVoltage": 1150, "hashRate": 1050,
+        "temp": 45, "power": 12.5, "hostname": "bitaxe-old"})
 
 
 class TestWizard(unittest.TestCase):
@@ -128,6 +141,59 @@ class TestWizard(unittest.TestCase):
     def test_select_miners_non_interactive_keeps_all(self):
         found = [("10.0.0.1", {}), ("10.0.0.2", {})]
         self.assertEqual(select_miners(found, interactive=False), found)
+
+    def test_run_dry_run_delegates_to_daemon_main(self):
+        with mock.patch("bitaxe_autotune.main.main",
+                        return_value=0) as daemon_main:
+            self.assertEqual(wizard.run_dry_run("custom.json"), 0)
+        daemon_main.assert_called_once_with(
+            ["-c", "custom.json", "--dry-run"])
+
+    def test_main_runs_dry_run_without_starting_daemon(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = os.path.join(tmp, "custom.json")
+            stdout = io.StringIO()
+            with mock.patch.object(wizard, "scan",
+                                   return_value=[detected_miner()]), \
+                    mock.patch("bitaxe_autotune.main.MinerTuner",
+                               side_effect=AssertionError("daemon started")), \
+                    contextlib.redirect_stdout(stdout):
+                status = wizard.main([
+                    "--yes", "--cidr", "127.0.0.0/29", "--out", out])
+            self.assertEqual(status, 0)
+            self.assertTrue(os.path.isfile(out))
+            self.assertIn("config OK: 1 miner(s)", stdout.getvalue())
+            with open(out, encoding="utf-8") as fh:
+                config = json.load(fh)
+            self.assertEqual(config["miners"][0]["ip"], "127.0.0.1")
+
+    def test_main_propagates_dry_run_failure(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = os.path.join(tmp, "config.json")
+            with mock.patch.object(wizard, "scan",
+                                   return_value=[detected_miner()]), \
+                    mock.patch.object(wizard, "run_dry_run",
+                                      return_value=2) as dry_run, \
+                    contextlib.redirect_stdout(io.StringIO()), \
+                    contextlib.redirect_stderr(io.StringIO()):
+                status = wizard.main([
+                    "--yes", "--cidr", "127.0.0.0/29", "--out", out])
+            self.assertEqual(status, 2)
+            dry_run.assert_called_once_with(out)
+            self.assertTrue(os.path.isfile(out))
+
+    def test_scan_only_skips_dry_run_and_write(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = os.path.join(tmp, "config.json")
+            with mock.patch.object(wizard, "scan",
+                                   return_value=[detected_miner()]), \
+                    mock.patch.object(wizard, "run_dry_run") as dry_run, \
+                    contextlib.redirect_stdout(io.StringIO()):
+                status = wizard.main([
+                    "--scan-only", "--cidr", "127.0.0.0/29", "--out", out])
+            self.assertEqual(status, 0)
+            dry_run.assert_not_called()
+            self.assertFalse(os.path.exists(out))
 
 
 if __name__ == "__main__":

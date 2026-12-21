@@ -23,6 +23,11 @@ CODE_EMOJI = {
     "tuner_died": "💀", "overtemp_margin": "🌡️",
     "vr_overtemp_margin": "🌡️", "overpower_margin": "⚡",
     "safe_mode": "🛡️", "safe_mode_failed": "🚨",
+    "efficiency_baseline": "📊", "efficiency_accept": "✅",
+    "efficiency_ceiling": "⚠️", "efficiency_ceiling_ok": "✅",
+    "efficiency_hold": "⏸️", "efficiency_unstable": "📉",
+    "efficiency_sensor_fault": "🌡️", "efficiency_apply_failed": "🚨",
+    "efficiency_range": "⚠️",
 }
 
 

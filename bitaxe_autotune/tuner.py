@@ -1,21 +1,23 @@
 """Per-miner tuning thread.
 
-Three modes:
-  climb   - raise frequency while the hashrate scales, bump voltage when it
-            does not, back off on any safety limit.
-  thermal - regulate the frequency around a target chip temperature
-            (climb when cooler than target - hysteresis, back off when
-            hotter than target + hysteresis). Adapts by itself to ambient
-            temperature (seasons, night/day).
-  hold    - keep fixed settings, watchdogs only.
+Four modes:
+  climb      - raise frequency while the hashrate scales, bump voltage when
+               it does not, back off on any safety limit.
+  thermal    - regulate frequency around a target chip temperature.
+  hold       - keep fixed settings, watchdogs only.
+  efficiency - minimise measured J/TH with reversible frequency/voltage steps
+               and an optional J/TH ceiling.
 
 In every mode the watchdogs stay active: chip/VR temperature ceilings,
 power cap, 5V input rail, frozen hashrate (restart), and silent-core
 detection via the WebSocket log stream (auto frequency backoff, then alert).
+An optional per-miner ``validated`` envelope bounds every target and rejects
+external out-of-envelope settings without hardcoding a particular Bitaxe.
 """
 
 import json
 import logging
+import math
 import os
 import threading
 import time
@@ -23,6 +25,8 @@ from collections import deque
 
 from .api import AxeOSClient
 from .corewatcher import CoreWatcher, cores_for_model
+from .efficiency import EfficiencyController, j_per_th
+from .envelope import pair_violation
 from .logstream import LogStream
 
 logger = logging.getLogger(__name__)
@@ -32,9 +36,19 @@ def pick_hashrate(info):
     """Best available hashrate estimate (GH/s)."""
     for key in ("hashRate1m", "hashRate", "hashRate10m"):
         value = info.get(key)
-        if isinstance(value, (int, float)) and value > 0:
+        if _finite_number(value) and value > 0:
             return float(value)
     return None
+
+
+def _finite_number(value):
+    """Return whether *value* is a finite, non-boolean API number."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        return math.isfinite(float(value))
+    except (OverflowError, ValueError):
+        return False
 
 
 class MinerTuner(threading.Thread):
@@ -54,9 +68,33 @@ class MinerTuner(threading.Thread):
                                retry_sleep=float(
                                    api_cfg.get("retry_sleep_s", 2.0)))
         self.limits = miner_cfg["limits"]
+        self.validated = miner_cfg.get("validated")
         self.tuning = miner_cfg["tuning"]
         self.thermal = miner_cfg["thermal"]
+        self.efficiency_cfg = miner_cfg["efficiency"]
         self.cw_cfg = miner_cfg["corewatch"]
+        self.efficiency = None
+        # (attempted pair, previous pair) after a failed efficiency PATCH.
+        # It prevents a lost/uncertain PATCH from being mistaken for an
+        # external adjustment on the next telemetry read.
+        self._efficiency_failed_apply = None
+        if self.cfg["mode"] == "efficiency":
+            self.efficiency = EfficiencyController(
+                min_frequency=self._limit("min_frequency"),
+                max_frequency=self._limit("max_frequency"),
+                min_core_voltage=self._limit("min_core_voltage"),
+                max_core_voltage=self._limit("max_core_voltage"),
+                freq_step=self.tuning["freq_step"],
+                volt_step=self.tuning["volt_step"],
+                gh_per_mhz=self.tuning["gh_per_mhz"],
+                stability_ratio=self.tuning["stability_ratio"],
+                settle_s=self.tuning.get("settle_s", 90),
+                window_s=self.efficiency_cfg["window_s"],
+                min_samples=self.efficiency_cfg["min_samples"],
+                min_improvement_ratio=self.efficiency_cfg[
+                    "min_improvement_ratio"],
+                max_evaluations=self.efficiency_cfg["max_evaluations"],
+                max_j_per_th=self.efficiency_cfg["max_j_per_th"])
 
         self.watcher = None
         self.stream = None
@@ -86,8 +124,8 @@ class MinerTuner(threading.Thread):
         self._base_volt = float(miner_cfg["start"]["coreVoltage"])
         self._cores_autodetected = False
         self._last_status = {}
-        # A soft margin blocks climbing, but must not hide the other
-        # watchdogs while waiting for the next backoff dwell.
+        # A soft margin blocks climbing and efficiency candidates, but must
+        # not hide the other watchdogs while waiting for the next backoff.
         self._margin_hold = False
 
     # ------------------------------------------------------------- helpers
@@ -125,12 +163,33 @@ class MinerTuner(threading.Thread):
         except (OSError, ValueError, KeyError):
             return False
 
-    def _apply(self, reason):
+    def _limit(self, key):
+        """Return the validated bound when configured, else the hard bound."""
+        if self.validated and key in self.validated:
+            return self.validated[key]
+        return self.limits[key]
+
+    def _efficiency_bounds(self):
+        return {key: self._limit(key) for key in (
+            "min_frequency", "max_frequency",
+            "min_core_voltage", "max_core_voltage")}
+
+    def _reset_efficiency(self):
+        """Reset search state and any uncertain efficiency PATCH marker."""
+        self._efficiency_failed_apply = None
+        if self.efficiency is not None:
+            self.efficiency.reset()
+
+    def _apply(self, reason, from_efficiency=False):
         """Apply current freq/volt targets (live, no reboot)."""
-        self.freq = min(max(self.freq, self.limits["min_frequency"]),
-                        self.limits["max_frequency"])
-        self.volt = min(max(self.volt, self.limits["min_core_voltage"]),
-                        self.limits["max_core_voltage"])
+        if self.efficiency is not None and not from_efficiency:
+            # Safety actions, safe presets and legacy tuning invalidate the
+            # current efficiency baseline and all of its measurement windows.
+            self._reset_efficiency()
+        self.freq = min(max(self.freq, self._limit("min_frequency")),
+                        self._limit("max_frequency"))
+        self.volt = min(max(self.volt, self._limit("min_core_voltage")),
+                        self._limit("max_core_voltage"))
         if self.no_apply:
             # rehearsal: track the simulated trajectory in memory so the
             # decision logic stays realistic, but touch nothing on the miner
@@ -183,6 +242,145 @@ class MinerTuner(threading.Thread):
             level="ERROR")
         return False
 
+    def _validated_fallback(self, violation):
+        """Leave an out-of-envelope pair for the explicit safe preset.
+
+        This is deliberately not latched in ``_safe_mode_active``: if an
+        external tool applies another bad pair, the next sample must be able
+        to correct it again.  The normal climb dwell still applies after a
+        successful PATCH.
+        """
+        reason = f"outside validated envelope: {violation}"
+        self._safe_mode_active = False
+        applied = self._apply_safe(reason, level="WARN")
+        self._safe_mode_active = False
+        if self.no_apply:
+            outcome = "safe preset would be applied"
+        else:
+            outcome = ("safe preset applied" if applied else
+                       "safe preset failed")
+        self.alerter.alert(
+            self.cfg["name"], "validated_range",
+            f"{reason}; {outcome}",
+            level="WARN" if applied else "ERROR")
+        return applied
+
+    def _check_validated(self, info):
+        """Reject an actual pair outside the optional validated envelope."""
+        if not self.validated:
+            return False
+        frequency = info.get("frequency")
+        voltage = info.get("coreVoltage")
+        if frequency is None and voltage is None:
+            return False  # no pair to evaluate yet (for example at boot)
+        if not _finite_number(frequency) or not _finite_number(voltage):
+            self.alerter.alert(
+                self.cfg["name"], "sensor_fault",
+                f"invalid frequency/coreVoltage reading: {frequency!r}/"
+                f"{voltage!r}; tuning frozen until the pair reads again",
+                level="WARN")
+            return True
+        violation = pair_violation(float(frequency), float(voltage),
+                                   self.validated)
+        if not violation:
+            return False
+        self._validated_fallback(violation)
+        # Even a failed PATCH must inhibit tuning while the actual pair is
+        # known to be outside the validated envelope.
+        return True
+
+    def _sync_validated_pair(self, info):
+        """Adopt an external in-envelope pair after the apply dwell.
+
+        A mismatch just after our PATCH can be the miner catching up, so it
+        is ignored during ``settle_s``.  After that dwell, the actual pair
+        becomes the baseline instead of being overwritten by a stale internal
+        target.  Out-of-envelope pairs are rejected earlier by
+        ``_check_validated``; rehearsal mode keeps its simulated trajectory.
+        """
+        if not self.validated or self.no_apply:
+            return
+        frequency = info.get("frequency")
+        voltage = info.get("coreVoltage")
+        if not _finite_number(frequency) or not _finite_number(voltage):
+            return
+        pair = (float(frequency), float(voltage))
+        if pair == (self.freq, self.volt):
+            return
+        now = time.monotonic()
+        if (now - self._last_climb
+                < float(self.tuning.get("settle_s", 90))):
+            return
+        self.freq, self.volt = pair
+        self._base_volt = self.volt
+        self._last_climb = now
+        if self.efficiency is not None:
+            self._reset_efficiency()
+        logger.info("%s: adopted external settings inside validated "
+                    "envelope: %.0f MHz / %.0f mV",
+                    self.cfg["name"], self.freq, self.volt)
+
+    def _sync_efficiency_pair(self, info):
+        """Adopt a valid external pair; block invalid/out-of-bounds ones.
+
+        Returns True when efficiency tuning must pause for this cycle.  Safety
+        watchdogs still run.  A mismatch just after our PATCH is ignored during
+        ``settle_s`` because the firmware may still be catching up.
+        """
+        if (self.cfg["mode"] != "efficiency" or self.no_apply
+                or self.efficiency is None):
+            return False
+        frequency = info.get("frequency")
+        voltage = info.get("coreVoltage")
+        if (not _finite_number(frequency) or not _finite_number(voltage)
+                or frequency <= 0 or voltage <= 0):
+            self._reset_efficiency()
+            self.alerter.alert(
+                self.cfg["name"], "sensor_fault",
+                f"invalid frequency/coreVoltage reading: {frequency!r}/"
+                f"{voltage!r}; efficiency tuning paused", level="WARN")
+            return True
+        pair = (float(frequency), float(voltage))
+        now = time.monotonic()
+        if (pair != (self.freq, self.volt)
+                and now - self._last_climb
+                < float(self.tuning.get("settle_s", 90))):
+            return False
+        violation = pair_violation(pair[0], pair[1],
+                                   self._efficiency_bounds())
+        if violation:
+            self._reset_efficiency()
+            self.alerter.alert(
+                self.cfg["name"], "efficiency_range",
+                f"actual pair outside efficiency bounds: {violation}; "
+                "optimization paused", data={
+                    "frequency_mhz": pair[0], "core_voltage_mv": pair[1]},
+                level="WARN")
+            return True
+        failed = self._efficiency_failed_apply
+        if failed is not None:
+            attempted, previous = failed
+            if pair == (self.freq, self.volt):
+                # Telemetry confirms the intended restored/best pair.
+                self._efficiency_failed_apply = None
+            elif pair == attempted or pair == previous:
+                # The miner still reports a pair involved in the failed
+                # PATCH. Do not reinterpret it as a new external baseline.
+                return True
+            else:
+                # A third pair is a genuine external adjustment.
+                self._efficiency_failed_apply = None
+        if pair == (self.freq, self.volt):
+            return False
+        self.freq, self.volt = pair
+        self._base_volt = self.volt
+        self._last_climb = now
+        self._reset_efficiency()
+        logger.info("%s: adopted external settings for efficiency mode: "
+                    "%.0f MHz / %.0f mV",
+                    self.cfg["name"], self.freq, self.volt)
+        return False
+
     def _maybe_apply_safe_unreachable(self):
         """Best-effort safe preset after a sustained API outage.
 
@@ -207,6 +405,8 @@ class MinerTuner(threading.Thread):
 
     def _restart(self):
         """Restart the miner (hang watchdog), unless rehearsing."""
+        if self.efficiency is not None:
+            self._reset_efficiency()
         if self.no_apply:
             logger.info("%s: [no-apply] would restart miner",
                         self.cfg["name"])
@@ -238,7 +438,7 @@ class MinerTuner(threading.Thread):
     def _backoff_freq(self, reason):
         step = float(self.cw_cfg.get("backoff_freq_step",
                                      self.tuning["freq_step"]))
-        self.freq = max(self.limits["min_frequency"], self.freq - step)
+        self.freq = max(self._limit("min_frequency"), self.freq - step)
         return self._apply(reason)
 
     # ------------------------------------------------------------- checks
@@ -246,10 +446,15 @@ class MinerTuner(threading.Thread):
     def _margin_backoff(self, code, message, reason):
         """Back off in a soft margin, at most once per settle_s.
 
-        The margin hold blocks only `_climb`.  During the dwell this method
-        returns False so hang, thermal and silent-core watchdogs still run.
+        The margin hold blocks climbing and efficiency candidates. During
+        the dwell this method returns False so hang, thermal and silent-core
+        watchdogs still run.
         """
         self._margin_hold = True
+        if self.efficiency is not None:
+            # Do not combine samples from before and after a thermal/rail/
+            # power margin, even when the actual backoff is still dwelling.
+            self._reset_efficiency()
         if (time.monotonic() - self._last_climb
                 >= float(self.tuning.get("settle_s", 90))):
             self._backoff_freq(reason)
@@ -267,32 +472,38 @@ class MinerTuner(threading.Thread):
         # tuning for this cycle (no climb, no backoff) and raises a throttled
         # alert, instead of letting the frequency rise with no thermal
         # protection (a missing sensor used to read as 0 °C = "all fine")
-        if not isinstance(temp, (int, float)) or isinstance(temp, bool) \
-                or temp <= 0:
+        if not _finite_number(temp) or temp <= 0:
             self.alerter.alert(self.cfg["name"], "sensor_fault",
                                f"invalid chip temperature reading: {temp!r}; "
                                "tuning frozen until the sensor reads again",
                                level="WARN")
             return True
-        # VR temp / power are secondary: alert but keep running
-        missing = [k for k, v in (("vrTemp", vr_temp), ("power", power))
-                   if not isinstance(v, (int, float)) or isinstance(v, bool)]
+        # VR temp / power / input voltage are secondary: alert but keep
+        # running.  Their related watchdogs are inactive while invalid.
+        voltage_raw = info.get("voltage")
+        missing = [k for k, v in (("vrTemp", vr_temp), ("power", power),
+                                  ("voltage", voltage_raw))
+                   if not _finite_number(v)]
         if missing:
             self.alerter.alert(self.cfg["name"], "sensor_fault",
                                f"invalid reading(s): {', '.join(missing)}; "
                                "related watchdog(s) inactive", level="WARN")
         temp = float(temp)
-        vr_temp = float(vr_temp) if isinstance(vr_temp, (int, float)) \
-            and not isinstance(vr_temp, bool) else 0.0
-        power = float(power) if isinstance(power, (int, float)) \
-            and not isinstance(power, bool) else 0.0
-        voltage_in = (info.get("voltage") or 0) / 1000.0  # mV -> V
+        vr_temp = float(vr_temp) if _finite_number(vr_temp) else 0.0
+        power = float(power) if _finite_number(power) else 0.0
+        voltage_in = (float(voltage_raw) / 1000.0  # mV -> V
+                      if _finite_number(voltage_raw) else 0.0)
 
         if voltage_in and (voltage_in < self.limits["min_input_v"] or
                            voltage_in > self.limits["max_input_v"]):
+            self._backoff_freq(
+                f"5V rail {voltage_in:.3f} V outside "
+                f"{self.limits['min_input_v']:g}-{self.limits['max_input_v']:g} V")
             self.alerter.alert(self.cfg["name"], "input_voltage",
-                               f"5V rail out of range: {voltage_in:.2f} V",
+                               f"5V rail out of range: {voltage_in:.3f} V, "
+                               "backing off frequency",
                                level="WARN")
+            return True
 
         # Hard ceilings remain immediate and take priority over every soft
         # margin, regardless of the settle dwell.
@@ -317,6 +528,14 @@ class MinerTuner(threading.Thread):
         # Soft margins back off gradually, at most once per settle_s.  During
         # the dwell, _margin_hold prevents climbing while the other watchdogs
         # remain active.
+        input_margin = float(self.limits.get("input_margin_v", 0))
+        if (input_margin > 0 and voltage_in and
+                voltage_in < self.limits["min_input_v"] + input_margin):
+            return self._margin_backoff(
+                "input_voltage_margin",
+                f"5V rail {voltage_in:.3f} V within {input_margin:g} V of "
+                f"the {self.limits['min_input_v']:g} V minimum",
+                f"soft input-voltage margin at {voltage_in:.3f} V")
         temp_margin = float(self.limits.get("temp_margin_c", 0))
         if (temp_margin > 0 and
                 temp >= self.limits["max_temp"] - temp_margin):
@@ -465,7 +684,7 @@ class MinerTuner(threading.Thread):
             if (time.monotonic() - self._last_climb
                     < float(self.tuning.get("settle_s", 90))):
                 return
-            if self.volt < self.limits["max_core_voltage"]:
+            if self.volt < self._limit("max_core_voltage"):
                 self.volt += int(self.tuning["volt_step"])
                 self._apply(f"support: {hashrate:.0f} GH/s < "
                             f"{expected:.0f} expected")
@@ -495,13 +714,60 @@ class MinerTuner(threading.Thread):
                 return
         if (time.monotonic() - self._last_climb
                 >= float(self.tuning["climb_interval_s"])
-                and self.freq < self.limits["max_frequency"]):
+                and self.freq < self._limit("max_frequency")):
             self.freq += int(self.tuning["freq_step"])
             self._apply(f"stable at {hashrate:.0f} GH/s, climbing")
+
+    def _efficiency(self, info):
+        """Run one efficiency controller step after all watchdogs passed."""
+        if self._margin_hold or self.efficiency is None:
+            return
+        now = time.monotonic()
+        decision = self.efficiency.update(
+            now, now - self._last_climb, (self.freq, self.volt),
+            info.get("power"), pick_hashrate(info))
+        if decision.message and not decision.apply:
+            logger.info("%s: %s", self.cfg["name"], decision.message)
+        for event in decision.events:
+            self.alerter.alert(self.cfg["name"], event.code, event.message,
+                               data=event.data, level=event.level)
+        if decision.apply is None:
+            return
+        pair = decision.apply
+        previous_pair = (self.freq, self.volt)
+        best = self.efficiency.best_pair
+        if best is not None:
+            # Silent-core backoff must revert to the best confirmed voltage,
+            # not to a speculative candidate voltage.
+            self._base_volt = float(best[1])
+        self.freq, self.volt = float(pair[0]), float(pair[1])
+        if self._apply(decision.reason, from_efficiency=True):
+            self._efficiency_failed_apply = None
+            return
+        self._efficiency_failed_apply = (pair, previous_pair)
+        if best is not None:
+            self.freq, self.volt = float(best[0]), float(best[1])
+        # A failed PATCH gets the same dwell as a successful one, avoiding a
+        # tight retry loop against an unresponsive miner.
+        self._last_climb = time.monotonic()
+        self.efficiency.on_apply_failed()
+        self.alerter.alert(
+            self.cfg["name"], "efficiency_apply_failed",
+            f"could not apply {pair[0]} MHz / {pair[1]} mV; "
+            f"{decision.reason}",
+            data={"frequency_mhz": pair[0], "core_voltage_mv": pair[1]},
+            level="ERROR")
 
     # ------------------------------------------------------------- status
 
     def _write_status(self, info, health=None):
+        try:
+            measured_jth = j_per_th(info.get("power"), pick_hashrate(info))
+        except ValueError:
+            measured_jth = None
+        raw_input_voltage = info.get("voltage")
+        input_voltage = (float(raw_input_voltage) / 1000.0
+                         if _finite_number(raw_input_voltage) else 0.0)
         payload = {
             "miner": self.cfg["name"],
             "ip": self.cfg["ip"],
@@ -515,7 +781,8 @@ class MinerTuner(threading.Thread):
                 "chip_temp_c": info.get("temp"),
                 "vr_temp_c": info.get("vrTemp"),
                 "power_w": info.get("power"),
-                "input_v": (info.get("voltage") or 0) / 1000.0,
+                "j_per_th": measured_jth,
+                "input_v": input_voltage,
                 "best_session_diff": info.get("bestDiff"),
                 "accepted_shares": info.get("sharesAccepted"),
                 "rejected_shares": info.get("sharesRejected"),
@@ -533,6 +800,10 @@ class MinerTuner(threading.Thread):
             "safe_configured": bool(
                 self.cfg.get("safe", {}).get("frequency") is not None
                 and self.cfg.get("safe", {}).get("coreVoltage") is not None),
+            "validated_configured": bool(self.validated),
+            "validated_range": self.validated,
+            "efficiency": (None if self.efficiency is None
+                           else self.efficiency.status()),
             "log_stream_connected": bool(
                 self.stream and self.stream.connected_at),
         }
@@ -540,6 +811,56 @@ class MinerTuner(threading.Thread):
         self.alerter.update_status(self.cfg["name"], payload)
 
     # ------------------------------------------------------------- main loop
+
+    def _initialize_base(self, info):
+        """Choose the startup baseline without adopting an unsafe pair."""
+        # An actual pair outside the validated envelope always wins over
+        # adoption, snapshot restoration and hold-mode startup.
+        if self._check_validated(info):
+            return
+        restored = False
+        if self.global_cfg.get("restore_on_start"):
+            restored = self._restore_snapshot()
+            if restored:
+                violation = pair_violation(self.freq, self.volt,
+                                           self.validated)
+                if violation:
+                    self._validated_fallback(f"snapshot {violation}")
+                    return
+                # baseline voltage follows the restored value, not the config
+                self._base_volt = self.volt
+                self._apply("restored snapshot")
+        if not restored:
+            # Without a validated envelope this preserves the legacy behaviour:
+            # adopt the miner's current settings instead of fighting them.
+            if info and _finite_number(info.get("frequency")) \
+                    and info.get("frequency") > 0:
+                self.freq = float(info["frequency"])
+                voltage = info.get("coreVoltage")
+                if _finite_number(voltage) and voltage > 0:
+                    self.volt = float(voltage)
+            # baseline voltage: speculative "support" bumps are reverted to
+            # this value whenever a core-related backoff fires
+            self._base_volt = self.volt
+        if self.cfg["mode"] == "hold":
+            self.freq = float(self.cfg["start"]["frequency"])
+            self.volt = float(self.cfg["start"]["coreVoltage"])
+            self._base_volt = self.volt
+            self._apply("hold mode baseline")
+        if self.cfg["mode"] == "efficiency":
+            # Legacy startup adopts the miner's actual pair.  Efficiency mode
+            # must instead begin inside its effective (validated or hard)
+            # bounds, otherwise the first "baseline" could be an unsafe or
+            # unmeasurable out-of-range pair.
+            bounds = self._efficiency_bounds()
+            frequency = min(max(self.freq, bounds["min_frequency"]),
+                            bounds["max_frequency"])
+            voltage = min(max(self.volt, bounds["min_core_voltage"]),
+                          bounds["max_core_voltage"])
+            if (frequency, voltage) != (self.freq, self.volt):
+                self.freq, self.volt = float(frequency), float(voltage)
+                self._base_volt = self.volt
+                self._apply("efficiency startup clamped to configured bounds")
 
     def _run(self):
         logger.info("%s: tuner starting (%s mode%s)",
@@ -554,26 +875,8 @@ class MinerTuner(threading.Thread):
                 name=f"log-{self.cfg['name']}")
             self.stream.start()
 
-        if self.global_cfg.get("restore_on_start") and self._restore_snapshot():
-            # baseline voltage follows the restored value, not the config
-            self._base_volt = self.volt
-            self._apply("restored snapshot")
-        else:
-            # adopt the miner's current settings as baseline (do not fight
-            # manual changes), unless they are out of bounds
-            info = self.api.get_info()
-            if info and isinstance(info.get("frequency"), (int, float)) \
-                    and info.get("frequency") > 0:
-                self.freq = float(info["frequency"])
-                self.volt = float(info.get("coreVoltage") or self.volt)
-            # baseline voltage: speculative "support" bumps are reverted to
-            # this value whenever a core-related backoff fires
-            self._base_volt = self.volt
-        if self.cfg["mode"] == "hold":
-            self.freq = float(self.cfg["start"]["frequency"])
-            self.volt = float(self.cfg["start"]["coreVoltage"])
-            self._base_volt = self.volt
-            self._apply("hold mode baseline")
+        startup_info = self.api.get_info() or {}
+        self._initialize_base(startup_info)
 
         sample_s = float(self.tuning.get("sample_interval_s", 15))
         self._state = "running"
@@ -582,6 +885,9 @@ class MinerTuner(threading.Thread):
             if info is None:
                 self._api_failures += 1
                 now = time.monotonic()
+                if self.efficiency is not None:
+                    # Never average samples across an API outage.
+                    self._reset_efficiency()
                 if self._unreachable_since is None:
                     self._unreachable_since = now
                 # every 10 consecutive failures (the alerter throttles the
@@ -599,6 +905,11 @@ class MinerTuner(threading.Thread):
                 was_safe = self._safe_mode_active
                 if self._unreachable_since is not None:
                     logger.info("%s: API reachable again", self.cfg["name"])
+                    if self.efficiency is not None:
+                        # Require a fresh post-outage settle and measurement
+                        # window before considering another candidate.
+                        self._last_climb = time.monotonic()
+                        self._reset_efficiency()
                 self._unreachable_since = None
                 self._last_safe_attempt = None
                 self._safe_mode_active = False
@@ -608,16 +919,37 @@ class MinerTuner(threading.Thread):
                 self._state = "running"
                 self._api_failures = 0
                 self._maybe_autodetect_cores(info)
-                # safety first: an overtemp must win over a hang restart
-                acted = self._check_safety(info)
+                # Reject external/out-of-envelope settings before any tuning.
+                # Safety still wins over a hang restart.
+                acted = self._check_validated(info)
+                efficiency_blocked = False
+                if not acted:
+                    if self.cfg["mode"] == "efficiency":
+                        # Efficiency has its own external-pair synchronizer:
+                        # running the legacy synchronizer first could erase
+                        # the uncertain-PATCH marker after the settle dwell.
+                        efficiency_blocked = self._sync_efficiency_pair(info)
+                    else:
+                        self._sync_validated_pair(info)
+                if not acted:
+                    acted = self._check_safety(info)
                 if not acted:
                     acted = self._check_hang(info)
                 if not acted:
                     acted = self._check_thermal(info)
                 if not acted:
                     acted = self._check_cores()
-                if not acted:
-                    self._climb(info)
+                if not acted and not efficiency_blocked:
+                    if self.cfg["mode"] == "efficiency":
+                        self._efficiency(info)
+                    else:
+                        self._climb(info)
+                elif acted and self.efficiency is not None:
+                    # Any watchdog action, including a sensor freeze or a
+                    # failed backoff/restart, invalidates the current search.
+                    # An efficiency_blocked pause has already been handled by
+                    # _sync_efficiency_pair and must retain its PATCH marker.
+                    self._reset_efficiency()
                 health = self.watcher.health() if self.watcher else None
                 self._write_status(info, health)
             self._halt.wait(sample_s)

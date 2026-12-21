@@ -28,13 +28,17 @@ you if the cores do not come back.
 - **Multi-miner**: one daemon, one config, N Bitaxes (Gamma/Ultra/Supra)
 - **Live tuning over the AxeOS API** (`PATCH /api/system`): frequency and
   core voltage changes apply at runtime, mining is never interrupted
-- **Three modes**:
+- **Four modes**:
   - `climb`: raise frequency while the hashrate scales, bump voltage when
-    it does not, back off on any safety limit
+    it does not, back off on any safety limit; this is hashrate-first, with
+    no efficiency/J/TH optimization criterion
   - `thermal`: regulate frequency around a **target chip temperature**
     (climbs when the chip is cooler than target, backs off when hotter;
     adapts by itself to seasons and ambient temperature)
   - `hold`: fixed settings, watchdogs only
+  - `efficiency`: minimise measured **J/TH** with bounded, reversible
+    frequency and voltage steps, an optional J/TH ceiling, and restoration
+    of the best measured pair after a rejected candidate
 - **Watchdogs** (always on): chip/VR temperature ceilings, power cap, 5V
   input rail, frozen hashrate (restart, including a frozen **0 GH/s**),
   invalid sensor readings (a missing/null chip temp **freezes tuning**
@@ -45,6 +49,13 @@ you if the cores do not come back.
   the core window is conclusively clean
 - **Soft safety margins**: configurable temperature, VR-temperature and
   power margins start a gradual backoff before the hard ceilings
+- **Validated operating envelope** (`validated`, optional and per miner):
+  bounds the frequency/voltage search, rejects an out-of-envelope pair at
+  startup and on every subsequent sample, and applies the explicit safe
+  preset instead. No Bitaxe-specific MHz/mV pair is hardcoded
+- **5V rail protection**: an input voltage outside the hard range causes an
+  immediate frequency backoff; `limits.input_margin_v` adds an optional soft
+  low-rail margin before the minimum
 - **Explicit per-miner safe preset**: optional MHz/mV fallback on clean
   shutdown and/or sustained API outage; never inferred from overclocked
   settings
@@ -78,13 +89,13 @@ sudo /opt/bitaxe-autotune/venv/bin/pip install -r /opt/bitaxe-autotune/requireme
 # 3. hand the directory to the service user (it writes log/status/snapshots there)
 sudo chown -R bitaxe:bitaxe /opt/bitaxe-autotune
 
-# 4. configuration: the wizard scans the server's LAN and finds your Bitaxes
+# 4. configuration: the wizard scans the LAN, writes config.json and runs --dry-run
 cd /opt/bitaxe-autotune
 sudo -u bitaxe HOME=/opt/bitaxe-autotune venv/bin/python -m bitaxe_autotune.wizard --out config.json
 #    alternative: sudo cp config.example.json config.json && sudo nano config.json
 #    if the server is not on the miners' LAN: add --cidr 192.168.1.0/24
 
-# 5. validate the config before starting anything
+# 5. after any manual edit, validate the config again before starting anything
 sudo -u bitaxe HOME=/opt/bitaxe-autotune venv/bin/python -m bitaxe_autotune.main -c config.json --dry-run
 
 # 6. recommended: rehearse on the real miners before going live
@@ -116,7 +127,12 @@ set `miners[].password` then).
 The fastest way to a working `config.json`: the wizard scans your network
 for Bitaxes, lets you pick which ones to monitor, asks the few settings
 that matter (mode, target temperature, optional target hashrate, power
-cap, and an optional per-miner safe preset), then writes a validated config.
+cap, optional J/TH ceiling, and an optional per-miner safe preset), then
+writes `config.json` and
+automatically runs the daemon's offline `--dry-run` check in the same process.
+The check prints the config summary and returns a non-zero status on failure;
+it does not contact miners or start tuner threads. After any manual edit,
+rerun `python -m bitaxe_autotune.main -c config.json --dry-run`.
 The non-interactive `--yes` mode leaves the safe preset disabled:
 
 ```bash
@@ -127,10 +143,13 @@ python -m bitaxe_autotune.wizard --yes            # non-interactive (all miners,
 
 Options: `--cidr 192.168.1.0/24` to scan another network, `--probe-timeout 2.0`
 if probes time out on a slow WiFi, `--port` if you
-changed the AxeOS port, `--out` for the output file. A target hashrate is
+changed the AxeOS port, `--out` for the output file. `--scan-only` only lists
+miners: it writes nothing and skips the dry-run. A target hashrate is
 translated into a frequency ceiling (hashrate / `gh_per_mhz`, rounded to the
 frequency step), and the wizard adopts each miner's current settings as its
-starting point.
+starting point. The wizard does not infer a `validated` envelope: add that
+section manually in `config.json` when a miner must be prevented from
+adopting an external overclock.
 
 ## Configuration
 
@@ -140,14 +159,21 @@ See `config.example.json`. Key points:
 |---|---|
 | `miners[].ip` / `name` | address and label of each Bitaxe |
 | `miners[].password` | AxeOS admin password, if you set one (Basic auth `:password`) |
-| `miners[].mode` | `climb`, `thermal` (target temperature) or `hold` |
+| `miners[].mode` | `climb`, `thermal` (target temperature), `hold` or `efficiency` (measured J/TH) |
+| `miners[].validated` | optional per-miner search envelope: `min_frequency`, `max_frequency`, `min_core_voltage`, `max_core_voltage`; omitted bounds inherit `limits`; requires an in-envelope `safe` pair |
 | `log_level` / `log_file` | log verbosity (`INFO`, `DEBUG`...) and file path (see [Logs](#logs)) |
 | `thermal.target_temp` | chip temperature the `thermal` mode regulates around (must stay below `limits.max_temp`) |
 | `thermal.hysteresis_c` | dead-band around the target (no flapping) |
+| `efficiency.window_s` | measurement window per baseline/candidate/restore (default 300 s) |
+| `efficiency.min_samples` | minimum samples in that window (default 3) |
+| `efficiency.min_improvement_ratio` | required relative J/TH improvement (default 0.02, meaning 2%) |
+| `efficiency.max_evaluations` | maximum measured candidate evaluations per search (default 12) |
+| `efficiency.max_j_per_th` | optional J/TH ceiling; `null` disables it (default `null`) |
 | `limits.max_power_w` | per-miner power cap, **default 40 W** |
-| `limits.max_core_voltage` | voltage ceiling for tuning, default **1300 mV** (24/7 safe max for BM13xx) |
+| `limits.max_core_voltage` | outer voltage ceiling for tuning, default **1300 mV**; set a miner-specific `validated` envelope for normal operation |
 | `limits.temp_margin_c` / `vr_temp_margin_c` / `power_margin_w` | soft margins before the corresponding hard ceiling (defaults 3 °C / 5 °C / 2 W; `0` disables one) |
-| `safe.frequency` / `safe.coreVoltage` | optional per-miner fallback pair; both must be set together and stay inside the configured limits |
+| `limits.input_margin_v` | optional low-rail soft margin in volts above `min_input_v` (default `0`, disabled); hard rail violations always back off immediately |
+| `safe.frequency` / `safe.coreVoltage` | optional per-miner fallback pair; both must be set together and stay inside the configured limits; mandatory and inside `validated` when that envelope is present |
 | `safe.on_exit` / `safe.on_unreachable` | enable the fallback on clean shutdown and/or after a sustained API outage (both default `false`) |
 | `safe.unreachable_after_s` | outage delay before the first safe attempt and between retries (default 300 s) |
 | `tuning.gh_per_mhz` | expected scaling (BM1370 ≈ 2.06 GH/s per MHz) |
@@ -159,10 +185,90 @@ See `config.example.json`. Key points:
 | `corewatch.max_backoffs` | backoffs before alerting and holding (default 3) |
 | `alert.webhook_url` | optional POST target (JSON payload) for alerts |
 
-At startup the tuner **adopts the miner's current settings** as its baseline
-(it never fights a manual change), unless `restore_on_start` is set.
+Without `validated`, startup preserves the legacy behaviour: the tuner
+**adopts the miner's current settings** as its baseline, unless
+`restore_on_start` is set. With `validated`, an actual pair outside the
+envelope is never adopted: the tuner applies the configured `safe` pair and
+raises `validated_range`. This check runs at startup and on every sample, so
+an external benchmark or manual tool that reapplies a bad pair is corrected
+repeatedly. An external pair **inside** the envelope is adopted as the new
+baseline after the apply dwell, rather than being reset to the safe pair;
+the normal watchdogs and selected tuning mode still apply.
 
-## Soft margins and safe preset (v1.4.0)
+`start`, `safe`, restored snapshots and every target sent by the tuner are
+kept inside the envelope. The envelope is a configurable **search boundary**,
+not proof that every pair in it is stable 24/7: rehearse with `--no-apply`,
+then supervise a longer run with CoreWatcher and the 5V rail visible.
+
+## Efficiency mode (v1.4.3)
+
+The `efficiency` mode minimises energy per terahash instead of maximising
+hashrate. With power in watts and hashrate in GH/s, the unit conversion is:
+
+```text
+J/TH = power_w * 1000 / hashrate_ghs
+```
+
+For example, 11.2 W at 1236 GH/s is approximately 9.061 J/TH. Lower is
+better. The controller averages power and hashrate over a measurement
+window first, then calculates the ratio from those two averages. It does
+not average instantaneous ratios.
+
+The search is deliberately **local and bounded**, not a guarantee of a
+global optimum or a universal voltage curve:
+
+1. A stable starting pair is measured for `efficiency.window_s`, with at
+   least `efficiency.min_samples` samples. An unstable baseline stops the
+   search with an alert instead of exploring blindly.
+2. From the best retained pair, untried neighbours are tested in this order:
+   frequency minus `tuning.freq_step`, voltage minus `tuning.volt_step`,
+   frequency plus the step, then voltage plus the step. Thus both downward
+   and upward adjustments are possible, one parameter at a time.
+3. A candidate must be stable and improve J/TH by the configured
+   `efficiency.min_improvement_ratio` (default 0.02, or 2%). If an optional
+   `efficiency.max_j_per_th` ceiling is configured, a stable candidate that
+   newly satisfies the ceiling can also be accepted. The ceiling is a
+   constraint and alert threshold, not a reason to maximise J/TH.
+4. After a rejection, the best pair is applied again and a fresh measurement
+   window must confirm its stability before another candidate is tried.
+   Search stops at `efficiency.max_evaluations` or when no untried neighbour
+   remains. The status exposes the hold reason.
+5. Invalid power/hashrate samples clear the current window. Safety actions,
+   API outages and external setting changes reset the search. A failed or
+   uncertain PATCH is not silently reinterpreted as a new external baseline.
+
+The effective bounds are the per-miner `validated` envelope when present,
+otherwise the outer `limits`. A rectangle of bounds is not proof that every
+pair inside it is stable 24/7. Validate the starting pair and the search
+envelope on the actual miner, keep CoreWatcher and thermal/rail protections
+enabled, and rehearse with `--no-apply` before a supervised live run. No
+MHz/mV pair is hardcoded for this mode.
+
+The wizard offers `efficiency` and an optional floating-point J/TH ceiling.
+The remaining advanced settings can be edited in the miner section:
+
+```json
+"efficiency": {
+  "window_s": 300,
+  "min_samples": 3,
+  "min_improvement_ratio": 0.02,
+  "max_evaluations": 12,
+  "max_j_per_th": null
+}
+```
+
+Set `"mode": "efficiency"` only after choosing appropriate bounds for that
+miner. `config.example.json` keeps its existing miners in `climb` mode and
+includes this section as an inactive reference.
+
+Status JSON adds `measured.j_per_th` for the latest instantaneous sample and
+an `efficiency` object containing the controller state, best pair and J/TH,
+ceiling state, evaluation count, sample count and last decision. Alert codes
+include `efficiency_baseline`, `efficiency_accept`, `efficiency_ceiling`,
+`efficiency_ceiling_ok`, `efficiency_hold`, `efficiency_unstable`,
+`efficiency_sensor_fault`, `efficiency_apply_failed` and `efficiency_range`.
+
+## Soft margins, validated envelope and safe preset (v1.4.1)
 
 Hard limits remain immediate and take priority. Before reaching them, the
 tuner can back off progressively:
@@ -173,40 +279,62 @@ tuner can back off progressively:
   `limits.max_vr_temp`;
 - `limits.power_margin_w` (default `2`): same behaviour below
   `limits.max_power_w`.
+- `limits.input_margin_v` (default `0`): starts a gradual backoff when the
+  5V input enters the configured band above `min_input_v` (for example,
+  `0.1` with a 4.8 V minimum starts at 4.9 V). A reading outside
+  `min_input_v`/`max_input_v` bypasses the dwell and backs off immediately.
+  A missing or invalid rail sensor raises `sensor_fault`; its rail watchdog
+  is inactive until a valid reading returns.
 
 Set a margin to `0` to disable it. A soft margin only lowers frequency; it
 never raises voltage. Between two soft backoffs, the normal `settle_s` dwell
 applies: climbing is held, but hang, thermal and silent-core watchdogs keep
 running. Hard ceilings bypass that dwell.
 
-The `safe` preset is **opt-in and per miner**. Never infer it from current or
-start settings, which may be overclocked, and never copy a pair from another
-Bitaxe without validating it on the target machine. Start conservatively,
-check stability and temperatures, then enable the desired triggers. In
-`config.example.json`, the example pair is present but both triggers are
-`false`; the snippet below shows how to enable them after validation:
+The `safe` preset is **opt-in and per miner**, except that it is mandatory
+when `validated` is configured. Never infer it from current or start
+settings, which may be overclocked, and never copy a pair from another Bitaxe
+without validating it on the target machine. Start conservatively, check
+stability and temperatures, then enable the desired triggers. In
+`config.example.json`, `bitaxe-old` uses `climb`, an initial 400–875 MHz /
+1150–1210 mV search envelope and a 525/1150 fallback; `bitaxe-new` keeps its
+optional triggers disabled. The 875/1210 ceiling is only an initial search
+boundary, **not a 24/7 validation**:
 
 ```json
 {
   "miners": [
     {
       "name": "bitaxe-old",
-      "ip": "192.168.1.83",
-      "mode": "thermal",
-      "thermal": { "target_temp": 58, "hysteresis_c": 2 },
+      "ip": "192.168.1.20",
+      "mode": "climb",
+      "start": { "frequency": 525, "coreVoltage": 1150 },
+      "validated": {
+        "min_frequency": 400,
+        "max_frequency": 875,
+        "min_core_voltage": 1150,
+        "max_core_voltage": 1210
+      },
       "limits": {
+        "min_frequency": 400,
+        "max_frequency": 900,
+        "min_core_voltage": 1000,
+        "max_core_voltage": 1300,
         "max_temp": 66,
         "max_vr_temp": 86,
         "max_power_w": 40,
         "temp_margin_c": 3,
         "vr_temp_margin_c": 5,
-        "power_margin_w": 2
+        "power_margin_w": 2,
+        "min_input_v": 4.8,
+        "max_input_v": 5.5,
+        "input_margin_v": 0.1
       },
       "safe": {
         "frequency": 525,
         "coreVoltage": 1150,
         "on_exit": true,
-        "on_unreachable": true,
+        "on_unreachable": false,
         "unreachable_after_s": 300
       }
     }
@@ -224,13 +352,16 @@ check stability and temperatures, then enable the desired triggers. In
   retries after the same delay. This is best-effort: if the miner API is
   unreachable, the safe PATCH can fail too.
 - `safe.frequency` and `safe.coreVoltage` must be set together and remain
-  inside the configured frequency/voltage limits. Enabling either trigger
-  without a pair is rejected by config validation.
+  inside the configured frequency/voltage limits and, when present, inside
+  `validated`. Enabling either trigger without a pair is rejected by config
+  validation.
 
 New alert codes: `overtemp_margin`, `vr_overtemp_margin`, `overpower_margin`,
-`safe_mode`, `safe_mode_failed`. Status JSON exposes `safe_configured` and
-`safe_mode`. With `--no-apply`, margin and safe decisions are only logged;
-no PATCH, restart or webhook is sent.
+`input_voltage`, `input_voltage_margin`, `validated_range`, `safe_mode` and
+`safe_mode_failed`. Status JSON exposes `safe_configured`, `safe_mode`,
+`validated_configured` and `validated_range`. With `--no-apply`, margin,
+envelope and safe decisions are only logged; no PATCH, restart or webhook is
+sent.
 
 If every tuner thread dies, the main process exits non-zero so systemd's
 `Restart=on-failure` can relaunch it. If only one miner thread dies, the
@@ -267,15 +398,18 @@ Where to read them:
 ## Status & alerts
 
 - `status/<miner>.json`: live snapshot (targets, measured hashrate/temps,
-  core health, backoff count), also shown by `--status`.
+  instantaneous J/TH, efficiency search state, core health, backoff count),
+  also shown by `--status`.
 - `snapshots/<miner>.json`: last-known-good settings.
 - Alerts (throttled per event type): unreachable API (the status file then
   shows `"state": "unreachable"` instead of stale values), overtemp,
   overvoltage, frozen hashrate, **silent cores**, silent cores persisting,
   cores recovered, not scaling at the voltage ceiling, invalid sensor
-  readings (`sensor_fault`), soft-margin backoffs, safe-preset success or
-  failure, tuner thread died (the other miners keep running). Status and
-  snapshot files are written atomically.
+  readings (`sensor_fault`), soft-margin backoffs, 5V rail violations,
+  out-of-envelope settings (`validated_range`), safe-preset success or
+  failure, tuner thread died (the other miners keep running). Efficiency
+  mode adds baseline, acceptance, ceiling, hold, instability, sensor, range
+  and PATCH-failure events. Status and snapshot files are written atomically.
 
 ### Webhook formats (Discord, Telegram, generic)
 
@@ -312,22 +446,74 @@ DEGRADED / OK / INCONCLUSIVE verdict.
 ## Tests
 
 ```bash
-python3 -m unittest discover -s tests        # unit tests (83)
-python3 tools/sim_e2e.py                    # end-to-end simulation (8 phases)
+python3 -m unittest discover -s tests        # unit tests (150)
+python3 tools/sim_e2e.py                    # end-to-end simulation (11 phases)
 ```
 
 Unit tests cover the core watcher (including a real-world 64-silent-core
 case), the thermal-mode decisions, hang detection (frozen hashrate, frozen
 0 GH/s), sensor fail-safe, `--no-apply`, core-count autodetection, config
-validation, soft margins, safe presets and daemon exit behaviour. In
-particular, the soft-margin dwell blocks climbing without hiding the hang
-watchdog. `tools/sim_e2e.py` runs a real `MinerTuner` thread against a fake
-AxeOS HTTP server: overtemp backoff, climb on cooldown, restart on frozen
-hashrate, status file, tuning freeze on an invalid chip-temp sensor, a
-`--no-apply` rehearsal that sends zero PATCH, a soft-margin backoff at 64 °C,
-and a clean shutdown whose last PATCH is the configured safe preset.
+validation, soft margins, safe presets, validated envelopes, external
+setting changes, input-rail protection and daemon exit behaviour. The
+efficiency suite covers the J/TH formula and units, averaged windows,
+stable/unstable baselines, downward frequency and voltage candidates,
+acceptance, rejection and restore, optional ceilings, invalid measurements,
+bounds, evaluation limits, reset behaviour, uncertain PATCHes, status and
+configuration validation. Wizard tests cover the automatic dry-run, custom
+output paths, failure propagation, `--scan-only` and proof that no daemon
+tuner is started. In particular, the soft-margin dwell blocks climbing
+without hiding the hang watchdog. `tools/sim_e2e.py` runs a real
+`MinerTuner` thread against a fake AxeOS HTTP server: overtemp backoff,
+climb on cooldown, restart on frozen hashrate, status file, tuning freeze on
+an invalid chip-temp sensor, a `--no-apply` rehearsal that sends zero PATCH,
+a soft-margin backoff at 64 °C, a clean shutdown whose last PATCH is the
+configured safe preset, rejection of 900/1210 at startup and after an
+external change, a soft 5V-margin backoff, and a synthetic J/TH run that
+rejects a downward frequency candidate, restores the best pair, then accepts
+a downward voltage candidate that meets the ceiling.
 
 ## Changelog
+
+### 1.4.3
+- **Measured efficiency mode**: new `efficiency` mode minimises J/TH using
+  averaged power/hashrate windows and bounded, reversible frequency/voltage
+  neighbours. Downward and upward steps are supported, with an optional
+  floating-point J/TH ceiling and a configurable evaluation budget
+- **Safe local search**: unstable baselines hold with an alert; rejected
+  candidates restore the best pair and require a fresh stability window.
+  Safety actions, outages and external changes reset the search, while
+  invalid samples and uncertain PATCHes cannot create a false baseline
+- **Operability**: wizard mode and ceiling prompt, dry-run summary, status
+  J/TH and efficiency fields, alert emoji/codes, example configuration and
+  README documentation are synchronized. `--no-apply` still sends no PATCH,
+  restart, webhook or snapshot
+- **Validation**: 150 unit tests and 11 end-to-end simulation phases,
+  including a synthetic reject/restore/accept J/TH scenario
+
+### 1.4.2
+- **Automatic wizard dry-run**: after writing `config.json`, the wizard now
+  executes the daemon's offline `--dry-run` path directly in the same process,
+  prints its summary and propagates any failure. It honors `--out`; the dry-run
+  itself starts no subprocess, API client or tuner thread and contacts no miner.
+  The preceding LAN scan is unchanged. `--scan-only` still writes nothing and
+  skips validation. After manual edits, rerun the documented `--dry-run` command
+- **Validation**: 112 unit tests and 10 end-to-end simulation phases
+
+### 1.4.1
+- **General validated operating envelope** (`validated`): optional per-miner
+  frequency/voltage bounds, inherited from hard limits when omitted, with
+  validated `start`/`safe` pairs and no hardcoded Bitaxe setting. Out-of-range
+  actual settings are rejected at startup and on every sample, including
+  repeated external changes; in-range external settings become the baseline
+  after the apply dwell instead of being overwritten by a stale target
+- **Hashrate-first climbing stays inside the envelope**: `_apply`, frequency
+  backoffs, voltage support and frequency climbs use the validated bounds.
+  There is no efficiency/J/TH optimization criterion
+- **5V rail hardening**: hard input-voltage violations now back off
+  immediately; optional `limits.input_margin_v` adds a gradual low-rail
+  margin. Invalid numeric sensor values are handled without crashing or
+  tuning on non-finite data
+- **Validation**: 108 unit tests and 10 end-to-end simulation phases
 
 ### 1.4.0
 - **Progressive soft margins** before the hard temperature, VR-temperature
@@ -380,5 +566,6 @@ and a clean shutdown whose last PATCH is the configured safe preset.
   by mrv777: benchmark/safety-limit ideas
 - [ESP-Miner](https://github.com/skot/ESP-Miner) / Bitaxe by skot and
   contributors
+- Special thanks to **Lanfeust09** on Discord.
 
 MIT license, see [LICENSE](LICENSE).
