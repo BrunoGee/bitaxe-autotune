@@ -28,22 +28,13 @@ you if the cores do not come back.
 - **Multi-miner**: one daemon, one config, N Bitaxes (Gamma/Ultra/Supra)
 - **Live tuning over the AxeOS API** (`PATCH /api/system`): frequency and
   core voltage changes apply at runtime, mining is never interrupted
-- **Four modes**:
-  - `climb`: raise frequency while the hashrate scales, bump voltage when
-    it does not, back off on any safety limit; this is hashrate-first, with
-    no efficiency/J/TH optimization criterion
-  - `thermal`: regulate frequency around a **target chip temperature**
-    (climbs when the chip is cooler than target, backs off when hotter;
-    adapts by itself to seasons and ambient temperature)
-  - `hold`: fixed settings, watchdogs only
-  - `efficiency`: minimise measured **J/TH** with bounded, reversible
-    frequency and voltage steps, an optional J/TH ceiling, and restoration
-    of the best measured pair after a rejected candidate
-- **Watchdogs** (always on): chip/VR temperature ceilings, power cap, 5V
-  input rail, frozen hashrate (restart, including a frozen **0 GH/s**),
-  invalid sensor readings (a missing/null chip temp **freezes tuning**
-  instead of letting the frequency rise blind; safety watchdogs always run
-  before the hang restart)
+- **Four tuning modes**: `climb`, `thermal`, `hold`, `efficiency`
+  (see [Tuning modes](#tuning-modes))
+- **Watchdogs** (always on, in every mode): chip/VR temperature ceilings,
+  power cap, 5V input rail, frozen hashrate (restart, including a frozen
+  **0 GH/s**), invalid sensor readings (a missing/null chip temp **freezes
+  tuning** instead of letting the frequency rise blind; safety watchdogs
+  always run before the hang restart)
 - **Silent-core detection** over the WebSocket log stream, with automatic
   frequency backoff (3 attempts) then alert; backoff budget rebuilds once
   the core window is conclusively clean
@@ -151,6 +142,200 @@ starting point. The wizard does not infer a `validated` envelope: add that
 section manually in `config.json` when a miner must be prevented from
 adopting an external overclock.
 
+## Tuning modes
+
+Each miner runs in exactly one of four modes. The mode decides **how the
+tuner chooses the next frequency/voltage pair**; the watchdogs (temperature,
+VR temperature, power, 5V rail, frozen hashrate, silent cores) are always
+active in every mode, including `hold`. Pick the mode per miner in the
+wizard or in `config.json` via `"mode"`.
+
+### `climb` — maximum hashrate
+
+**Goal**: push the hashrate as high as the chip can sustain, without
+crossing any safety limit.
+
+**How it works**:
+
+1. The tuner raises the frequency by `tuning.freq_step` at each
+   `climb_interval_s`, as long as the measured hashrate scales with the
+   expected `gh_per_mhz` ratio.
+2. When the hashrate falls below the expected value (the chip is
+   undervolted for the current clock), the tuner raises the core voltage by
+   `tuning.volt_step` instead of climbing further.
+3. When the voltage reaches its ceiling and the hashrate still does not
+   scale, the tuner backs the frequency off (up to
+   `tuning.max_ceiling_backoffs` times, then holds and alerts).
+4. Any watchdog (overtemp, VR overtemp, overpower, 5V rail, silent cores)
+   immediately backs the frequency off.
+
+**When to use**: you want the highest stable hashrate and accept the
+corresponding power draw. This is the default hashrate-first mode; it does
+not optimise J/TH.
+
+**Key parameters**:
+
+```json
+{
+  "mode": "climb",
+  "tuning": {
+    "freq_step": 25,
+    "volt_step": 10,
+    "gh_per_mhz": 2.06,
+    "climb_interval_s": 300,
+    "settle_s": 90,
+    "stability_ratio": 0.85
+  }
+}
+```
+
+**Typical log output**:
+
+```
+bitaxe-old: 875 MHz / 1180 mV (stable at 1790 GH/s, climbing)
+bitaxe-old: 900 MHz / 1210 mV (support: 1701 GH/s < 1854 expected)
+```
+
+### `thermal` — regulate around a target temperature
+
+**Goal**: keep the chip at a configured temperature by adjusting the
+frequency up or down.
+
+**How it works**:
+
+1. The tuner climbs (same as `climb`) while the chip is **cooler** than
+   `thermal.target_temp` minus `thermal.hysteresis_c`.
+2. When the chip is **hotter** than `target_temp` plus `hysteresis_c`,
+   the tuner backs the frequency off.
+3. The frequency therefore oscillates gently around the target without
+   flapping, and adapts by itself to seasons and ambient temperature.
+
+**When to use**: you want a stable chip temperature (quiet, summer, or a
+miner in a confined space) rather than the absolute maximum hashrate.
+
+**Key parameters**:
+
+```json
+{
+  "mode": "thermal",
+  "thermal": {
+    "target_temp": 60,
+    "hysteresis_c": 3
+  }
+}
+```
+
+`target_temp` must stay below `limits.max_temp`.
+
+### `hold` — fixed settings, watchdogs only
+
+**Goal**: keep the miner at a known-good frequency/voltage pair and never
+change it, while the watchdogs still protect the hardware.
+
+**How it works**:
+
+1. At startup, the tuner applies the configured `start.frequency` and
+   `start.coreVoltage` (or the miner's current settings if no `start` pair
+   is given).
+2. The tuner never climbs or adjusts voltage on its own.
+3. All watchdogs remain active: overtemp, VR overtemp, overpower, 5V rail,
+   frozen hashrate, silent cores. A watchdog backoff still lowers the
+   frequency; the tuner does not climb back up.
+
+**When to use**: you have manually benchmarked a pair and want to lock it,
+or you want pure watchdog protection without any tuning.
+
+**Key parameters**:
+
+```json
+{
+  "mode": "hold",
+  "start": { "frequency": 725, "coreVoltage": 1150 }
+}
+```
+
+### `efficiency` — minimise J/TH (v1.4.3)
+
+**Goal**: minimise energy per terahash (J/TH) instead of maximising
+hashrate.
+
+**How it works**:
+
+1. A stable starting pair is measured for `efficiency.window_s` (with at
+   least `efficiency.min_samples` samples). An unstable baseline stops the
+   search with an alert instead of exploring blindly.
+2. From the best retained pair, untried neighbours are tested in this
+   order: frequency minus `tuning.freq_step`, voltage minus
+   `tuning.volt_step`, frequency plus the step, then voltage plus the
+   step. Thus both downward and upward adjustments are possible, one
+   parameter at a time.
+3. A candidate must be stable and improve J/TH by the configured
+   `efficiency.min_improvement_ratio` (default 2%). If an optional
+   `efficiency.max_j_per_th` ceiling is configured, a stable candidate that
+   newly satisfies the ceiling can also be accepted.
+4. After a rejection, the best pair is applied again and a fresh
+   measurement window must confirm its stability before another candidate
+   is tried. Search stops at `efficiency.max_evaluations` or when no
+   untried neighbour remains.
+5. Safety actions, API outages and external setting changes reset the
+   search. A failed or uncertain PATCH is not silently reinterpreted as a
+   new external baseline.
+
+**When to use**: electricity cost matters more than raw hashrate, or you
+want the miner to run cooler and quieter at a lower voltage.
+
+**Key parameters**:
+
+```json
+{
+  "mode": "efficiency",
+  "efficiency": {
+    "window_s": 300,
+    "min_samples": 3,
+    "min_improvement_ratio": 0.02,
+    "max_evaluations": 12,
+    "max_j_per_th": null
+  }
+}
+```
+
+With power in watts and hashrate in GH/s:
+
+```text
+J/TH = power_w * 1000 / hashrate_ghs
+```
+
+For example, 11.2 W at 1236 GH/s is approximately 9.061 J/TH. Lower is
+better. The controller averages power and hashrate over the window first,
+then calculates the ratio from those two averages (it does not average
+instantaneous ratios).
+
+The search is deliberately **local and bounded**, not a guarantee of a
+global optimum. The effective bounds are the per-miner `validated`
+envelope when present, otherwise the outer `limits`. Set `"mode":
+"efficiency"` only after choosing appropriate bounds for that miner.
+
+Status JSON adds `measured.j_per_th` and an `efficiency` object containing
+the controller state, best pair and J/TH, ceiling state, evaluation count,
+sample count and last decision. Alert codes include `efficiency_baseline`,
+`efficiency_accept`, `efficiency_ceiling`, `efficiency_ceiling_ok`,
+`efficiency_hold`, `efficiency_unstable`, `efficiency_sensor_fault`,
+`efficiency_apply_failed` and `efficiency_range`.
+
+### Mode comparison
+
+| | `climb` | `thermal` | `hold` | `efficiency` |
+|---|---|---|---|---|
+| Adjusts frequency | up and down | up and down | never (watchdogs only) | bounded search |
+| Adjusts voltage | up (support) | up (support) | never | bounded search |
+| Optimises | hashrate | temperature | nothing (fixed) | J/TH |
+| Climbs back after a watchdog backoff | yes | only below target − hysteresis | no | resets search |
+| Typical use | max hashrate | stable temperature | locked pair, protection only | min energy per TH |
+
+In every mode, the watchdogs (chip/VR temperature, power, 5V rail, frozen
+hashrate, silent cores) run before any tuning decision. A safety action
+always wins over the mode's optimisation.
+
 ## Configuration
 
 See `config.example.json`. Key points:
@@ -199,74 +384,6 @@ the normal watchdogs and selected tuning mode still apply.
 kept inside the envelope. The envelope is a configurable **search boundary**,
 not proof that every pair in it is stable 24/7: rehearse with `--no-apply`,
 then supervise a longer run with CoreWatcher and the 5V rail visible.
-
-## Efficiency mode (v1.4.3)
-
-The `efficiency` mode minimises energy per terahash instead of maximising
-hashrate. With power in watts and hashrate in GH/s, the unit conversion is:
-
-```text
-J/TH = power_w * 1000 / hashrate_ghs
-```
-
-For example, 11.2 W at 1236 GH/s is approximately 9.061 J/TH. Lower is
-better. The controller averages power and hashrate over a measurement
-window first, then calculates the ratio from those two averages. It does
-not average instantaneous ratios.
-
-The search is deliberately **local and bounded**, not a guarantee of a
-global optimum or a universal voltage curve:
-
-1. A stable starting pair is measured for `efficiency.window_s`, with at
-   least `efficiency.min_samples` samples. An unstable baseline stops the
-   search with an alert instead of exploring blindly.
-2. From the best retained pair, untried neighbours are tested in this order:
-   frequency minus `tuning.freq_step`, voltage minus `tuning.volt_step`,
-   frequency plus the step, then voltage plus the step. Thus both downward
-   and upward adjustments are possible, one parameter at a time.
-3. A candidate must be stable and improve J/TH by the configured
-   `efficiency.min_improvement_ratio` (default 0.02, or 2%). If an optional
-   `efficiency.max_j_per_th` ceiling is configured, a stable candidate that
-   newly satisfies the ceiling can also be accepted. The ceiling is a
-   constraint and alert threshold, not a reason to maximise J/TH.
-4. After a rejection, the best pair is applied again and a fresh measurement
-   window must confirm its stability before another candidate is tried.
-   Search stops at `efficiency.max_evaluations` or when no untried neighbour
-   remains. The status exposes the hold reason.
-5. Invalid power/hashrate samples clear the current window. Safety actions,
-   API outages and external setting changes reset the search. A failed or
-   uncertain PATCH is not silently reinterpreted as a new external baseline.
-
-The effective bounds are the per-miner `validated` envelope when present,
-otherwise the outer `limits`. A rectangle of bounds is not proof that every
-pair inside it is stable 24/7. Validate the starting pair and the search
-envelope on the actual miner, keep CoreWatcher and thermal/rail protections
-enabled, and rehearse with `--no-apply` before a supervised live run. No
-MHz/mV pair is hardcoded for this mode.
-
-The wizard offers `efficiency` and an optional floating-point J/TH ceiling.
-The remaining advanced settings can be edited in the miner section:
-
-```json
-"efficiency": {
-  "window_s": 300,
-  "min_samples": 3,
-  "min_improvement_ratio": 0.02,
-  "max_evaluations": 12,
-  "max_j_per_th": null
-}
-```
-
-Set `"mode": "efficiency"` only after choosing appropriate bounds for that
-miner. `config.example.json` keeps its existing miners in `climb` mode and
-includes this section as an inactive reference.
-
-Status JSON adds `measured.j_per_th` for the latest instantaneous sample and
-an `efficiency` object containing the controller state, best pair and J/TH,
-ceiling state, evaluation count, sample count and last decision. Alert codes
-include `efficiency_baseline`, `efficiency_accept`, `efficiency_ceiling`,
-`efficiency_ceiling_ok`, `efficiency_hold`, `efficiency_unstable`,
-`efficiency_sensor_fault`, `efficiency_apply_failed` and `efficiency_range`.
 
 ## Soft margins, validated envelope and safe preset (v1.4.1)
 
