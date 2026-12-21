@@ -1,0 +1,94 @@
+{
+  "log_level": "INFO",
+  "log_file": "bitaxe-autotune.log",
+  "status_dir": "status",
+  "snapshot_dir": "snapshots",
+  "restore_on_start": false,
+  "alert": {
+    "webhook_url": null,
+    "command": null,
+    "repeat_alert_s": 3600
+  },
+  "miners": [
+    {
+      "name": "bitaxe-old",
+      "ip": "192.168.1.83",
+      "password": null,
+      "mode": "thermal",
+      "start": { "frequency": 525, "coreVoltage": 1150 },
+      "thermal": { "target_temp": 58, "hysteresis_c": 2 },
+      "limits": {
+        "max_frequency": 900,
+        "min_frequency": 400,
+        "max_core_voltage": 1300,
+        "min_core_voltage": 1000,
+        "max_temp": 66,
+        "max_vr_temp": 86,
+        "max_power_w": 40,
+        "min_input_v": 4.8,
+        "max_input_v": 5.5
+      },
+      "tuning": {
+        "sample_interval_s": 15,
+        "freq_step": 25,
+        "volt_step": 20,
+        "climb_interval_s": 300,
+        "settle_s": 90,
+        "max_ceiling_backoffs": 3,
+        "stability_ratio": 0.92,
+        "gh_per_mhz": 2.06,
+        "hang_identical_reads": 5,
+        "hang_restart_enabled": true
+      },
+      "corewatch": {
+        "enabled": true,
+        "num_cores": 128,
+        "window_s": 600,
+        "min_results": 150,
+        "min_silent_run": 16,
+        "max_backoffs": 3,
+        "backoff_freq_step": 25
+      }
+    },
+    {
+      "name": "bitaxe-new",
+      "ip": "192.168.1.84",
+      "password": null,
+      "mode": "climb",
+      "start": { "frequency": 525, "coreVoltage": 1150 },
+      "thermal": { "target_temp": 60, "hysteresis_c": 2 },
+      "limits": {
+        "max_frequency": 900,
+        "min_frequency": 400,
+        "max_core_voltage": 1300,
+        "min_core_voltage": 1000,
+        "max_temp": 66,
+        "max_vr_temp": 86,
+        "max_power_w": 40,
+        "min_input_v": 4.8,
+        "max_input_v": 5.5
+      },
+      "tuning": {
+        "sample_interval_s": 15,
+        "freq_step": 25,
+        "volt_step": 20,
+        "climb_interval_s": 300,
+        "settle_s": 90,
+        "max_ceiling_backoffs": 3,
+        "stability_ratio": 0.92,
+        "gh_per_mhz": 2.06,
+        "hang_identical_reads": 5,
+        "hang_restart_enabled": true
+      },
+      "corewatch": {
+        "enabled": true,
+        "num_cores": 128,
+        "window_s": 600,
+        "min_results": 150,
+        "min_silent_run": 16,
+        "max_backoffs": 3,
+        "backoff_freq_step": 25
+      }
+    }
+  ]
+}

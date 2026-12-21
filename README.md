@@ -1,0 +1,128 @@
+# bitaxe-autotune
+
+Auto-tuning daemon for Bitaxe miners (AxeOS / ESP-Miner). One Python process
+watches **several Bitaxes** on your network, tunes each one live over its HTTP
+API (no reboot, mining never stops), and watches the one failure mode the
+hashrate alone does not show: **silent cores**.
+
+Inspired by [BitaxePID](https://github.com/kha1n3vol3/BitaxePID) (MIT) and
+[Bitaxe-Hashrate-Benchmark](https://github.com/mrv777/Bitaxe-Hashrate-Benchmark)
+by mrv777. No 15 W cap, no hardcoded limits: everything is configurable.
+
+## Why this exists
+
+A Bitaxe overclocked without enough core voltage does not throw errors or
+reject shares. Whole blocks of ASIC cores silently stop producing valid
+hashes: the hashrate just drops (e.g. 0.9 TH/s instead of 1.8 TH/s at
+900 MHz) while the web UI looks perfectly healthy. ESP-Miner logs each
+accepted share with the core that produced it (`Core: X/Y`): when a
+contiguous block of cores stops appearing, the chip is misbehaving at the
+current frequency/voltage.
+
+bitaxe-autotune streams those logs over WebSocket, detects the silent
+blocks, backs the frequency off automatically (up to 3 times), and alerts
+you if the cores do not come back.
+
+## Features
+
+- **Multi-miner**: one daemon, one config, N Bitaxes (Gamma/Ultra/Supra)
+- **Live tuning over the AxeOS API** (`PATCH /api/system`): frequency and
+  core voltage changes apply at runtime, mining is never interrupted
+- **Three modes**:
+  - `climb`: raise frequency while the hashrate scales, bump voltage when
+    it does not, back off on any safety limit
+  - `thermal`: regulate frequency around a **target chip temperature**
+    (climbs when the chip is cooler than target, backs off when hotter;
+    adapts by itself to seasons and ambient temperature)
+  - `hold`: fixed settings, watchdogs only
+- **Watchdogs** (always on): chip/VR temperature ceilings, power cap, 5V
+  input rail, frozen hashrate (restart)
+- **Silent-core detection** over the WebSocket log stream, with automatic
+  frequency backoff (3 attempts) then alert; backoff budget rebuilds once
+  the core window is conclusively clean
+- **Alerts**: log, per-miner status JSON, optional webhook (JSON POST)
+  and/or shell command, throttled per event type
+- Pure Python stdlib core; single optional dependency
+  (`websocket-client`) for core watching
+
+## Install (Ubuntu server)
+
+```bash
+sudo mkdir -p /opt/bitaxe-autotune && cd /opt/bitaxe-autotune
+# copy the project files into /opt/bitaxe-autotune, then:
+sudo python3 -m venv venv
+sudo venv/bin/pip install -r requirements.txt
+sudo cp config.example.json config.json && sudo nano config.json
+sudo cp systemd/bitaxe-autotune.service /etc/systemd/system/
+# edit the unit: User, WorkingDirectory, ExecStart paths (venv python)
+sudo systemctl daemon-reload
+sudo systemctl enable --now bitaxe-autotune
+journalctl -u bitaxe-autotune -f
+```
+
+Requires Python 3.9+, a Bitaxe running ESP-Miner v2.15.x, and network access
+from the server to the miners (default port 80).
+
+## Configuration
+
+See `config.example.json`. Key points:
+
+| Field | Meaning |
+|---|---|
+| `miners[].ip` / `name` | address and label of each Bitaxe |
+| `miners[].password` | AxeOS admin password, if you set one (Basic auth `:password`) |
+| `miners[].mode` | `climb`, `thermal` (target temperature) or `hold` |
+| `thermal.target_temp` | chip temperature the `thermal` mode regulates around (must stay below `limits.max_temp`) |
+| `thermal.hysteresis_c` | dead-band around the target (no flapping) |
+| `limits.max_power_w` | per-miner power cap, **default 40 W** |
+| `limits.max_core_voltage` | voltage ceiling for tuning, default **1300 mV** (24/7 safe max for BM13xx) |
+| `tuning.gh_per_mhz` | expected scaling (BM1370 ≈ 2.06 GH/s per MHz) |
+| `tuning.settle_s` | minimum dwell between voltage/frequency corrections (default 90 s) |
+| `tuning.max_ceiling_backoffs` | frequency drops at the voltage ceiling before alerting and holding (default 3) |
+| `corewatch.min_silent_run` | contiguous silent cores that trigger a backoff (default 16) |
+| `corewatch.max_backoffs` | backoffs before alerting and holding (default 3) |
+| `alert.webhook_url` | optional POST target (JSON payload) for alerts |
+
+At startup the tuner **adopts the miner's current settings** as its baseline
+(it never fights a manual change), unless `restore_on_start` is set.
+
+## Status & alerts
+
+- `status/<miner>.json`: live snapshot (targets, measured hashrate/temps,
+  core health, backoff count), also shown by `--status`.
+- `snapshots/<miner>.json`: last-known-good settings.
+- Alerts (throttled per event type): unreachable API, overtemp, overvoltage,
+  frozen hashrate, **silent cores**, silent cores persisting, cores recovered,
+  not scaling at the voltage ceiling.
+
+## Offline analyzer
+
+`tools/parse_log.py` performs the same silent-core analysis on a raw log
+extract (no daemon needed):
+
+```bash
+python3 tools/parse_log.py bitaxe-log.txt --num-cores 128
+```
+
+Prints the per-core histogram, the largest contiguous silent run and a
+DEGRADED / OK / INCONCLUSIVE verdict.
+
+## Tests
+
+```bash
+python3 -m unittest discover -s tests
+```
+
+Covers the core watcher (including a real-world 64-silent-core case) and the
+thermal-mode decisions.
+
+## Credits & license
+
+- [BitaxePID](https://github.com/kha1n3vol3/BitaxePID) (MIT) by kha1n3vol3:
+  API patterns and PID tuning inspiration
+- [Bitaxe-Hashrate-Benchmark](https://github.com/mrv777/Bitaxe-Hashrate-Benchmark)
+  by mrv777: benchmark/safety-limit ideas
+- [ESP-Miner](https://github.com/skot/ESP-Miner) / Bitaxe by skot and
+  contributors
+
+MIT license, see [LICENSE](LICENSE).

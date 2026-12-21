@@ -1,0 +1,81 @@
+"""WebSocket log stream: feeds CoreWatcher with per-core hits.
+
+Connects to ws://<ip>/api/ws (the same log feed the AxeOS web UI shows) and
+parses `asic_result` lines such as:
+
+  I (590528459) asic_result: ID: 15, ASIC nr: 0, Core: 97/14, ver: 2003C000
+  Nonce 295CA3C3 diff 838.5 of 2048.
+
+Requires `websocket-client` (the only non-stdlib dependency). The import is
+lazy and failure is non-fatal: without the library, core watching is simply
+disabled while tuning keeps running.
+"""
+
+import logging
+import re
+import threading
+import time
+
+logger = logging.getLogger(__name__)
+
+RESULT_RE = re.compile(
+    r"asic_result.*?ASIC\s*nr:?\s*(\d+).*?[Cc]ore:?\s*(\d+)\s*/\s*(\d+)",
+    re.IGNORECASE)
+
+
+class LogStream(threading.Thread):
+    """Streams /api/ws log lines and reports per-core hits."""
+
+    def __init__(self, ip, password=None, on_result=None,
+                 reconnect_s=5.0, name="logstream"):
+        super().__init__(name=name, daemon=True)
+        self.ip = ip
+        self.password = password
+        self.on_result = on_result
+        self.reconnect_s = reconnect_s
+        self.connected_at = None
+        self._halt = threading.Event()
+
+    def stop(self):
+        self._halt.set()
+
+    def run(self):
+        try:
+            import websocket  # websocket-client
+        except ImportError:
+            logger.warning(
+                "websocket-client is not installed; core watching disabled "
+                "for %s (pip install websocket-client)", self.ip)
+            return
+
+        while not self._halt.is_set():
+            try:
+                url = f"ws://{self.ip}/api/ws"
+                ws = websocket.WebSocketApp(
+                    url,
+                    on_open=lambda w: self._on_open(),
+                    on_message=self._on_message,
+                    on_error=lambda w, err: logger.debug(
+                        "ws %s error: %s", self.ip, err),
+                    on_close=lambda w, code, msg: logger.debug(
+                        "ws %s closed: %s %s", self.ip, code, msg))
+                ws.run_forever(ping_interval=20, ping_timeout=10)
+            except Exception as err:  # noqa: BLE001 - defensive on sockets
+                logger.debug("ws %s crashed: %s", self.ip, err)
+            self.connected_at = None
+            if not self._halt.is_set():
+                self._halt.wait(self.reconnect_s)
+
+    def _on_open(self):
+        self.connected_at = time.monotonic()
+        logger.info("log stream connected: %s", self.ip)
+
+    def _on_message(self, _ws, message):
+        if not self.on_result:
+            return
+        for match in RESULT_RE.finditer(message):
+            try:
+                self.on_result(int(match.group(1)), int(match.group(2)),
+                               message)
+            except (ValueError, TypeError):
+                continue

@@ -1,0 +1,20 @@
+[Unit]
+Description=Bitaxe autotune daemon (multi-miner tuning + silent-core watch)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=bitaxe
+Group=bitaxe
+WorkingDirectory=/opt/bitaxe-autotune
+ExecStart=/opt/bitaxe-autotune/venv/bin/python -m bitaxe_autotune.main -c /opt/bitaxe-autotune/config.json
+Restart=on-failure
+RestartSec=10
+# hardening
+NoNewPrivileges=true
+ProtectHome=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
