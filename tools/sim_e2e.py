@@ -5,7 +5,8 @@ Scenario: the miner reports 70 C (above the 66 C ceiling) at 600 MHz.
 Expected: the tuner adopts the current settings, then backs the frequency
 off every cycle (PATCH calls with decreasing frequency) and emits throttled
 overtemp alerts. Then the temp drops to 50 C and mode=climb should raise
-the frequency again.
+the frequency again. Later phases cover the soft margin at 64 C and the
+safe preset applied on a clean shutdown.
 
 Run: python3 tools/sim_e2e.py
 """
@@ -101,6 +102,7 @@ def main():
     alerter = Alerter(cfg["global"]["status_dir"])
     tuner = MinerTuner(cfg["miners"][0], cfg["global"], alerter)
     tuner.start()
+    running_tuners = [tuner]
     try:
         # phase 1: 70 C -> safety backoffs (600 adopted from the API, then
         # the first PATCH is already the backoff 600 -> 575)
@@ -136,9 +138,98 @@ def main():
         assert status["miner"] == "sim" and "corewatch" in status
         assert status["measured"]["chip_temp_c"] == 50.0
         print("phase 4 OK: status JSON written:", json.dumps(status["target"]))
-    finally:
+
+        # phase 5: invalid chip-temp sensor -> tuning must freeze (no PATCH)
+        STATE["vary"] = True        # fluctuating hashrate: no hang involved
+        STATE["hashRate"] = 2000.0
+        STATE["temp"] = None        # sensor reads null
+        before = len(STATE["patches"])
+        time.sleep(1.2)
+        assert len(STATE["patches"]) == before, \
+            "tuner acted while the chip-temp sensor was invalid"
+        print("phase 5 OK: tuning frozen on invalid chip-temp reading")
+
+        # phase 6: --no-apply rehearsal -> decisions logged, zero PATCH sent
         tuner.stop()
         tuner.join(timeout=5)
+        STATE["temp"] = 50.0
+        before = len(STATE["patches"])
+        rehearsal = MinerTuner(
+            cfg["miners"][0], cfg["global"],
+            Alerter(cfg["global"]["status_dir"], dry_run=True),
+            no_apply=True)
+        running_tuners.append(rehearsal)
+        rehearsal.start()
+        time.sleep(1.2)
+        rehearsal.stop()
+        rehearsal.join(timeout=5)
+        assert len(STATE["patches"]) == before, \
+            "no-apply tuner sent PATCH requests to the miner"
+        print("phase 6 OK: no-apply rehearsal sent zero PATCH")
+
+        # phase 7: 64 C is below the 66 C hard ceiling but inside the
+        # default 3 C soft margin -> gradual backoff, not a hard overtemp.
+        STATE["temp"] = 64.0
+        STATE["hashRate"] = 2000.0
+        STATE["vary"] = True
+        before = len(STATE["patches"])
+        margin = MinerTuner(
+            cfg["miners"][0], cfg["global"],
+            Alerter(cfg["global"]["status_dir"]))
+        running_tuners.append(margin)
+        margin.start()
+        time.sleep(1.4)
+        margin.stop()
+        margin.join(timeout=5)
+        assert not margin.is_alive(), "margin tuner did not stop"
+        margin_freqs = [p["frequency"] for p in STATE["patches"][before:]]
+        assert margin_freqs, "soft margin produced no PATCH"
+        assert margin_freqs[0] == 575, \
+            f"expected soft backoff from adopted 600 MHz: {margin_freqs}"
+        assert all(f < 600 for f in margin_freqs), margin_freqs
+        print(f"phase 7 OK: soft margin at 64 C backoff {margin_freqs}")
+
+        # phase 8: clean stop applies the explicit safe preset last.  The
+        # fake miner reports 600 MHz, capped here so no climb adds noise.
+        safe_raw = json.loads(json.dumps(cfg_raw))
+        safe_raw["status_dir"] = tempfile.mkdtemp()
+        safe_raw["snapshot_dir"] = tempfile.mkdtemp()
+        safe_raw["miners"][0]["limits"]["max_frequency"] = 600
+        safe_raw["miners"][0]["safe"] = {
+            "frequency": 525, "coreVoltage": 1150,
+            "on_exit": True, "on_unreachable": False,
+            "unreachable_after_s": 300,
+        }
+        with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as fh:
+            json.dump(safe_raw, fh)
+            safe_path = fh.name
+        try:
+            safe_cfg = load_config(safe_path)
+        finally:
+            os.unlink(safe_path)
+        STATE["temp"] = 50.0
+        STATE["hashRate"] = 2000.0
+        STATE["vary"] = True
+        before = len(STATE["patches"])
+        safe_tuner = MinerTuner(
+            safe_cfg["miners"][0], safe_cfg["global"],
+            Alerter(safe_cfg["global"]["status_dir"]))
+        running_tuners.append(safe_tuner)
+        safe_tuner.start()
+        time.sleep(0.8)
+        safe_tuner.stop()
+        safe_tuner.join(timeout=5)
+        assert not safe_tuner.is_alive(), "safe tuner did not stop"
+        safe_patches = STATE["patches"][before:]
+        assert safe_patches, "clean shutdown produced no safe PATCH"
+        assert safe_patches[-1]["frequency"] == 525, safe_patches
+        assert safe_patches[-1]["coreVoltage"] == 1150, safe_patches
+        print("phase 8 OK: clean shutdown applied safe preset last",
+              safe_patches[-1])
+    finally:
+        for item in running_tuners:
+            item.stop()
+            item.join(timeout=5)
         srv.shutdown()
     print("E2E SIMULATION PASSED")
 

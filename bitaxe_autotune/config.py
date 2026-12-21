@@ -3,6 +3,7 @@
 import copy
 import json
 import logging
+import math
 
 logger = logging.getLogger(__name__)
 
@@ -17,6 +18,24 @@ DEFAULT_GLOBAL = {
         "command": None,
         "repeat_alert_s": 3600,
     },
+    # HTTP client behaviour towards the miners (all configurable so a slow
+    # WiFi or a loaded miner can be accommodated without touching the code)
+    "api": {
+        "timeout_s": 10,
+        "retries": 3,
+        "retry_sleep_s": 2.0,
+    },
+}
+
+# A safe preset is deliberately opt-in: a frequency/voltage pair that is
+# safe on one Bitaxe is not necessarily safe on another one.  The example
+# config shows how to enable it after validating the pair on each miner.
+DEFAULT_SAFE = {
+    "frequency": None,
+    "coreVoltage": None,
+    "on_exit": False,
+    "on_unreachable": False,
+    "unreachable_after_s": 300.0,
 }
 
 DEFAULT_LIMITS = {
@@ -27,6 +46,11 @@ DEFAULT_LIMITS = {
     "max_temp": 66,
     "max_vr_temp": 86,
     "max_power_w": 40,
+    # Soft margins start a gradual backoff before the hard ceilings above.
+    # Set a margin to 0 to disable that soft threshold.
+    "temp_margin_c": 3.0,
+    "vr_temp_margin_c": 5.0,
+    "power_margin_w": 2.0,
     "min_input_v": 4.8,
     "max_input_v": 5.5,
 }
@@ -112,7 +136,12 @@ def load_config(path):
             "tuning": _deep_merge(DEFAULT_TUNING, miner.get("tuning", {})),
             "thermal": _deep_merge(DEFAULT_THERMAL, miner.get("thermal", {})),
             "corewatch": _deep_merge(DEFAULT_COREWATCH, miner.get("corewatch", {})),
+            "safe": _deep_merge(DEFAULT_SAFE, miner.get("safe") or {}),
         }
+        # whether num_cores was explicitly set by the user: if not, the
+        # tuner derives it from the asicModel reported by the miner
+        entry["corewatch"]["num_cores_auto"] = \
+            "num_cores" not in (miner.get("corewatch") or {})
         if entry["mode"] not in MODES:
             raise ValueError(f"miners[{i}].mode must be one of "
                              f"{', '.join(MODES)}")
@@ -154,6 +183,68 @@ def load_config(path):
         if int(cw["max_backoffs"]) < 0:
             raise ValueError(f"miners[{i}]: corewatch.max_backoffs must be "
                              ">= 0")
+        api = cfg["global"].get("api", {})
+        if api.get("timeout_s", 10) <= 0:
+            raise ValueError("global.api.timeout_s must be > 0")
+        if int(api.get("retries", 3)) < 1:
+            raise ValueError("global.api.retries must be >= 1")
+        if api.get("retry_sleep_s", 2.0) < 0:
+            raise ValueError("global.api.retry_sleep_s must be >= 0")
+
+        # Soft safety margins are numeric and must leave a positive band
+        # between the soft threshold and zero.  A zero margin disables it.
+        for key in ("temp_margin_c", "vr_temp_margin_c", "power_margin_w"):
+            value = lim[key]
+            if (isinstance(value, bool) or
+                    not isinstance(value, (int, float)) or
+                    not math.isfinite(value) or value < 0):
+                raise ValueError(f"miners[{i}]: limits.{key} must be a "
+                                 "finite number >= 0")
+        for margin_key, ceiling_key in (
+                ("temp_margin_c", "max_temp"),
+                ("vr_temp_margin_c", "max_vr_temp"),
+                ("power_margin_w", "max_power_w")):
+            if lim[margin_key] >= lim[ceiling_key]:
+                raise ValueError(f"miners[{i}]: limits.{margin_key} must be "
+                                 f"< limits.{ceiling_key}")
+
+        # The safe preset is per miner and opt-in.  Never infer it from the
+        # current/start settings: those may be overclocked and unstable.
+        safe = entry["safe"]
+        for key in ("on_exit", "on_unreachable"):
+            if not isinstance(safe[key], bool):
+                raise ValueError(f"miners[{i}]: safe.{key} must be true or false")
+        delay = safe["unreachable_after_s"]
+        if (isinstance(delay, bool) or
+                not isinstance(delay, (int, float)) or
+                not math.isfinite(delay) or delay <= 0):
+            raise ValueError(f"miners[{i}]: safe.unreachable_after_s must be "
+                             "a finite number > 0")
+        safe_freq = safe.get("frequency")
+        safe_volt = safe.get("coreVoltage")
+        if (safe_freq is None) != (safe_volt is None):
+            raise ValueError(f"miners[{i}]: safe.frequency and "
+                             "safe.coreVoltage must be set together")
+        if safe_freq is not None:
+            for key, value in (("frequency", safe_freq),
+                               ("coreVoltage", safe_volt)):
+                if (isinstance(value, bool) or
+                        not isinstance(value, (int, float)) or
+                        not math.isfinite(value) or value <= 0 or
+                        int(value) != value):
+                    raise ValueError(f"miners[{i}]: safe.{key} must be a "
+                                     "positive whole number")
+            safe["frequency"] = int(safe_freq)
+            safe["coreVoltage"] = int(safe_volt)
+            if not lim["min_frequency"] <= safe["frequency"] <= lim["max_frequency"]:
+                raise ValueError(f"miners[{i}]: safe.frequency must be within "
+                                 "the configured frequency limits")
+            if not lim["min_core_voltage"] <= safe["coreVoltage"] <= lim["max_core_voltage"]:
+                raise ValueError(f"miners[{i}]: safe.coreVoltage must be within "
+                                 "the configured voltage limits")
+        if (safe["on_exit"] or safe["on_unreachable"]) and safe_freq is None:
+            raise ValueError(f"miners[{i}]: safe.on_exit/on_unreachable "
+                             "require safe.frequency and safe.coreVoltage")
         cfg["miners"].append(entry)
 
     logger.info("Config loaded: %d miner(s): %s",

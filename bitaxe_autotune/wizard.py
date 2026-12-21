@@ -23,8 +23,9 @@ import sys
 import urllib.request
 
 from .config import (DEFAULT_COREWATCH, DEFAULT_GLOBAL, DEFAULT_LIMITS,
-                     DEFAULT_THERMAL, DEFAULT_TUNING, _deep_merge,
-                     load_config)
+                     DEFAULT_SAFE, DEFAULT_THERMAL, DEFAULT_TUNING,
+                     _deep_merge, load_config)
+from .corewatcher import cores_for_model
 
 PROBE_PATH = "/api/system/info"
 PROBE_TIMEOUT = 0.8
@@ -154,6 +155,25 @@ def build_entry(ip, info, answers):
     tuning = _deep_merge(DEFAULT_TUNING, {})
     thermal = _deep_merge(DEFAULT_THERMAL, {})
     corewatch = _deep_merge(DEFAULT_COREWATCH, {})
+    safe = _deep_merge(DEFAULT_SAFE, {})
+    safe_frequency = answers.get("safe_frequency")
+    safe_voltage = answers.get("safe_voltage")
+    if (safe_frequency is None) != (safe_voltage is None):
+        raise ValueError("safe frequency and voltage must be set together")
+    if safe_frequency is not None:
+        safe.update({
+            "frequency": safe_frequency,
+            "coreVoltage": safe_voltage,
+            "on_exit": bool(answers.get("safe_on_exit", True)),
+            "on_unreachable": bool(answers.get("safe_on_unreachable", False)),
+            "unreachable_after_s": answers.get(
+                "safe_unreachable_after_s", 300),
+        })
+    # fill the core count from the detected ASIC model when known, so the
+    # user never has to look it up (BM1370 -> 128, BM1366 -> 80, ...)
+    detected_cores = cores_for_model(info.get("asicModel"))
+    if detected_cores:
+        corewatch["num_cores"] = detected_cores
 
     if answers.get("target_hashrate"):
         limits["max_frequency"] = hashrate_to_max_frequency(
@@ -184,6 +204,7 @@ def build_entry(ip, info, answers):
         "limits": limits,
         "tuning": tuning,
         "corewatch": corewatch,
+        "safe": safe,
     }
 
 
@@ -223,6 +244,25 @@ def prompt_entry(ip, info):
         "target hashrate (GH/s, caps the frequency; empty = no cap)",
         None, lo=100, hi=3000, optional=True)
     answers["max_power"] = ask_int("max power (W)", 40, lo=5, hi=60)
+    while True:
+        answers["safe_frequency"] = ask_int(
+            "safe frequency in MHz (empty = no safe preset)", None,
+            lo=100, hi=2000, optional=True)
+        answers["safe_voltage"] = ask_int(
+            "safe core voltage in mV (empty = no safe preset)", None,
+            lo=800, hi=1500, optional=True)
+        if ((answers["safe_frequency"] is None)
+                == (answers["safe_voltage"] is None)):
+            break
+        print("  enter both safe values, or leave both empty")
+    if answers["safe_frequency"] is not None:
+        answers["safe_on_exit"] = ask_choice(
+            "apply safe preset on clean exit? (y/n)", ("y", "n"), "y") == "y"
+        answers["safe_on_unreachable"] = ask_choice(
+            "apply safe preset after API outage? (y/n)", ("y", "n"), "n") == "y"
+        answers["safe_unreachable_after_s"] = ask_int(
+            "API outage delay before safe preset (seconds)", 300,
+            lo=10, hi=86400)
     answers["password"] = ask("AxeOS web password (empty = none)", "")
     return answers
 
@@ -235,6 +275,11 @@ def default_entry_answers(ip, info):
         "target_temp": 58,
         "target_hashrate": None,
         "max_power": 40,
+        "safe_frequency": None,
+        "safe_voltage": None,
+        "safe_on_exit": False,
+        "safe_on_unreachable": False,
+        "safe_unreachable_after_s": 300,
         "password": "",
     }
 
@@ -249,6 +294,10 @@ def main(argv=None):
                         help="network to scan (default: local /24)")
     parser.add_argument("--port", type=int, default=80,
                         help="AxeOS port (default 80)")
+    parser.add_argument("--probe-timeout", type=float, default=PROBE_TIMEOUT,
+                        help=f"seconds to wait for each probe (default "
+                             f"{PROBE_TIMEOUT}); raise it on a slow/loaded "
+                             "WiFi so miners are not missed")
     parser.add_argument("--scan-only", action="store_true",
                         help="only list detected miners, write nothing")
     parser.add_argument("--out", default="config.json",
@@ -260,7 +309,7 @@ def main(argv=None):
 
     cidr = args.cidr or local_cidr()
     print(f"scanning {cidr} (port {args.port}) for Bitaxes ...")
-    found = scan(cidr, port=args.port,
+    found = scan(cidr, port=args.port, timeout=args.probe_timeout,
                  on_found=lambda ip, info: print(f"  found: {describe(ip, info)}"))
 
     if not found:
@@ -286,7 +335,11 @@ def main(argv=None):
     for ip, info in found:
         answers = (default_entry_answers(ip, info) if args.yes
                    else prompt_entry(ip, info))
-        miners.append(build_entry(ip, info, answers))
+        try:
+            miners.append(build_entry(ip, info, answers))
+        except ValueError as err:
+            print(f"invalid settings for {ip}: {err}", file=sys.stderr)
+            return 2
 
     config = _deep_merge(DEFAULT_GLOBAL, {})
     config.pop("miners", None)

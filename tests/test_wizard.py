@@ -106,6 +106,13 @@ class TestWizard(unittest.TestCase):
         # target 65 -> hard ceiling max(66, 65+4) = 69
         self.assertEqual(entry["limits"]["max_temp"], 69)
 
+    def test_build_entry_autofills_core_count(self):
+        info = {"asicModel": "BM1366", "frequency": 525, "coreVoltage": 1150}
+        entry = build_entry("10.0.0.5", info, {
+            "name": "x", "mode": "thermal", "target_temp": 58,
+            "target_hashrate": None, "max_power": 40, "password": ""})
+        self.assertEqual(entry["corewatch"]["num_cores"], 80)
+
     def test_select_miners_keeps_confirmed(self):
         found = [("10.0.0.1", {"hostname": "a"}),
                  ("10.0.0.2", {"hostname": "b"}),

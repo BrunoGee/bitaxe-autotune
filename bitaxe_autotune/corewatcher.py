@@ -15,6 +15,26 @@ from dataclasses import dataclass, field
 
 logger = logging.getLogger(__name__)
 
+# Core count per ASIC model, as reported by /api/system/info (asicModel).
+# Used to auto-fill corewatch.num_cores when the user did not set it.
+ASIC_CORES = {
+    "BM1366": 80,
+    "BM1368": 120,
+    "BM1370": 128,
+    "BM1397": 128,
+}
+
+
+def cores_for_model(asic_model):
+    """Return the core count for an ASIC model string, or None if unknown.
+
+    Accepts small variations ('BM1370', 'bm1370', 'BM1370 rev A').
+    """
+    if not isinstance(asic_model, str):
+        return None
+    key = asic_model.strip().upper().split()[0] if asic_model.strip() else ""
+    return ASIC_CORES.get(key)
+
 
 @dataclass
 class CoreHealth:
@@ -79,8 +99,11 @@ class CoreWatcher:
 
         if total < self.min_results:
             self._last_degraded = False
+            # report the cores actually seen, not num_cores: the status JSON
+            # must not claim all cores are active on an inconclusive window
+            active = sum(1 for c in counts if c > 0)
             return CoreHealth(ok=True, total_results=total,
-                              active_cores=self.num_cores,
+                              active_cores=active,
                               reason=f"only {total} results in window "
                                      f"(< {self.min_results}), not conclusive")
 

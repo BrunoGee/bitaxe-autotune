@@ -11,6 +11,8 @@ WorkingDirectory=/opt/bitaxe-autotune
 ExecStart=/opt/bitaxe-autotune/venv/bin/python -m bitaxe_autotune.main -c /opt/bitaxe-autotune/config.json
 Restart=on-failure
 RestartSec=10
+# Allow the per-miner clean-shutdown safe PATCH to finish.
+TimeoutStopSec=120
 # hardening
 NoNewPrivileges=true
 ProtectHome=true

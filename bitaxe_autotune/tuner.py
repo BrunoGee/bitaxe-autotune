@@ -22,7 +22,7 @@ import time
 from collections import deque
 
 from .api import AxeOSClient
-from .corewatcher import CoreWatcher
+from .corewatcher import CoreWatcher, cores_for_model
 from .logstream import LogStream
 
 logger = logging.getLogger(__name__)
@@ -38,13 +38,21 @@ def pick_hashrate(info):
 
 
 class MinerTuner(threading.Thread):
-    def __init__(self, miner_cfg, global_cfg, alerter):
+    def __init__(self, miner_cfg, global_cfg, alerter, no_apply=False):
         super().__init__(name=f"tuner-{miner_cfg['name']}", daemon=True)
         self.cfg = miner_cfg
         self.global_cfg = global_cfg
         self.alerter = alerter
+        # --no-apply: rehearse only. Decisions are computed and logged, but
+        # nothing is sent to the miner (no PATCH, no restart, no snapshot)
+        self.no_apply = bool(no_apply)
+        api_cfg = global_cfg.get("api", {})
         self.api = AxeOSClient(miner_cfg["ip"],
-                               password=miner_cfg.get("password"))
+                               password=miner_cfg.get("password"),
+                               timeout=float(api_cfg.get("timeout_s", 10)),
+                               retries=int(api_cfg.get("retries", 3)),
+                               retry_sleep=float(
+                                   api_cfg.get("retry_sleep_s", 2.0)))
         self.limits = miner_cfg["limits"]
         self.tuning = miner_cfg["tuning"]
         self.thermal = miner_cfg["thermal"]
@@ -66,6 +74,9 @@ class MinerTuner(threading.Thread):
         self.freq = float(miner_cfg["start"]["frequency"])
         self.volt = float(miner_cfg["start"]["coreVoltage"])
         self._api_failures = 0
+        self._unreachable_since = None
+        self._safe_mode_active = False
+        self._last_safe_attempt = None
         self._hashrate_hist = deque(maxlen=int(self.tuning["hang_identical_reads"]))
         self._ever_positive_hashrate = False
         self._last_climb = 0.0
@@ -73,7 +84,11 @@ class MinerTuner(threading.Thread):
         self._ceiling_backoffs = 0
         self._clean_cycles = 0
         self._base_volt = float(miner_cfg["start"]["coreVoltage"])
+        self._cores_autodetected = False
         self._last_status = {}
+        # A soft margin blocks climbing, but must not hide the other
+        # watchdogs while waiting for the next backoff dwell.
+        self._margin_hold = False
 
     # ------------------------------------------------------------- helpers
 
@@ -90,10 +105,13 @@ class MinerTuner(threading.Thread):
         try:
             os.makedirs(self.global_cfg.get("snapshot_dir", "snapshots"),
                         exist_ok=True)
-            with open(self._snapshot_path(), "w", encoding="utf-8") as fh:
+            # atomic write: a kill mid-write must not leave a corrupt file
+            tmp = self._snapshot_path() + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as fh:
                 json.dump({"frequency": self.freq, "coreVoltage": self.volt,
                            "ts": time.strftime("%Y-%m-%dT%H:%M:%S%z")},
                           fh, indent=2)
+            os.replace(tmp, self._snapshot_path())
         except OSError as err:
             logger.warning("cannot save snapshot: %s", err)
 
@@ -113,6 +131,13 @@ class MinerTuner(threading.Thread):
                         self.limits["max_frequency"])
         self.volt = min(max(self.volt, self.limits["min_core_voltage"]),
                         self.limits["max_core_voltage"])
+        if self.no_apply:
+            # rehearsal: track the simulated trajectory in memory so the
+            # decision logic stays realistic, but touch nothing on the miner
+            self._last_climb = time.monotonic()
+            logger.info("%s: [no-apply] would set %.0f MHz / %.0f mV (%s)",
+                        self.cfg["name"], self.freq, self.volt, reason)
+            return True
         if self.api.patch_settings(self.volt, self.freq):
             self._save_snapshot()
             self._last_climb = time.monotonic()
@@ -120,6 +145,95 @@ class MinerTuner(threading.Thread):
                         self.cfg["name"], self.freq, self.volt, reason)
             return True
         return False
+
+    def _apply_safe(self, reason, level="WARN"):
+        """Apply the explicitly configured per-miner safe preset.
+
+        This is best-effort: if the API is down, the PATCH can fail too.  A
+        failed attempt restores the previous in-memory target so a later
+        recovery does not mistake an unapplied safe value for the real one.
+        """
+        safe = self.cfg.get("safe", {})
+        freq = safe.get("frequency")
+        volt = safe.get("coreVoltage")
+        if freq is None or volt is None:
+            return False
+        freq, volt = float(freq), float(volt)
+        if (self._safe_mode_active and self.freq == freq
+                and self.volt == volt):
+            return True
+        previous = (self.freq, self.volt)
+        self._safe_mode_active = False
+        self.freq, self.volt = freq, volt
+        if self._apply(reason):
+            self._safe_mode_active = True
+            # If tuning resumes from this preset, core backoffs must revert
+            # to its voltage, not to the pre-outage overclocked baseline.
+            self._base_volt = volt
+            message = (f"{reason}: would apply {freq:.0f} MHz / "
+                       f"{volt:.0f} mV" if self.no_apply else
+                       f"{reason}: {freq:.0f} MHz / {volt:.0f} mV applied")
+            self.alerter.alert(
+                self.cfg["name"], "safe_mode", message, level=level)
+            return True
+        self.freq, self.volt = previous
+        self.alerter.alert(
+            self.cfg["name"], "safe_mode_failed",
+            f"{reason}: could not apply {freq:.0f} MHz / {volt:.0f} mV",
+            level="ERROR")
+        return False
+
+    def _maybe_apply_safe_unreachable(self):
+        """Best-effort safe preset after a sustained API outage.
+
+        The first attempt happens after `unreachable_after_s`; a failed
+        attempt is retried after the same delay.  A successful attempt is
+        not repeated during the same outage.
+        """
+        safe = self.cfg.get("safe", {})
+        if (not safe.get("on_unreachable") or self._unreachable_since is None
+                or self._safe_mode_active):
+            return
+        now = time.monotonic()
+        delay = float(safe.get("unreachable_after_s", 300))
+        elapsed = now - self._unreachable_since
+        if elapsed < delay:
+            return
+        if (self._last_safe_attempt is not None
+                and now - self._last_safe_attempt < delay):
+            return
+        self._last_safe_attempt = now
+        self._apply_safe(f"API unreachable for {elapsed:.0f}s")
+
+    def _restart(self):
+        """Restart the miner (hang watchdog), unless rehearsing."""
+        if self.no_apply:
+            logger.info("%s: [no-apply] would restart miner",
+                        self.cfg["name"])
+            return True
+        return self.api.restart()
+
+    def _maybe_autodetect_cores(self, info):
+        """Derive corewatch.num_cores from the reported ASIC model when the
+        user did not set it explicitly: a wrong core count would silently
+        skew silent-core detection."""
+        if not self.watcher or not self.cw_cfg.get("num_cores_auto") \
+                or self._cores_autodetected:
+            return
+        self._cores_autodetected = True
+        model = info.get("asicModel")
+        detected = cores_for_model(model)
+        if detected is None:
+            logger.warning("%s: unknown asicModel %r, keeping num_cores=%d "
+                           "from config (set corewatch.num_cores explicitly "
+                           "if it is wrong)", self.cfg["name"], model,
+                           self.watcher.num_cores)
+        elif detected != self.watcher.num_cores:
+            logger.info("%s: asicModel=%s -> %d cores (config said %d)",
+                        self.cfg["name"], model, detected,
+                        self.watcher.num_cores)
+            self.watcher.num_cores = detected
+            self.watcher.reset()
 
     def _backoff_freq(self, reason):
         step = float(self.cw_cfg.get("backoff_freq_step",
@@ -129,11 +243,49 @@ class MinerTuner(threading.Thread):
 
     # ------------------------------------------------------------- checks
 
+    def _margin_backoff(self, code, message, reason):
+        """Back off in a soft margin, at most once per settle_s.
+
+        The margin hold blocks only `_climb`.  During the dwell this method
+        returns False so hang, thermal and silent-core watchdogs still run.
+        """
+        self._margin_hold = True
+        if (time.monotonic() - self._last_climb
+                >= float(self.tuning.get("settle_s", 90))):
+            self._backoff_freq(reason)
+            self.alerter.alert(self.cfg["name"], code, message, level="WARN")
+            return True
+        return False
+
     def _check_safety(self, info):
-        """Hard safety ceilings. Returns True if a corrective action ran."""
-        temp = info.get("temp") or 0
-        vr_temp = info.get("vrTemp") or 0
-        power = info.get("power") or 0
+        """Apply hard ceilings first, then configurable soft margins."""
+        self._margin_hold = False
+        temp = info.get("temp")
+        vr_temp = info.get("vrTemp")
+        power = info.get("power")
+        # fail-safe: never tune blind. An invalid chip-temp reading freezes
+        # tuning for this cycle (no climb, no backoff) and raises a throttled
+        # alert, instead of letting the frequency rise with no thermal
+        # protection (a missing sensor used to read as 0 °C = "all fine")
+        if not isinstance(temp, (int, float)) or isinstance(temp, bool) \
+                or temp <= 0:
+            self.alerter.alert(self.cfg["name"], "sensor_fault",
+                               f"invalid chip temperature reading: {temp!r}; "
+                               "tuning frozen until the sensor reads again",
+                               level="WARN")
+            return True
+        # VR temp / power are secondary: alert but keep running
+        missing = [k for k, v in (("vrTemp", vr_temp), ("power", power))
+                   if not isinstance(v, (int, float)) or isinstance(v, bool)]
+        if missing:
+            self.alerter.alert(self.cfg["name"], "sensor_fault",
+                               f"invalid reading(s): {', '.join(missing)}; "
+                               "related watchdog(s) inactive", level="WARN")
+        temp = float(temp)
+        vr_temp = float(vr_temp) if isinstance(vr_temp, (int, float)) \
+            and not isinstance(vr_temp, bool) else 0.0
+        power = float(power) if isinstance(power, (int, float)) \
+            and not isinstance(power, bool) else 0.0
         voltage_in = (info.get("voltage") or 0) / 1000.0  # mV -> V
 
         if voltage_in and (voltage_in < self.limits["min_input_v"] or
@@ -142,6 +294,8 @@ class MinerTuner(threading.Thread):
                                f"5V rail out of range: {voltage_in:.2f} V",
                                level="WARN")
 
+        # Hard ceilings remain immediate and take priority over every soft
+        # margin, regardless of the settle dwell.
         if temp >= self.limits["max_temp"]:
             self._backoff_freq(f"chip {temp}°C >= {self.limits['max_temp']}°C")
             self.alerter.alert(self.cfg["name"], "overtemp",
@@ -159,6 +313,34 @@ class MinerTuner(threading.Thread):
             self.alerter.alert(self.cfg["name"], "overpower",
                                f"{power} W, backing off frequency", level="WARN")
             return True
+
+        # Soft margins back off gradually, at most once per settle_s.  During
+        # the dwell, _margin_hold prevents climbing while the other watchdogs
+        # remain active.
+        temp_margin = float(self.limits.get("temp_margin_c", 0))
+        if (temp_margin > 0 and
+                temp >= self.limits["max_temp"] - temp_margin):
+            return self._margin_backoff(
+                "overtemp_margin",
+                f"chip {temp}°C within {temp_margin:g}°C of "
+                f"{self.limits['max_temp']}°C ceiling",
+                f"soft thermal margin at {temp}°C")
+        vr_margin = float(self.limits.get("vr_temp_margin_c", 0))
+        if (vr_margin > 0 and
+                vr_temp >= self.limits["max_vr_temp"] - vr_margin):
+            return self._margin_backoff(
+                "vr_overtemp_margin",
+                f"VR {vr_temp}°C within {vr_margin:g}°C of "
+                f"{self.limits['max_vr_temp']}°C ceiling",
+                f"soft VR thermal margin at {vr_temp}°C")
+        power_margin = float(self.limits.get("power_margin_w", 0))
+        if (power_margin > 0 and
+                power >= self.limits["max_power_w"] - power_margin):
+            return self._margin_backoff(
+                "overpower_margin",
+                f"{power} W within {power_margin:g} W of "
+                f"{self.limits['max_power_w']} W ceiling",
+                f"soft power margin at {power} W")
         return False
 
     def _check_hang(self, info):
@@ -190,7 +372,7 @@ class MinerTuner(threading.Thread):
             self.alerter.alert(self.cfg["name"], "hang",
                                f"hashrate frozen at {hist[0]} GH/s, "
                                f"restarting miner", level="WARN")
-            self.api.restart()
+            self._restart()
             return True
         return False
 
@@ -269,7 +451,7 @@ class MinerTuner(threading.Thread):
         return False
 
     def _climb(self, info):
-        if self.cfg["mode"] == "hold":
+        if self.cfg["mode"] == "hold" or self._margin_hold:
             return
         hashrate = pick_hashrate(info)
         if hashrate is None:
@@ -346,6 +528,11 @@ class MinerTuner(threading.Thread):
                 "reason": health.reason,
             }),
             "backoffs": self._backoffs,
+            "no_apply": self.no_apply,
+            "safe_mode": self._safe_mode_active,
+            "safe_configured": bool(
+                self.cfg.get("safe", {}).get("frequency") is not None
+                and self.cfg.get("safe", {}).get("coreVoltage") is not None),
             "log_stream_connected": bool(
                 self.stream and self.stream.connected_at),
         }
@@ -354,9 +541,11 @@ class MinerTuner(threading.Thread):
 
     # ------------------------------------------------------------- main loop
 
-    def run(self):
-        logger.info("%s: tuner starting (%s mode)",
-                    self.cfg["name"], self.cfg["mode"])
+    def _run(self):
+        logger.info("%s: tuner starting (%s mode%s)",
+                    self.cfg["name"], self.cfg["mode"],
+                    ", NO-APPLY: decisions logged, nothing sent"
+                    if self.no_apply else "")
 
         if self.watcher:
             self.stream = LogStream(
@@ -392,17 +581,37 @@ class MinerTuner(threading.Thread):
             info = self.api.get_info()
             if info is None:
                 self._api_failures += 1
+                now = time.monotonic()
+                if self._unreachable_since is None:
+                    self._unreachable_since = now
                 # every 10 consecutive failures (the alerter throttles the
                 # repetition, so this stays quiet but keeps reminding)
                 if self._api_failures % 10 == 0:
                     self.alerter.alert(self.cfg["name"], "unreachable",
                                        f"API unreachable ({self._api_failures} "
                                        "consecutive failures)")
+                self._maybe_apply_safe_unreachable()
+                # do not leave a stale "running" status behind during an
+                # outage: publish the down state so --status shows it
+                self._state = "unreachable"
+                self._write_status({}, None)
             else:
+                was_safe = self._safe_mode_active
+                if self._unreachable_since is not None:
+                    logger.info("%s: API reachable again", self.cfg["name"])
+                self._unreachable_since = None
+                self._last_safe_attempt = None
+                self._safe_mode_active = False
+                if was_safe:
+                    logger.info("%s: tuning resumes from the safe preset",
+                                self.cfg["name"])
+                self._state = "running"
                 self._api_failures = 0
-                acted = self._check_hang(info)
+                self._maybe_autodetect_cores(info)
+                # safety first: an overtemp must win over a hang restart
+                acted = self._check_safety(info)
                 if not acted:
-                    acted = self._check_safety(info)
+                    acted = self._check_hang(info)
                 if not acted:
                     acted = self._check_thermal(info)
                 if not acted:
@@ -413,5 +622,28 @@ class MinerTuner(threading.Thread):
                 self._write_status(info, health)
             self._halt.wait(sample_s)
 
-        self._state = "stopped"
-        logger.info("%s: tuner stopped", self.cfg["name"])
+    def run(self):
+        """Run the tuner and make a clean exit as safe as possible.
+
+        A process kill or a whole-host crash cannot execute this wrapper;
+        the firmware's independent overheat protection remains the last
+        resort in that case.
+        """
+        try:
+            self._run()
+        finally:
+            self._state = "stopped"
+            try:
+                if self.cfg.get("safe", {}).get("on_exit"):
+                    self._apply_safe("tuner stopped", level="INFO")
+            except Exception as err:  # keep the original thread error visible
+                logger.exception("%s: safe preset raised an exception",
+                                 self.cfg["name"])
+                self.alerter.alert(self.cfg["name"], "safe_mode_failed",
+                                   f"safe preset error: {err}", level="ERROR")
+            try:
+                self._write_status({}, None)
+            except Exception:
+                logger.exception("%s: could not publish stopped status",
+                                 self.cfg["name"])
+            logger.info("%s: tuner stopped", self.cfg["name"])

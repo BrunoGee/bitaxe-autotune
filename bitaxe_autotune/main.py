@@ -7,6 +7,7 @@ import signal
 import sys
 import threading
 import time
+from logging.handlers import RotatingFileHandler
 
 from . import __version__
 from .alerts import Alerter
@@ -19,8 +20,10 @@ def _setup_logging(global_cfg):
                     logging.INFO)
     handlers = [logging.StreamHandler(sys.stderr)]
     if global_cfg.get("log_file"):
-        handlers.append(logging.FileHandler(global_cfg["log_file"],
-                                            encoding="utf-8"))
+        # rotate: 5 MB x 3 backups, so the file cannot grow forever
+        handlers.append(RotatingFileHandler(global_cfg["log_file"],
+                                            maxBytes=5 * 1024 * 1024,
+                                            backupCount=3, encoding="utf-8"))
     logging.basicConfig(
         level=level,
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
@@ -36,6 +39,10 @@ def main(argv=None):
                         help="path to the JSON config (default: config.json)")
     parser.add_argument("--dry-run", action="store_true",
                         help="validate the config and exit")
+    parser.add_argument("--no-apply", action="store_true",
+                        help="rehearsal mode: read the miners and log every "
+                             "decision, but send nothing (no PATCH, no "
+                             "restart, no webhook)")
     parser.add_argument("--status", action="store_true",
                         help="print the last known status of each miner "
                              "and exit")
@@ -66,8 +73,12 @@ def main(argv=None):
         for m in cfg["miners"]:
             path = os.path.join(status_dir, f"{m['name']}.json")
             if os.path.exists(path):
-                with open(path, encoding="utf-8") as fh:
-                    print(json.dumps(json.load(fh), indent=2, ensure_ascii=False))
+                try:
+                    with open(path, encoding="utf-8") as fh:
+                        print(json.dumps(json.load(fh), indent=2,
+                                         ensure_ascii=False))
+                except (OSError, ValueError) as err:
+                    print(f"{m['name']}: unreadable status file ({err})")
             else:
                 print(f"{m['name']}: no status yet")
         return 0
@@ -79,9 +90,14 @@ def main(argv=None):
     alerter = Alerter(cfg["global"]["status_dir"],
                       webhook_url=alert_cfg.get("webhook_url"),
                       command=alert_cfg.get("command"),
-                      repeat_alert_s=alert_cfg.get("repeat_alert_s", 3600))
+                      repeat_alert_s=alert_cfg.get("repeat_alert_s", 3600),
+                      dry_run=args.no_apply)
 
-    tuners = [MinerTuner(m, cfg["global"], alerter) for m in cfg["miners"]]
+    tuners = [MinerTuner(m, cfg["global"], alerter,
+                         no_apply=args.no_apply) for m in cfg["miners"]]
+    if args.no_apply:
+        logger.info("NO-APPLY mode: observing only, nothing will be sent "
+                    "to the miners")
     for tuner in tuners:
         tuner.start()
 
@@ -96,20 +112,42 @@ def main(argv=None):
 
     logger.info("bitaxe-autotune %s running: %d miner(s)",
                 __version__, len(tuners))
+    dead_reported = set()
+    exit_code = 0
     while not stop.is_set():
+        alive = 0
         for tuner in tuners:
-            if not tuner.is_alive():
-                logger.error("%s: tuner thread died, stopping",
-                             tuner.cfg["name"])
-                stop.set()
+            if tuner.is_alive():
+                alive += 1
+            elif tuner.cfg["name"] not in dead_reported:
+                # one dead miner must not take the others down with it
+                dead_reported.add(tuner.cfg["name"])
+                logger.error("%s: tuner thread died; other miners keep "
+                             "running", tuner.cfg["name"])
+                alerter.alert(tuner.cfg["name"], "tuner_died",
+                              "tuner thread died; daemon keeps running for "
+                              "the other miners")
+        if alive == 0:
+            # Non-zero exit lets systemd's Restart=on-failure bring the
+            # daemon back instead of treating a total tuner loss as a clean
+            # administrative stop.
+            logger.error("all tuner threads dead, stopping")
+            exit_code = 1
+            stop.set()
         stop.wait(5)
 
     for tuner in tuners:
         tuner.stop()
     for tuner in tuners:
-        tuner.join(timeout=15)
+        # Leave enough time for a best-effort safe PATCH during a clean
+        # shutdown, even with the default HTTP retries.
+        tuner.join(timeout=45)
+        if tuner.is_alive():
+            logger.error("%s: tuner did not stop within 45s",
+                         tuner.cfg["name"])
+            exit_code = 1
     logger.info("bye")
-    return 0
+    return exit_code
 
 
 if __name__ == "__main__":

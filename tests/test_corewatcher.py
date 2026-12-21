@@ -3,7 +3,27 @@
 import time
 import unittest
 
-from bitaxe_autotune.corewatcher import CoreWatcher
+from bitaxe_autotune.corewatcher import CoreWatcher, cores_for_model
+
+
+class TestCoresForModel(unittest.TestCase):
+
+    def test_known_models(self):
+        self.assertEqual(cores_for_model("BM1370"), 128)
+        self.assertEqual(cores_for_model("BM1366"), 80)
+        self.assertEqual(cores_for_model("BM1368"), 120)
+        self.assertEqual(cores_for_model("BM1397"), 128)
+
+    def test_variations(self):
+        self.assertEqual(cores_for_model("bm1370"), 128)
+        self.assertEqual(cores_for_model(" BM1370 "), 128)
+        self.assertEqual(cores_for_model("BM1370 rev A"), 128)
+
+    def test_unknown(self):
+        self.assertIsNone(cores_for_model("BM9999"))
+        self.assertIsNone(cores_for_model(None))
+        self.assertIsNone(cores_for_model(""))
+        self.assertIsNone(cores_for_model(123))
 
 
 def feed(watcher, cores, ts=None, dt=0.01):
@@ -34,6 +54,8 @@ class TestCoreWatcher(unittest.TestCase):
         h = w.health()
         self.assertTrue(h.ok)
         self.assertIn("not conclusive", h.reason)
+        # must report the cores actually seen, not claim all 128 are active
+        self.assertEqual(h.active_cores, 3)
 
     def test_min_results_guard_with_dead_cores(self):
         # dead cores present but traffic too low to conclude: must NOT

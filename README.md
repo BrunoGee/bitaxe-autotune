@@ -43,6 +43,11 @@ you if the cores do not come back.
 - **Silent-core detection** over the WebSocket log stream, with automatic
   frequency backoff (3 attempts) then alert; backoff budget rebuilds once
   the core window is conclusively clean
+- **Soft safety margins**: configurable temperature, VR-temperature and
+  power margins start a gradual backoff before the hard ceilings
+- **Explicit per-miner safe preset**: optional MHz/mV fallback on clean
+  shutdown and/or sustained API outage; never inferred from overclocked
+  settings
 - **Alerts**: log, per-miner status JSON, optional webhook (JSON POST)
   and/or shell command, throttled per event type
 - **Rehearsal mode `--no-apply`**: read the miners and log every decision
@@ -111,7 +116,8 @@ set `miners[].password` then).
 The fastest way to a working `config.json`: the wizard scans your network
 for Bitaxes, lets you pick which ones to monitor, asks the few settings
 that matter (mode, target temperature, optional target hashrate, power
-cap), then writes a validated config:
+cap, and an optional per-miner safe preset), then writes a validated config.
+The non-interactive `--yes` mode leaves the safe preset disabled:
 
 ```bash
 python -m bitaxe_autotune.wizard                 # scan the local /24
@@ -140,6 +146,10 @@ See `config.example.json`. Key points:
 | `thermal.hysteresis_c` | dead-band around the target (no flapping) |
 | `limits.max_power_w` | per-miner power cap, **default 40 W** |
 | `limits.max_core_voltage` | voltage ceiling for tuning, default **1300 mV** (24/7 safe max for BM13xx) |
+| `limits.temp_margin_c` / `vr_temp_margin_c` / `power_margin_w` | soft margins before the corresponding hard ceiling (defaults 3 °C / 5 °C / 2 W; `0` disables one) |
+| `safe.frequency` / `safe.coreVoltage` | optional per-miner fallback pair; both must be set together and stay inside the configured limits |
+| `safe.on_exit` / `safe.on_unreachable` | enable the fallback on clean shutdown and/or after a sustained API outage (both default `false`) |
+| `safe.unreachable_after_s` | outage delay before the first safe attempt and between retries (default 300 s) |
 | `tuning.gh_per_mhz` | expected scaling (BM1370 ≈ 2.06 GH/s per MHz) |
 | `tuning.settle_s` | minimum dwell between voltage/frequency corrections (default 90 s) |
 | `tuning.max_ceiling_backoffs` | frequency drops at the voltage ceiling before alerting and holding (default 3) |
@@ -151,6 +161,80 @@ See `config.example.json`. Key points:
 
 At startup the tuner **adopts the miner's current settings** as its baseline
 (it never fights a manual change), unless `restore_on_start` is set.
+
+## Soft margins and safe preset (v1.4.0)
+
+Hard limits remain immediate and take priority. Before reaching them, the
+tuner can back off progressively:
+
+- `limits.temp_margin_c` (default `3`): starts lowering frequency when the
+  ASIC temperature enters the margin below `limits.max_temp`;
+- `limits.vr_temp_margin_c` (default `5`): same behaviour below
+  `limits.max_vr_temp`;
+- `limits.power_margin_w` (default `2`): same behaviour below
+  `limits.max_power_w`.
+
+Set a margin to `0` to disable it. A soft margin only lowers frequency; it
+never raises voltage. Between two soft backoffs, the normal `settle_s` dwell
+applies: climbing is held, but hang, thermal and silent-core watchdogs keep
+running. Hard ceilings bypass that dwell.
+
+The `safe` preset is **opt-in and per miner**. Never infer it from current or
+start settings, which may be overclocked, and never copy a pair from another
+Bitaxe without validating it on the target machine. Start conservatively,
+check stability and temperatures, then enable the desired triggers. In
+`config.example.json`, the example pair is present but both triggers are
+`false`; the snippet below shows how to enable them after validation:
+
+```json
+{
+  "miners": [
+    {
+      "name": "bitaxe-old",
+      "ip": "192.168.1.83",
+      "mode": "thermal",
+      "thermal": { "target_temp": 58, "hysteresis_c": 2 },
+      "limits": {
+        "max_temp": 66,
+        "max_vr_temp": 86,
+        "max_power_w": 40,
+        "temp_margin_c": 3,
+        "vr_temp_margin_c": 5,
+        "power_margin_w": 2
+      },
+      "safe": {
+        "frequency": 525,
+        "coreVoltage": 1150,
+        "on_exit": true,
+        "on_unreachable": true,
+        "unreachable_after_s": 300
+      }
+    }
+  ]
+}
+```
+
+- `safe.on_exit`: on a clean stop (`SIGTERM`/`SIGINT`, including
+  `systemctl stop`), the daemon tries to apply the pair before exiting. The
+  supplied systemd unit allows `TimeoutStopSec=120` for this best-effort
+  PATCH. A crash, `SIGKILL`, power loss or a frozen host cannot run this
+  code; the ESP-Miner firmware protections remain the last line of defence.
+- `safe.on_unreachable`: after `safe.unreachable_after_s` seconds without a
+  valid API snapshot, the daemon tries the safe pair. If the PATCH fails, it
+  retries after the same delay. This is best-effort: if the miner API is
+  unreachable, the safe PATCH can fail too.
+- `safe.frequency` and `safe.coreVoltage` must be set together and remain
+  inside the configured frequency/voltage limits. Enabling either trigger
+  without a pair is rejected by config validation.
+
+New alert codes: `overtemp_margin`, `vr_overtemp_margin`, `overpower_margin`,
+`safe_mode`, `safe_mode_failed`. Status JSON exposes `safe_configured` and
+`safe_mode`. With `--no-apply`, margin and safe decisions are only logged;
+no PATCH, restart or webhook is sent.
+
+If every tuner thread dies, the main process exits non-zero so systemd's
+`Restart=on-failure` can relaunch it. If only one miner thread dies, the
+other miners keep running and a `tuner_died` alert is emitted.
 
 ## Logs
 
@@ -189,8 +273,9 @@ Where to read them:
   shows `"state": "unreachable"` instead of stale values), overtemp,
   overvoltage, frozen hashrate, **silent cores**, silent cores persisting,
   cores recovered, not scaling at the voltage ceiling, invalid sensor
-  readings (`sensor_fault`), tuner thread died (the other miners keep
-  running). Status and snapshot files are written atomically.
+  readings (`sensor_fault`), soft-margin backoffs, safe-preset success or
+  failure, tuner thread died (the other miners keep running). Status and
+  snapshot files are written atomically.
 
 ### Webhook formats (Discord, Telegram, generic)
 
@@ -227,19 +312,37 @@ DEGRADED / OK / INCONCLUSIVE verdict.
 ## Tests
 
 ```bash
-python3 -m unittest discover -s tests        # unit tests (61)
-python3 tools/sim_e2e.py                    # end-to-end simulation
+python3 -m unittest discover -s tests        # unit tests (83)
+python3 tools/sim_e2e.py                    # end-to-end simulation (8 phases)
 ```
 
 Unit tests cover the core watcher (including a real-world 64-silent-core
 case), the thermal-mode decisions, hang detection (frozen hashrate, frozen
-0 GH/s), sensor fail-safe, `--no-apply`, core-count autodetection and config
-validation. `tools/sim_e2e.py` runs a real `MinerTuner` thread against a fake
+0 GH/s), sensor fail-safe, `--no-apply`, core-count autodetection, config
+validation, soft margins, safe presets and daemon exit behaviour. In
+particular, the soft-margin dwell blocks climbing without hiding the hang
+watchdog. `tools/sim_e2e.py` runs a real `MinerTuner` thread against a fake
 AxeOS HTTP server: overtemp backoff, climb on cooldown, restart on frozen
-hashrate, status file, tuning freeze on an invalid chip-temp sensor, and a
-`--no-apply` rehearsal that sends zero PATCH.
+hashrate, status file, tuning freeze on an invalid chip-temp sensor, a
+`--no-apply` rehearsal that sends zero PATCH, a soft-margin backoff at 64 °C,
+and a clean shutdown whose last PATCH is the configured safe preset.
 
 ## Changelog
+
+### 1.4.0
+- **Progressive soft margins** before the hard temperature, VR-temperature
+  and power ceilings (defaults 3 °C / 5 °C / 2 W; `0` disables one). Hard
+  ceilings remain immediate; the dwell between soft backoffs no longer
+  suppresses the other watchdogs
+- **Explicit per-miner safe preset** (`safe.frequency` / `safe.coreVoltage`),
+  opt-in on clean shutdown and/or sustained API outage, with validation,
+  retry, status fields and alerts; never inferred from overclocked settings.
+  The wizard rejects incomplete pairs, and a successful fallback becomes the
+  voltage baseline if tuning resumes
+- **Daemon supervision**: non-zero exit when all tuner threads die so
+  `Restart=on-failure` can relaunch the service; `TimeoutStopSec=120` for the
+  best-effort safe PATCH during a clean systemd stop
+- **Validation**: 83 unit tests and 8 end-to-end simulation phases
 
 ### 1.3.0
 - **Native Discord and Telegram webhook formats**: one `webhook_url`, format

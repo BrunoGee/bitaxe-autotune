@@ -20,7 +20,9 @@ CODE_EMOJI = {
     "silent_cores": "⚠️", "silent_cores_persist": "🚨",
     "cores_recovered": "✅", "hang": "🧊", "unreachable": "🔌",
     "input_voltage": "🔌", "sensor_fault": "🌡️", "unstable_floor": "📉",
-    "tuner_died": "💀",
+    "tuner_died": "💀", "overtemp_margin": "🌡️",
+    "vr_overtemp_margin": "🌡️", "overpower_margin": "⚡",
+    "safe_mode": "🛡️", "safe_mode_failed": "🚨",
 }
 
 
