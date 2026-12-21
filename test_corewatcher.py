@@ -1,0 +1,121 @@
+"""Unit tests for CoreWatcher, including the real-world case cores 32-95."""
+
+import time
+import unittest
+
+from bitaxe_autotune.corewatcher import CoreWatcher
+
+
+def feed(watcher, cores, ts=None, dt=0.01):
+    # default: base timestamps on the real monotonic clock so the events
+    # are always inside the sliding window, whatever the machine uptime
+    if ts is None:
+        ts = time.monotonic()
+    for i, core in enumerate(cores):
+        watcher.add(core, timestamp=ts + i * dt)
+
+
+class TestCoreWatcher(unittest.TestCase):
+
+    def test_all_cores_active_ok(self):
+        w = CoreWatcher(num_cores=128, window_s=600, min_results=50,
+                        min_silent_run=16)
+        feed(w, [i % 128 for i in range(256)])
+        h = w.health()
+        self.assertTrue(h.ok)
+        self.assertFalse(h.degraded)
+        self.assertEqual(h.active_cores, 128)
+        self.assertEqual(h.reason, "all cores active")
+
+    def test_below_min_results_is_inconclusive(self):
+        w = CoreWatcher(num_cores=128, window_s=600, min_results=150,
+                        min_silent_run=16)
+        feed(w, [0, 1, 2])  # only 3 hits, all on 3 cores
+        h = w.health()
+        self.assertTrue(h.ok)
+        self.assertIn("not conclusive", h.reason)
+
+    def test_min_results_guard_with_dead_cores(self):
+        # dead cores present but traffic too low to conclude: must NOT
+        # report degraded (avoids false positives at low vardiff)
+        w = CoreWatcher(num_cores=128, window_s=600, min_results=150,
+                        min_silent_run=16)
+        feed(w, [i % 32 for i in range(100)])  # cores 32..127 silent
+        h = w.health()
+        self.assertTrue(h.ok)
+        self.assertIn("not conclusive", h.reason)
+
+    def test_real_case_cores_32_to_95_degraded(self):
+        # actual bitaxe-old failure: cores 32..95 produced zero hits
+        # while 0..31 and 96..127 kept working
+        w = CoreWatcher(num_cores=128, window_s=600, min_results=150,
+                        min_silent_run=16)
+        alive = list(range(0, 32)) + list(range(96, 128))
+        feed(w, [c for _ in range(4) for c in alive])
+        h = w.health()
+        self.assertFalse(h.ok)
+        self.assertTrue(h.degraded)
+        self.assertEqual(h.largest_silent_run, 64)
+        self.assertEqual(h.largest_silent_run_start, 32)
+        self.assertIn("64 contiguous silent cores", h.reason)
+        self.assertIn(32, h.silent_cores)
+        self.assertIn(95, h.silent_cores)
+        self.assertNotIn(31, h.silent_cores)
+        self.assertNotIn(96, h.silent_cores)
+
+    def test_circular_wraparound_detected(self):
+        # silent block wrapping over the last/first core boundary
+        w = CoreWatcher(num_cores=128, window_s=600, min_results=150,
+                        min_silent_run=16)
+        alive = [c for c in range(128) if not (120 <= c or c <= 7)]
+        feed(w, [c for _ in range(6) for c in alive])
+        h = w.health()
+        self.assertFalse(h.ok)
+        self.assertEqual(h.largest_silent_run, 16)
+        self.assertEqual(h.largest_silent_run_start, 120)
+
+    def test_scattered_silent_cores_is_normal(self):
+        # a few isolated silent cores: normal variance, not degraded
+        w = CoreWatcher(num_cores=128, window_s=600, min_results=150,
+                        min_silent_run=16)
+        alive = [c for c in range(128) if c % 17 != 0]
+        feed(w, [c for _ in range(4) for c in alive])
+        h = w.health()
+        self.assertTrue(h.ok)
+        self.assertIn("scattered", h.reason)
+
+    def test_reset_clears_window(self):
+        w = CoreWatcher(num_cores=128, window_s=600, min_results=150,
+                        min_silent_run=16)
+        feed(w, [i % 32 for _ in range(8) for i in range(32)])
+        self.assertFalse(w.health().ok)
+        w.reset()
+        h = w.health()
+        self.assertTrue(h.ok)
+        self.assertEqual(h.total_results, 0)
+
+    def test_recovered_flag_after_healing(self):
+        w = CoreWatcher(num_cores=128, window_s=600, min_results=150,
+                        min_silent_run=16)
+        feed(w, [i % 32 for _ in range(8) for i in range(32)])
+        self.assertFalse(w.health().ok)
+        # all cores come back
+        w.reset()
+        feed(w, [i % 128 for _ in range(4) for i in range(128)])
+        h = w.health()
+        self.assertTrue(h.ok)
+        self.assertFalse(getattr(h, "recovered", False))  # reset cleared flag
+
+    def test_window_expiry_prunes_old_events(self):
+        w = CoreWatcher(num_cores=128, window_s=10.0, min_results=150,
+                        min_silent_run=16)
+        feed(w, [i % 32 for _ in range(8) for i in range(32)], ts=1000.0)
+        self.assertFalse(w.health(now=1005.0).ok)
+        # same events, evaluated long after the window: pruned away
+        h = w.health(now=1200.0)
+        self.assertTrue(h.ok)
+        self.assertIn("not conclusive", h.reason)
+
+
+if __name__ == "__main__":
+    unittest.main()

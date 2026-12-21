@@ -91,6 +91,7 @@ See `config.example.json`. Key points:
 | `miners[].ip` / `name` | address and label of each Bitaxe |
 | `miners[].password` | AxeOS admin password, if you set one (Basic auth `:password`) |
 | `miners[].mode` | `climb`, `thermal` (target temperature) or `hold` |
+| `log_level` / `log_file` | log verbosity (`INFO`, `DEBUG`...) and file path (see [Logs](#logs)) |
 | `thermal.target_temp` | chip temperature the `thermal` mode regulates around (must stay below `limits.max_temp`) |
 | `thermal.hysteresis_c` | dead-band around the target (no flapping) |
 | `limits.max_power_w` | per-miner power cap, **default 40 W** |
@@ -104,6 +105,34 @@ See `config.example.json`. Key points:
 
 At startup the tuner **adopts the miner's current settings** as its baseline
 (it never fights a manual change), unless `restore_on_start` is set.
+
+## Logs
+
+Everything the daemon does is logged, each action with its reason
+(climb, voltage support, thermal backoff, silent cores...):
+
+```
+2026-12-21 14:02:53 INFO    tuner: bitaxe-old: 875 MHz / 1205 mV (silent cores: 96 contiguous silent cores (start core 32))
+2026-12-21 14:02:54 WARNING alerts: [bitaxe-old] silent_cores: ... -> frequency backoff (1/3)
+2026-12-21 14:02:55 ERROR   alerts: [bitaxe-old] silent_cores_persist: ... after 3 backoffs, holding at 825 MHz. Manual check needed.
+```
+
+- **INFO**: every applied setting and why, tuner start/stop
+- **WARNING**: alerts (silent cores, overtemp, frozen hashrate, 5V rail...)
+- **ERROR**: alerts needing a manual check (cores still silent after the
+  backoffs, API unreachable)
+- **DEBUG**: add API failure details and WebSocket errors
+  (`"log_level": "DEBUG"` in the config)
+
+Where to read them:
+
+- **File**: `bitaxe-autotune.log` in the working directory, configurable
+  via `log_file` (set `null` to disable the file) and `log_level` in the
+  config root
+- **Under systemd** (stderr is captured by journald):
+  `journalctl -u bitaxe-autotune -f`
+- **Live state per miner**: `status/<miner>.json` or
+  `python -m bitaxe_autotune.main --status`
 
 ## Status & alerts
 
