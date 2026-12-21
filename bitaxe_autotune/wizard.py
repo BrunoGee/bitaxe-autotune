@@ -1,0 +1,314 @@
+"""Configuration wizard: scan the LAN for Bitaxes, build config.json.
+
+Run on the machine that will host the daemon:
+
+    python -m bitaxe_autotune.wizard                 # scan local /24
+    python -m bitaxe_autotune.wizard --cidr 192.168.1.0/24
+    python -m bitaxe_autotune.wizard --scan-only     # just detect miners
+    python -m bitaxe_autotune.wizard --yes           # non-interactive
+
+Scans the network, lets you pick which Bitaxes to monitor, asks the few
+settings that matter per miner (mode, target temperature, optional target
+hashrate, power cap), then writes a validated config.json. A target hashrate
+is translated into a frequency ceiling (hashrate / gh_per_mhz, rounded to
+the frequency step).
+"""
+
+import argparse
+import concurrent.futures
+import ipaddress
+import json
+import socket
+import sys
+import urllib.request
+
+from .config import (DEFAULT_COREWATCH, DEFAULT_GLOBAL, DEFAULT_LIMITS,
+                     DEFAULT_THERMAL, DEFAULT_TUNING, _deep_merge,
+                     load_config)
+
+PROBE_PATH = "/api/system/info"
+PROBE_TIMEOUT = 0.8
+SCAN_WORKERS = 64
+
+
+# ------------------------------------------------------------------ scanning
+
+def local_cidr():
+    """Guess the local /24 (UDP socket trick: no traffic is sent)."""
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        sock.connect(("8.8.8.8", 80))
+        ip = sock.getsockname()[0]
+    except OSError:
+        ip = "127.0.0.1"
+    finally:
+        sock.close()
+    return f"{ip.rsplit('.', 1)[0]}.0/24"
+
+
+def probe(ip, port=80, timeout=PROBE_TIMEOUT):
+    """Return /api/system/info as a dict if a Bitaxe answers, else None."""
+    url = f"http://{ip}:{port}{PROBE_PATH}"
+    try:
+        with urllib.request.urlopen(url, timeout=timeout) as resp:
+            data = json.loads(resp.read().decode("utf-8", "replace"))
+    except Exception:  # noqa: BLE001 - any network/parse failure = not found
+        return None
+    if not isinstance(data, dict):
+        return None
+    if "asicModel" in data or ("frequency" in data and "version" in data):
+        return data
+    return None
+
+
+def scan(cidr, port=80, timeout=PROBE_TIMEOUT, workers=SCAN_WORKERS,
+         on_found=None):
+    """Scan a CIDR for Bitaxes. Returns a sorted list of (ip, info)."""
+    network = ipaddress.ip_network(cidr, strict=False)
+    hosts = [str(h) for h in network.hosts()]
+    found = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
+        futures = {ex.submit(probe, h, port, timeout): h for h in hosts}
+        for fut in concurrent.futures.as_completed(futures):
+            ip = futures[fut]
+            try:
+                info = fut.result()
+            except Exception:  # noqa: BLE001
+                info = None
+            if info:
+                found.append((ip, info))
+                if on_found:
+                    on_found(ip, info)
+    found.sort(key=lambda pair: ipaddress.ip_address(pair[0]))
+    return found
+
+
+def describe(ip, info):
+    """One-line human summary of a detected miner."""
+    hashrate = info.get("hashRate")
+    return (f"{ip}: {info.get('asicModel') or 'Bitaxe'} "
+            f"(fw {info.get('version') or '?'}), "
+            f"{info.get('frequency', '?')} MHz / "
+            f"{info.get('coreVoltage', '?')} mV, "
+            f"{hashrate if hashrate is not None else '?'} GH/s, "
+            f"{info.get('temp', '?')}°C, {info.get('power', '?')} W")
+
+
+# ------------------------------------------------------------------ prompts
+
+def ask(prompt, default=None):
+    suffix = f" [{default}]" if default is not None else ""
+    while True:
+        try:
+            raw = input(f"{prompt}{suffix}: ").strip()
+        except EOFError:
+            raw = ""
+        if raw:
+            return raw
+        if default is not None:
+            return str(default)
+        print("  a value is required")
+
+
+def ask_int(prompt, default, lo=None, hi=None, optional=False):
+    while True:
+        raw = ask(prompt, "" if optional else str(default))
+        if optional and raw == "":
+            return None
+        try:
+            value = int(float(raw))
+        except ValueError:
+            print("  enter a whole number")
+            continue
+        if (lo is not None and value < lo) or (hi is not None and value > hi):
+            print(f"  must be between {lo} and {hi}")
+            continue
+        return value
+
+
+def ask_choice(prompt, choices, default):
+    while True:
+        raw = ask(prompt, default).lower()
+        if raw in choices:
+            return raw
+        print(f"  choose one of: {', '.join(choices)}")
+
+
+# ------------------------------------------------------------------ building
+
+def hashrate_to_max_frequency(target_ghs, gh_per_mhz, step=25,
+                              lo=400, hi=900):
+    """Translate a target hashrate (GH/s) into a frequency ceiling (MHz)."""
+    freq = target_ghs / gh_per_mhz
+    freq = int(round(freq / step)) * step
+    return max(lo, min(hi, freq))
+
+
+def build_entry(ip, info, answers):
+    """Build one miner config entry from wizard answers."""
+    limits = _deep_merge(DEFAULT_LIMITS, {})
+    tuning = _deep_merge(DEFAULT_TUNING, {})
+    thermal = _deep_merge(DEFAULT_THERMAL, {})
+    corewatch = _deep_merge(DEFAULT_COREWATCH, {})
+
+    if answers.get("target_hashrate"):
+        limits["max_frequency"] = hashrate_to_max_frequency(
+            answers["target_hashrate"], tuning["gh_per_mhz"])
+    if answers.get("max_power"):
+        limits["max_power_w"] = answers["max_power"]
+    if answers.get("target_temp"):
+        thermal["target_temp"] = answers["target_temp"]
+        # keep the hard ceiling above the target
+        limits["max_temp"] = max(limits["max_temp"],
+                                 thermal["target_temp"] + 4)
+
+    # adopt the miner's current settings as the start point
+    start = {"frequency": 525, "coreVoltage": 1150}
+    if isinstance(info.get("frequency"), (int, float)) and info["frequency"] > 0:
+        start["frequency"] = int(info["frequency"])
+    if isinstance(info.get("coreVoltage"), (int, float)) and info["coreVoltage"] > 0:
+        start["coreVoltage"] = int(info["coreVoltage"])
+    start["frequency"] = min(start["frequency"], limits["max_frequency"])
+
+    return {
+        "name": answers.get("name") or f"bitaxe-{ip}",
+        "ip": ip,
+        "password": answers.get("password") or None,
+        "mode": answers.get("mode") or "thermal",
+        "start": start,
+        "thermal": thermal,
+        "limits": limits,
+        "tuning": tuning,
+        "corewatch": corewatch,
+    }
+
+
+def select_miners(found, interactive=True, answer_fn=None):
+    """Ask which detected miners to include. Returns a filtered list.
+
+    `answer_fn` overrides the prompt (for tests): takes (ip, info) and
+    returns "y" or "n".
+    """
+    if not interactive:
+        return found
+    ask_fn = answer_fn or (lambda ip, info: ask(
+        f"include {info.get('hostname') or 'bitaxe-' + ip} ({ip})?", "y"))
+    selected = []
+    for ip, info in found:
+        if str(ask_fn(ip, info)).strip().lower() in ("y", "yes", ""):
+            selected.append((ip, info))
+        else:
+            print(f"  skipped {ip}")
+    return selected
+
+
+def prompt_entry(ip, info):
+    """Interactive questions for one selected miner."""
+    print()
+    print(f"--- {describe(ip, info)} ---")
+    default_name = info.get("hostname") or f"bitaxe-{ip}"
+    answers = {
+        "name": ask("name", default_name),
+        "mode": ask_choice("mode (climb / thermal / hold)",
+                           ("climb", "thermal", "hold"), "thermal"),
+    }
+    if answers["mode"] == "thermal":
+        answers["target_temp"] = ask_int(
+            "target chip temperature (°C)", 58, lo=40, hi=70)
+    answers["target_hashrate"] = ask_int(
+        "target hashrate (GH/s, caps the frequency; empty = no cap)",
+        None, lo=100, hi=3000, optional=True)
+    answers["max_power"] = ask_int("max power (W)", 40, lo=5, hi=60)
+    answers["password"] = ask("AxeOS web password (empty = none)", "")
+    return answers
+
+
+def default_entry_answers(ip, info):
+    """Non-interactive defaults (--yes)."""
+    return {
+        "name": info.get("hostname") or f"bitaxe-{ip}",
+        "mode": "thermal",
+        "target_temp": 58,
+        "target_hashrate": None,
+        "max_power": 40,
+        "password": "",
+    }
+
+
+# ------------------------------------------------------------------ main
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(
+        prog="bitaxe-autotune-wizard",
+        description="Scan the LAN for Bitaxes and build a config.json.")
+    parser.add_argument("--cidr", default=None,
+                        help="network to scan (default: local /24)")
+    parser.add_argument("--port", type=int, default=80,
+                        help="AxeOS port (default 80)")
+    parser.add_argument("--scan-only", action="store_true",
+                        help="only list detected miners, write nothing")
+    parser.add_argument("--out", default="config.json",
+                        help="output config file (default config.json)")
+    parser.add_argument("--yes", action="store_true",
+                        help="non-interactive: include all miners, "
+                             "accept all defaults")
+    args = parser.parse_args(argv)
+
+    cidr = args.cidr or local_cidr()
+    print(f"scanning {cidr} (port {args.port}) for Bitaxes ...")
+    found = scan(cidr, port=args.port,
+                 on_found=lambda ip, info: print(f"  found: {describe(ip, info)}"))
+
+    if not found:
+        print("no Bitaxe found. Check they are powered on and on the same "
+              "network, or pass --cidr.")
+        return 1
+
+    print(f"\n{len(found)} miner(s) detected:")
+    for ip, info in found:
+        print(f"  {describe(ip, info)}")
+
+    if args.scan_only:
+        return 0
+
+    if not args.yes:
+        print("\nselect the miners to monitor:")
+        found = select_miners(found, interactive=True)
+        if not found:
+            print("no miner selected, nothing to write.")
+            return 1
+
+    miners = []
+    for ip, info in found:
+        answers = (default_entry_answers(ip, info) if args.yes
+                   else prompt_entry(ip, info))
+        miners.append(build_entry(ip, info, answers))
+
+    config = _deep_merge(DEFAULT_GLOBAL, {})
+    config.pop("miners", None)
+    config["miners"] = miners
+
+    with open(args.out, "w", encoding="utf-8") as fh:
+        json.dump(config, fh, indent=2, ensure_ascii=False)
+        fh.write("\n")
+    print(f"\nwrote {args.out} ({len(miners)} miner(s))")
+
+    # validate what we just wrote
+    try:
+        load_config(args.out)
+    except (OSError, ValueError) as err:
+        print(f"WARNING: generated config failed validation: {err}",
+              file=sys.stderr)
+        return 2
+
+    print("config validated. Next steps:")
+    print(f"  1. review/edit {args.out} if needed")
+    print("  2. pip install -r requirements.txt (websocket-client)")
+    print("  3. test: python -m bitaxe_autotune.main -c "
+          f"{args.out} --dry-run")
+    print("  4. install the systemd unit (see README) and start the daemon")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

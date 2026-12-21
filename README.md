@@ -63,6 +63,25 @@ journalctl -u bitaxe-autotune -f
 Requires Python 3.9+, a Bitaxe running ESP-Miner v2.15.x, and network access
 from the server to the miners (default port 80).
 
+## Configuration wizard
+
+The fastest way to a working `config.json`: the wizard scans your network
+for Bitaxes, lets you pick which ones to monitor, asks the few settings
+that matter (mode, target temperature, optional target hashrate, power
+cap), then writes a validated config:
+
+```bash
+python -m bitaxe_autotune.wizard                 # scan the local /24
+python -m bitaxe_autotune.wizard --scan-only     # just list detected miners
+python -m bitaxe_autotune.wizard --yes            # non-interactive (all miners, defaults)
+```
+
+Options: `--cidr 192.168.1.0/24` to scan another network, `--port` if you
+changed the AxeOS port, `--out` for the output file. A target hashrate is
+translated into a frequency ceiling (hashrate / `gh_per_mhz`, rounded to the
+frequency step), and the wizard adopts each miner's current settings as its
+starting point.
+
 ## Configuration
 
 See `config.example.json`. Key points:
