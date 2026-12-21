@@ -47,21 +47,50 @@ you if the cores do not come back.
 
 ## Install (Ubuntu server)
 
+One-shot install from the public repository. Requires Python 3.9+, `git`, and
+network access from the server to the miners (default port 80):
+
 ```bash
-sudo mkdir -p /opt/bitaxe-autotune && cd /opt/bitaxe-autotune
-# copy the project files into /opt/bitaxe-autotune, then:
-sudo python3 -m venv venv
-sudo venv/bin/pip install -r requirements.txt
-sudo cp config.example.json config.json && sudo nano config.json
+# 1. dedicated unprivileged user + clone the repo
+sudo apt install -y git python3-venv
+sudo useradd --system --shell /usr/sbin/nologin bitaxe
+sudo git clone https://github.com/BrunoGee/bitaxe-autotune.git /opt/bitaxe-autotune
+
+# 2. virtualenv + the single dependency (websocket-client)
+sudo python3 -m venv /opt/bitaxe-autotune/venv
+sudo /opt/bitaxe-autotune/venv/bin/pip install -r /opt/bitaxe-autotune/requirements.txt
+
+# 3. hand the directory to the service user (it writes log/status/snapshots there)
+sudo chown -R bitaxe:bitaxe /opt/bitaxe-autotune
+
+# 4. configuration: the wizard scans the server's LAN and finds your Bitaxes
+cd /opt/bitaxe-autotune
+sudo -u bitaxe HOME=/opt/bitaxe-autotune venv/bin/python -m bitaxe_autotune.wizard --out config.json
+#    alternative: sudo cp config.example.json config.json && sudo nano config.json
+#    if the server is not on the miners' LAN: add --cidr 192.168.1.0/24
+
+# 5. validate the config before starting anything
+sudo -u bitaxe HOME=/opt/bitaxe-autotune venv/bin/python -m bitaxe_autotune.main -c config.json --dry-run
+
+# 6. install + start the systemd service (the unit already points to /opt/bitaxe-autotune)
 sudo cp systemd/bitaxe-autotune.service /etc/systemd/system/
-# edit the unit: User, WorkingDirectory, ExecStart paths (venv python)
 sudo systemctl daemon-reload
 sudo systemctl enable --now bitaxe-autotune
 journalctl -u bitaxe-autotune -f
 ```
 
-Requires Python 3.9+, a Bitaxe running ESP-Miner v2.15.x, and network access
-from the server to the miners (default port 80).
+Updating later:
+
+```bash
+sudo -u bitaxe git -C /opt/bitaxe-autotune pull
+sudo systemctl restart bitaxe-autotune
+```
+
+The daemon runs as the unprivileged `bitaxe` user and expects to write
+`bitaxe-autotune.log`, `status/` and `snapshots/` in its working directory,
+hence the `chown` in step 3. Bitaxe must run ESP-Miner v2.15.x (re-test after
+any firmware update; the v2.16 pre-release adds optional HTTP Basic auth —
+set `miners[].password` then).
 
 ## Configuration wizard
 
