@@ -1,5 +1,6 @@
-"""v1.6.2 regressions: concurrent core watch and measured climb progress."""
+"""v1.6.2/v1.6.3 regressions: tuning safety and envelope handling."""
 
+import io
 import json
 import os
 import tempfile
@@ -7,10 +8,13 @@ import threading
 import time
 import unittest
 from collections import deque
+from contextlib import redirect_stderr, redirect_stdout
 from unittest import mock
 
 from bitaxe_autotune.config import load_config
 from bitaxe_autotune.corewatcher import CoreWatcher
+from bitaxe_autotune.main import _log_config_warnings
+from bitaxe_autotune.main import main as daemon_main
 from bitaxe_autotune.tuner import MinerTuner
 
 
@@ -390,14 +394,146 @@ class TestGenericEnvelopeAndStatus(unittest.TestCase):
         self.assertEqual(cfg["miners"][0]["limits"]["max_frequency"], 875)
         self.assertEqual(cfg["miners"][0]["limits"]["max_core_voltage"], 1210)
         self.assertEqual(cfg["miners"][0]["limits"]["max_vr_temp"], 80)
+        self.assertEqual(cfg["warnings"], [])
 
-    def test_per_miner_maxima_above_generic_envelope_are_rejected(self):
-        for key, value in (("max_frequency", 925),
-                           ("max_core_voltage", 1320),
-                           ("max_vr_temp", 86)):
+    def test_per_miner_maxima_above_generic_envelope_are_clamped(self):
+        cfg = load_raw({"limits": {
+            "max_frequency": 925,
+            "max_core_voltage": 1320,
+            "max_vr_temp": 86,
+        }})
+        miner = cfg["miners"][0]
+        self.assertEqual(miner["limits"]["max_frequency"], 900)
+        self.assertEqual(miner["limits"]["max_core_voltage"], 1300)
+        self.assertEqual(miner["limits"]["max_vr_temp"], 85)
+        self.assertEqual(len(cfg["warnings"]), 3)
+        for key, old, new, unit in (
+                ("max_frequency", 925, 900, "MHz"),
+                ("max_core_voltage", 1320, 1300, "mV"),
+                ("max_vr_temp", 86, 85, "°C")):
             with self.subTest(key=key):
-                with self.assertRaisesRegex(ValueError, "generic hard envelope"):
-                    load_raw({"limits": {key: value}})
+                warning = next(w for w in cfg["warnings"]
+                               if f"limits.{key} " in w)
+                self.assertIn("miners[0] (t1, 10.0.0.1)", warning)
+                self.assertIn(
+                    f"limits.{key} clamped from {old} {unit} "
+                    f"to {new} {unit}", warning)
+                self.assertIn(f"global.hard_envelope.{key}", warning)
+
+    def test_clamp_leaves_other_settings_unchanged(self):
+        cfg = load_raw({
+            "start": {"frequency": 550, "coreVoltage": 1160},
+            "limits": {
+                "min_frequency": 450, "max_frequency": 950,
+                "min_core_voltage": 1050, "max_core_voltage": 1350,
+                "max_vr_temp": 86, "max_temp": 64, "max_power_w": 35,
+                "vr_temp_margin_c": 4,
+            },
+            "safe": {"frequency": 525, "coreVoltage": 1150},
+            "tuning": {"freq_step": 30},
+        })
+        miner = cfg["miners"][0]
+        self.assertEqual(miner["start"],
+                         {"frequency": 550, "coreVoltage": 1160})
+        self.assertEqual(miner["safe"]["frequency"], 525)
+        self.assertEqual(miner["safe"]["coreVoltage"], 1150)
+        self.assertEqual(miner["limits"]["min_frequency"], 450)
+        self.assertEqual(miner["limits"]["min_core_voltage"], 1050)
+        self.assertEqual(miner["limits"]["max_temp"], 64)
+        self.assertEqual(miner["limits"]["max_power_w"], 35)
+        self.assertEqual(miner["limits"]["vr_temp_margin_c"], 4)
+        self.assertEqual(miner["tuning"]["freq_step"], 30)
+        self.assertEqual(cfg["global"]["hard_envelope"], {
+            "max_frequency": 900, "max_core_voltage": 1300,
+            "max_vr_temp": 85,
+        })
+
+    def test_clamp_rechecks_minima(self):
+        cases = (
+            ({"min_frequency": 910, "max_frequency": 925},
+             "min_frequency must be < max_frequency"),
+            ({"min_core_voltage": 1310, "max_core_voltage": 1320},
+             "min_core_voltage must be < max_core_voltage"),
+        )
+        for limits, message in cases:
+            with self.subTest(limits=limits):
+                with self.assertRaisesRegex(ValueError, message):
+                    load_raw({"limits": limits})
+
+    def test_clamp_does_not_rewrite_start_or_safe_pairs(self):
+        cases = (
+            ({"start": {"frequency": 925, "coreVoltage": 1150},
+              "limits": {"max_frequency": 950}}, "start.frequency"),
+            ({"start": {"frequency": 525, "coreVoltage": 1320},
+              "limits": {"max_core_voltage": 1350}}, "start.coreVoltage"),
+            ({"safe": {"frequency": 925, "coreVoltage": 1150},
+              "limits": {"max_frequency": 950}}, "safe.frequency"),
+            ({"safe": {"frequency": 525, "coreVoltage": 1320},
+              "limits": {"max_core_voltage": 1350}}, "safe.coreVoltage"),
+        )
+        for overrides, message in cases:
+            with self.subTest(message=message):
+                with self.assertRaisesRegex(ValueError, message):
+                    load_raw(overrides)
+
+    def test_validated_envelope_inherits_clamped_limits(self):
+        cfg = load_raw({
+            "limits": {"max_frequency": 925, "max_core_voltage": 1320},
+            "validated": {},
+            "safe": {"frequency": 525, "coreVoltage": 1150},
+        })
+        validated = cfg["miners"][0]["validated"]
+        self.assertEqual(validated["max_frequency"], 900)
+        self.assertEqual(validated["max_core_voltage"], 1300)
+        self.assertEqual(len(cfg["warnings"]), 2)
+
+    def test_explicit_validated_envelope_is_not_clamped(self):
+        with self.assertRaisesRegex(ValueError, "inside the hard limits"):
+            load_raw({
+                "limits": {"max_frequency": 925},
+                "validated": {"max_frequency": 925},
+                "safe": {"frequency": 525, "coreVoltage": 1150},
+            })
+
+    def test_custom_global_envelope_is_preserved_and_used(self):
+        envelope = {"max_frequency": 800, "max_core_voltage": 1200,
+                    "max_vr_temp": 80}
+        cfg = load_raw({"limits": {"max_frequency": 925,
+                                   "max_core_voltage": 1320,
+                                   "max_vr_temp": 86}},
+                       {"hard_envelope": envelope})
+        self.assertEqual(cfg["global"]["hard_envelope"], envelope)
+        self.assertEqual(cfg["miners"][0]["limits"]["max_frequency"], 800)
+        self.assertEqual(cfg["miners"][0]["limits"]["max_core_voltage"], 1200)
+        self.assertEqual(cfg["miners"][0]["limits"]["max_vr_temp"], 80)
+
+    def test_dry_run_prints_clamp_warnings_and_effective_limits(self):
+        raw = {"miners": [dict(BASE_MINER, name="Old", limits={
+            "max_frequency": 925, "max_core_voltage": 1320,
+            "max_vr_temp": 86,
+        })]}
+        with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as fh:
+            json.dump(raw, fh)
+            path = fh.name
+        stdout, stderr = io.StringIO(), io.StringIO()
+        try:
+            with redirect_stdout(stdout), redirect_stderr(stderr):
+                result = daemon_main(["-c", path, "--dry-run"])
+        finally:
+            os.unlink(path)
+        self.assertEqual(result, 0)
+        self.assertEqual(stderr.getvalue().count("config warning:"), 3)
+        self.assertIn("limits.max_vr_temp clamped from 86 °C to 85 °C",
+                      stderr.getvalue())
+        self.assertIn("limits 400-900 MHz / 1000-1300 mV", stdout.getvalue())
+        self.assertIn("VR max 85°C (soft 80°C)", stdout.getvalue())
+
+    def test_clamp_warnings_are_emitted_to_daemon_log(self):
+        cfg = load_raw({"limits": {"max_vr_temp": 86}})
+        with self.assertLogs("config", level="WARNING") as captured:
+            _log_config_warnings(cfg)
+        self.assertIn("clamped from 86 °C to 85 °C",
+                      "\n".join(captured.output))
 
     def test_vr_soft_backoff_at_80_and_hard_backoff_at_85(self):
         soft = make_tuner()

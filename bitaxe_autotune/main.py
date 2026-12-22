@@ -30,6 +30,12 @@ def _setup_logging(global_cfg):
         handlers=handlers)
 
 
+def _log_config_warnings(cfg):
+    logger = logging.getLogger("config")
+    for warning in cfg["warnings"]:
+        logger.warning("%s", warning)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(
         prog="bitaxe-autotune",
@@ -74,6 +80,10 @@ def main(argv=None):
     except (OSError, ValueError) as err:
         print(f"config error: {err}", file=sys.stderr)
         return 2
+
+    if args.dry_run or args.status:
+        for warning in cfg["warnings"]:
+            print(f"config warning: {warning}", file=sys.stderr)
 
     if args.dry_run:
         print(f"config OK: {len(cfg['miners'])} miner(s): "
@@ -131,6 +141,7 @@ def main(argv=None):
 
     _setup_logging(cfg["global"])
     logger = logging.getLogger("main")
+    _log_config_warnings(cfg)
 
     alert_cfg = cfg["global"].get("alert", {})
     alerter = Alerter(cfg["global"]["status_dir"],

@@ -9,9 +9,10 @@ look at the web UI can miss: **silent cores**, **silent hash domains** and
 
 Inspired by [BitaxePID](https://github.com/kha1n3vol3/BitaxePID) (MIT) and
 [Bitaxe-Hashrate-Benchmark](https://github.com/mrv777/Bitaxe-Hashrate-Benchmark)
-by mrv777. No 15 W cap. Limits are configurable; v1.6.2 defaults to a
+by mrv777. No 15 W cap. Limits are configurable; v1.6.3 defaults to a
 generic BM1370 research envelope of **900 MHz / 1300 mV / 85 °C VR**.
-Each miner can narrow it; raising the global envelope is deliberate.
+Each miner can narrow it; higher per-miner maxima are clamped with a
+warning. Raising the global envelope is deliberate.
 
 ## Why this exists
 
@@ -384,7 +385,7 @@ See `config.example.json`. Key points:
 | `miners[].password` | AxeOS admin password, if you set one (Basic auth `:password`) |
 | `miners[].mode` | `climb`, `thermal` (target temperature), `hold` or `efficiency` (measured J/TH) |
 | `miners[].validated` | optional per-miner search envelope: `min_frequency`, `max_frequency`, `min_core_voltage`, `max_core_voltage`; omitted bounds inherit `limits`; requires an in-envelope `safe` pair |
-| `hard_envelope` | global generic maxima `max_frequency` 900, `max_core_voltage` 1300, `max_vr_temp` 85; per-miner maxima may be lower, not higher |
+| `hard_envelope` | global generic maxima `max_frequency` 900, `max_core_voltage` 1300, `max_vr_temp` 85; higher per-miner maxima are clamped to these values with a visible warning |
 | `log_level` / `log_file` | log verbosity (`INFO`, `DEBUG`...) and file path (see [Logs](#logs)) |
 | `thermal.target_temp` | chip temperature the `thermal` mode regulates around (must stay below `limits.max_temp`) |
 | `thermal.hysteresis_c` | dead-band around the target (no flapping) |
@@ -427,6 +428,28 @@ See `config.example.json`. Key points:
 | `corewatch.max_backoffs` | backoffs before alerting and holding (default 3) |
 | `corewatch.core_restart_cooldown_s` | minimum delay between two silent-core restarts (default 1800 s) |
 | `alert.webhook_url` | optional POST target (JSON payload) for alerts |
+
+### Automatic clamping of outer maxima (v1.6.3)
+
+Only `miners[].limits.max_frequency`, `max_core_voltage` and `max_vr_temp`
+are clamped when they exceed `global.hard_envelope`. Each correction names
+the miner and field and shows the configured and effective values, for
+example:
+
+```text
+config warning: miners[0] (bitaxe-old, 192.168.1.20): limits.max_vr_temp clamped from 86 °C to 85 °C by global.hard_envelope.max_vr_temp
+```
+
+Warnings are printed by `--dry-run` and `--status`, and written to the daemon
+log. The dry-run also prints the effective limits. The JSON file is **not
+rewritten**, so the warning remains visible on the next load instead of
+silently changing the saved configuration.
+
+Minima, `start`/`safe` pairs, explicit `validated` bounds, other limits and
+the global envelope are never rewritten automatically. Missing `validated`
+bounds inherit the clamped limits. After clamping, minimum/maximum ordering
+and the `start`, `safe` and `validated` relationships are checked again; an
+inconsistent configuration is still rejected rather than silently corrected.
 
 Keep the real `config.json` local: `.gitignore` excludes it together with
 logs, status, snapshots, curves, history, virtualenvs and Python bytecode.
@@ -697,7 +720,7 @@ result exists or any observed ASIC is inconclusive.
 ## Tests
 
 ```bash
-python3 -m unittest discover -s tests -v     # 284 unit tests
+python3 -m unittest discover -s tests -v     # 292 unit tests
 python3 tools/sim_e2e.py                    # 14 end-to-end phases
 ```
 
@@ -712,8 +735,10 @@ config validation, soft margins, safe presets, validated envelopes, external
 setting changes, input-rail protection and daemon exit behaviour. v1.6.2 tests
 prove flat-hashrate revert without a voltage spiral, productive-probe
 continuation, post-restart restore/healthy holds and reported-pair mismatch
-recovery, generic envelope rejection, and VR backoff at 80/85 °C. The efficiency
-efficiency suite covers the J/TH formula and units, averaged windows,
+recovery, generic envelope limits, and VR backoff at 80/85 °C. v1.6.3 tests
+prove clamping of all three outer maxima, nominative dry-run/log warnings,
+unchanged unrelated settings, custom global envelopes and post-clamp
+consistency checks. The efficiency suite covers the J/TH formula and units, averaged windows,
 `expectedHashrate` priority and fallback, stable/unstable baselines,
 downward frequency and voltage candidates, acceptance, rejection and restore,
 optional ceilings, invalid measurements, bounds, evaluation limits, reset
@@ -740,6 +765,24 @@ a synthetic J/TH reject/restore/accept run, secret-free history, the real
 both `hold` and `efficiency` modes.
 
 ## Changelog
+
+### 1.6.3
+- **Automatic outer-maximum clamping**: per-miner `max_frequency`,
+  `max_core_voltage` and `max_vr_temp` above `global.hard_envelope` are
+  reduced to the applicable ceiling instead of preventing the daemon from
+  loading. Defaults remain 900 MHz / 1300 mV / VR 85 °C, with soft VR
+  backoff at 80 °C
+- **Visible, non-silent corrections**: every clamp identifies the miner,
+  field, configured value and effective value. Warnings appear in dry-run,
+  status and daemon logs; the saved JSON is not rewritten
+- **Post-clamp consistency**: minima, start/safe pairs and validated
+  envelopes are checked against the effective limits. Only the three outer
+  maxima are clamped; explicit validated bounds and all other settings are
+  left unchanged, and inconsistent configurations are still rejected
+- **Verification**: 292 unit tests and 14 offline E2E phases pass, including
+  dry-run/log warning visibility and post-clamp inconsistency cases. These
+  are offline results, not BM1370 hardware validation or a claim of
+  bug-free operation
 
 ### 1.6.2
 - **Measured climb progress replaces blind climbing**: each tuner-initiated

@@ -20,8 +20,8 @@ DEFAULT_GLOBAL = {
     "history_dir": None,
     "history_retention_days": 30,
     "restore_on_start": False,
-    # Generic BM1370 research ceilings, not targets. Each miner may only
-    # narrow these bounds; v1.6.2 rejects a per-miner maximum above them.
+    # Generic BM1370 research ceilings, not targets. Each miner may narrow
+    # these bounds; higher per-miner maxima are clamped with a visible warning.
     "hard_envelope": {
         "max_frequency": 900,
         "max_core_voltage": 1300,
@@ -177,8 +177,9 @@ def _deep_merge(base, override):
 def load_config(path):
     """Load and validate the JSON config file.
 
-    Returns a dict with keys: global (settings), miners (list).
-    Raises ValueError on invalid content.
+    Returns a dict with keys: global (settings), miners (list), warnings
+    (human-readable automatic limit corrections). Raises ValueError on
+    invalid content.
     """
     with open(path, "r", encoding="utf-8") as fh:
         raw = json.load(fh)
@@ -190,7 +191,8 @@ def load_config(path):
         raise ValueError("config must contain a non-empty 'miners' list")
 
     cfg = {"global": _deep_merge(
-        DEFAULT_GLOBAL, {k: v for k, v in raw.items() if k != "miners"})}
+        DEFAULT_GLOBAL, {k: v for k, v in raw.items() if k != "miners"}),
+        "warnings": []}
     envelope = cfg["global"]["hard_envelope"]
     if not isinstance(envelope, dict):
         raise ValueError("global.hard_envelope must be an object")
@@ -237,15 +239,44 @@ def load_config(path):
             "corewatch": _deep_merge(DEFAULT_COREWATCH, miner.get("corewatch", {})),
             "safe": _deep_merge(DEFAULT_SAFE, miner.get("safe") or {}),
         }
-        # Optional validated operating envelope.  Missing bounds inherit the
-        # hard limits; when present, the envelope is always narrower than or
-        # equal to those limits and requires an explicit safe fallback pair.
+        lim = entry["limits"]
+        # Clamp only the three outer maxima. Never rewrite minima, start/safe
+        # pairs, explicit validated bounds or the global envelope automatically.
+        for key, unit in (("max_frequency", "MHz"),
+                          ("max_core_voltage", "mV"),
+                          ("max_vr_temp", "°C")):
+            configured = lim[key]
+            if configured > envelope[key]:
+                lim[key] = envelope[key]
+                cfg["warnings"].append(
+                    f"miners[{i}] ({entry['name']}, {entry['ip']}): "
+                    f"limits.{key} clamped from {configured:g} {unit} "
+                    f"to {envelope[key]} {unit} by "
+                    f"global.hard_envelope.{key}")
+
+        # Clamping can make a previously accepted configuration inconsistent.
+        # Recheck all dependent bounds instead of silently rewriting them.
+        if lim["min_frequency"] >= lim["max_frequency"]:
+            raise ValueError(f"miners[{i}]: min_frequency must be < max_frequency")
+        if lim["min_core_voltage"] >= lim["max_core_voltage"]:
+            raise ValueError(f"miners[{i}]: min_core_voltage must be < max_core_voltage")
+        start = entry["start"]
+        if not (lim["min_frequency"] <= start["frequency"]
+                <= lim["max_frequency"]):
+            raise ValueError(f"miners[{i}]: start.frequency must be within "
+                             "the configured frequency limits")
+        if not (lim["min_core_voltage"] <= start["coreVoltage"]
+                <= lim["max_core_voltage"]):
+            raise ValueError(f"miners[{i}]: start.coreVoltage must be within "
+                             "the configured voltage limits")
+
+        # Optional validated operating envelope. Missing bounds inherit the
+        # already-clamped hard limits; explicit bounds are never rewritten.
         validated_override = miner.get("validated")
         if validated_override is not None:
             if not isinstance(validated_override, dict):
                 raise ValueError(f"miners[{i}].validated must be an object")
-            validated_base = {key: entry["limits"][key]
-                              for key in VALIDATED_KEYS}
+            validated_base = {key: lim[key] for key in VALIDATED_KEYS}
             entry["validated"] = _deep_merge(validated_base,
                                              validated_override)
         else:
@@ -257,18 +288,6 @@ def load_config(path):
         if entry["mode"] not in MODES:
             raise ValueError(f"miners[{i}].mode must be one of "
                              f"{', '.join(MODES)}")
-        lim = entry["limits"]
-        if lim["min_frequency"] >= lim["max_frequency"]:
-            raise ValueError(f"miners[{i}]: min_frequency must be < max_frequency")
-        if lim["min_core_voltage"] >= lim["max_core_voltage"]:
-            raise ValueError(f"miners[{i}]: min_core_voltage must be < max_core_voltage")
-        for key in ("max_frequency", "max_core_voltage", "max_vr_temp"):
-            if lim[key] > envelope[key]:
-                raise ValueError(
-                    f"miners[{i}]: limits.{key}={lim[key]} exceeds the "
-                    f"generic hard envelope ({envelope[key]}); set a lower "
-                    "per-miner limit or deliberately raise "
-                    "global.hard_envelope")
         validated = entry["validated"]
         if validated is not None:
             for key in VALIDATED_KEYS:
