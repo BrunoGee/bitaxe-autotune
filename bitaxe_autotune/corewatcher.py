@@ -1,35 +1,36 @@
 """Sliding-window per-core hit analysis: detects contiguous silent cores.
 
-ESP-Miner logs every accepted share as an `asic_result` line mentioning the
-core that produced it (`Core: X/Y`). A healthy chip hits all cores roughly
-uniformly over time. When a contiguous block of cores goes completely silent
-while traffic is sufficient, the chip is misbehaving at the current
-frequency/voltage (typically undervolted for that clock): hashes are computed
-but invalid, so the hashrate drops WITHOUT any share rejection showing up.
+ESP-Miner logs every ASIC nonce result as an `asic_result` line containing
+`Core: X/Y`, where X is `core_id` and Y is `small_core_id`, NOT a total.
+A healthy chip hits all core IDs roughly uniformly over time. When a
+contiguous block goes completely silent while traffic is sufficient, the
+chip is misbehaving at the current frequency/voltage.
+
+Events are evaluated independently per ASIC so activity on one chip cannot
+mask a silent block on another chip.
 """
 
-import time
 import logging
+import time
 from collections import deque
 from dataclasses import dataclass, field
 
 logger = logging.getLogger(__name__)
 
-# Core count per ASIC model, as reported by /api/system/info (asicModel).
-# Used to auto-fill corewatch.num_cores when the user did not set it.
+# Core-ID counts from ESP-Miner v2.15.4 main/device_config.h (`core_count`).
+# These are not `small_core_count` and not the number of hash domains.
+# The "80 cores" comment in components/asic/bm1370.c is stale: the same
+# release declares BM1370 core_count=128 and extracts core_id on 7 bits.
 ASIC_CORES = {
-    "BM1366": 80,
-    "BM1368": 120,
+    "BM1366": 112,
+    "BM1368": 80,
     "BM1370": 128,
-    "BM1397": 128,
+    "BM1397": 168,
 }
 
 
 def cores_for_model(asic_model):
-    """Return the core count for an ASIC model string, or None if unknown.
-
-    Accepts small variations ('BM1370', 'bm1370', 'BM1370 rev A').
-    """
+    """Return the core-ID count for an ASIC model string, or None."""
     if not isinstance(asic_model, str):
         return None
     key = asic_model.strip().upper().split()[0] if asic_model.strip() else ""
@@ -45,6 +46,10 @@ class CoreHealth:
     largest_silent_run: int = 0
     largest_silent_run_start: int = -1
     reason: str = ""
+    asic_id: int = 0
+    asics_seen: int = 0
+    conclusive: bool = True
+    recovered: bool = False
 
     @property
     def degraded(self):
@@ -52,7 +57,7 @@ class CoreHealth:
 
 
 class CoreWatcher:
-    """Sliding-window histogram of per-core nonce hits."""
+    """Sliding-window histogram of per-ASIC, per-core nonce hits."""
 
     def __init__(self, num_cores=128, window_s=600.0, min_results=150,
                  min_silent_run=16):
@@ -60,14 +65,18 @@ class CoreWatcher:
         self.window_s = window_s
         self.min_results = min_results
         self.min_silent_run = min_silent_run
-        self._events = deque()  # (timestamp, core_id)
-        self._last_degraded = False
+        self._events = deque()  # (timestamp, asic_id, core_id)
+        self._last_degraded = set()
 
-    def add(self, core_id, timestamp=None):
-        """Record one asic_result hit for `core_id`."""
+    def add(self, core_id, timestamp=None, asic_id=0):
+        """Record one asic_result hit for `core_id` on `asic_id`.
+
+        `timestamp` remains the second positional argument for compatibility
+        with the original single-ASIC API.
+        """
         if timestamp is None:
             timestamp = time.monotonic()
-        self._events.append((timestamp, int(core_id)))
+        self._events.append((timestamp, int(asic_id), int(core_id)))
 
     def _prune(self, now):
         horizon = now - self.window_s
@@ -77,40 +86,9 @@ class CoreWatcher:
     def reset(self):
         """Clear the window (used right after a corrective action)."""
         self._events.clear()
-        self._last_degraded = False
+        self._last_degraded = set()
 
-    def health(self, now=None):
-        """Evaluate core health over the current window.
-
-        Returns CoreHealth. `ok=False` means a contiguous block of at least
-        `min_silent_run` cores produced zero hits while the window contains
-        at least `min_results` hits overall (guard against low traffic).
-        """
-        if now is None:
-            now = time.monotonic()
-        self._prune(now)
-
-        counts = [0] * self.num_cores
-        total = 0
-        for _, core_id in self._events:
-            if 0 <= core_id < self.num_cores:
-                counts[core_id] += 1
-                total += 1
-
-        if total < self.min_results:
-            self._last_degraded = False
-            # report the cores actually seen, not num_cores: the status JSON
-            # must not claim all cores are active on an inconclusive window
-            active = sum(1 for c in counts if c > 0)
-            return CoreHealth(ok=True, total_results=total,
-                              active_cores=active,
-                              reason=f"only {total} results in window "
-                                     f"(< {self.min_results}), not conclusive")
-
-        silent = [i for i in range(self.num_cores) if counts[i] == 0]
-        active = self.num_cores - len(silent)
-
-        # longest contiguous silent run (circular: last and 0 are neighbours)
+    def _longest_silent_run(self, counts):
         best_run, best_start, run, run_start = 0, -1, 0, -1
         for i in range(self.num_cores * 2):
             core = i % self.num_cores
@@ -122,9 +100,21 @@ class CoreWatcher:
                     best_run, best_start = run, run_start
             else:
                 run = 0
-        if best_run > self.num_cores:
-            best_run = self.num_cores
+        return min(best_run, self.num_cores), best_start
 
+    def _asic_health(self, asic_id, counts, multiple_asics):
+        total = sum(counts)
+        active = sum(1 for count in counts if count > 0)
+        prefix = f"ASIC {asic_id}: " if multiple_asics else ""
+        if total < self.min_results:
+            return CoreHealth(
+                ok=True, total_results=total, active_cores=active,
+                reason=f"{prefix}only {total} results in window "
+                       f"(< {self.min_results}), not conclusive",
+                asic_id=asic_id, conclusive=False)
+
+        silent = [i for i, count in enumerate(counts) if count == 0]
+        best_run, best_start = self._longest_silent_run(counts)
         degraded = best_run >= self.min_silent_run
         if degraded:
             reason = (f"{best_run} contiguous silent cores "
@@ -133,13 +123,57 @@ class CoreWatcher:
             reason = f"{len(silent)} scattered silent cores (normal variance)"
         else:
             reason = "all cores active"
+        return CoreHealth(
+            ok=not degraded, total_results=total, active_cores=active,
+            silent_cores=silent, largest_silent_run=best_run,
+            largest_silent_run_start=best_start,
+            reason=prefix + reason, asic_id=asic_id, conclusive=True)
 
-        was_degraded = self._last_degraded
-        self._last_degraded = degraded
-        health = CoreHealth(ok=not degraded, total_results=total,
-                            active_cores=active, silent_cores=silent,
-                            largest_silent_run=best_run,
-                            largest_silent_run_start=best_start,
-                            reason=reason)
-        health.recovered = was_degraded and not degraded
-        return health
+    def health(self, now=None):
+        """Evaluate every observed ASIC and return the worst health state.
+
+        A degraded, conclusive ASIC wins over an inconclusive one, which
+        wins over a clean one. Thus a busy ASIC cannot hide a dead block on
+        another ASIC. Low-traffic windows remain non-degraded as before.
+        """
+        if now is None:
+            now = time.monotonic()
+        self._prune(now)
+
+        grouped = {}
+        for _, asic_id, core_id in self._events:
+            if asic_id < 0 or not 0 <= core_id < self.num_cores:
+                continue
+            counts = grouped.setdefault(asic_id, [0] * self.num_cores)
+            counts[core_id] += 1
+        asics_seen = len(grouped)
+        if not grouped:
+            grouped[0] = [0] * self.num_cores
+
+        multiple = len(grouped) > 1
+        candidates = [self._asic_health(asic_id, counts, multiple)
+                      for asic_id, counts in sorted(grouped.items())]
+        for candidate in candidates:
+            candidate.asics_seen = asics_seen
+
+        def rank(health):
+            # degraded > inconclusive > clean; then worst silent block
+            category = (2 if health.degraded else
+                        1 if not health.conclusive else 0)
+            return (category, health.largest_silent_run,
+                    -health.active_cores, -health.asic_id)
+
+        selected = max(candidates, key=rank)
+        current_degraded = {health.asic_id for health in candidates
+                            if health.degraded}
+        recovered = self._last_degraded - current_degraded
+        # Disappearing traffic is not proof of recovery. In particular, an
+        # expired or low-traffic window must not reset the backoff budget and
+        # emit "all cores active again" while the selected ASIC is
+        # inconclusive. Recovery requires a conclusive clean result on the
+        # ASIC that was previously degraded.
+        selected.recovered = bool(
+            recovered and not current_degraded and selected.ok
+            and selected.conclusive and selected.asic_id in recovered)
+        self._last_degraded = current_degraded
+        return selected

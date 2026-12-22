@@ -46,9 +46,28 @@ def main(argv=None):
     parser.add_argument("--status", action="store_true",
                         help="print the last known status of each miner "
                              "and exit")
+    parser.add_argument("--core-test", metavar="IP",
+                        help="run a one-shot per-core health test against "
+                             "the Bitaxe at IP (no config needed) and exit")
+    parser.add_argument("--test-duration", type=float, default=300.0,
+                        help="listening duration for --core-test, in "
+                             "seconds (default 300)")
+    parser.add_argument("--test-min-silent-run", type=int, default=8,
+                        help="contiguous silent block size flagged by "
+                             "--core-test (default 8)")
+    parser.add_argument("--test-num-cores", type=int, default=None,
+                        help="core-ID count override for --core-test "
+                             "(default: detect from ASICModel)")
     parser.add_argument("--version", action="version",
                         version=f"bitaxe-autotune {__version__}")
     args = parser.parse_args(argv)
+
+    if args.core_test:
+        from .coretest import run as run_core_test
+        return run_core_test(args.core_test,
+                             duration=args.test_duration,
+                             min_silent_run=args.test_min_silent_run,
+                             num_cores=args.test_num_cores)
 
     try:
         cfg = load_config(args.config)

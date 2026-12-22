@@ -84,12 +84,14 @@ class EfficiencyController:
         self.best_pair: Optional[Pair] = None
         self.best_jth: Optional[float] = None
         self.evaluation_pair: Optional[Pair] = None
-        self.samples: List[Tuple[float, float, float]] = []
+        # (timestamp, power W, hashrate GH/s, expected hashrate GH/s)
+        self.samples: List[Tuple[float, float, float, float]] = []
         self.window_started: Optional[float] = None
         self.neighbors: List[Pair] = []
         self.visited = set()
         self.evaluations = 0
         self.last_evaluated_jth: Optional[float] = None
+        self.last_expected_hashrate_ghs: Optional[float] = None
         self.last_decision = "init"
         self.ceiling_met: Optional[bool] = None
         self.hold_reason = ""
@@ -112,6 +114,7 @@ class EfficiencyController:
             "evaluations": self.evaluations,
             "max_evaluations": self.max_evaluations,
             "last_evaluated_j_per_th": self.last_evaluated_jth,
+            "last_expected_hashrate_ghs": self.last_expected_hashrate_ghs,
             "last_decision": self.last_decision,
             "hold_reason": self.hold_reason,
         }
@@ -313,8 +316,13 @@ class EfficiencyController:
             self.neighbors = self._neighbors(self.best_pair)
 
     def update(self, now: float, elapsed_s: float, target_pair: Pair,
-               power_w: Any, hashrate_ghs: Any) -> Decision:
-        """Consume one sample and return at most one tuning decision."""
+               power_w: Any, hashrate_ghs: Any,
+               expected_hashrate_ghs: Any = None) -> Decision:
+        """Consume one sample and return at most one tuning decision.
+
+        ``expected_hashrate_ghs`` is the firmware's expectation for the
+        current pair.  Omitting it preserves the legacy linear fallback.
+        """
         if self.state == "hold":
             return Decision()
         pair = (int(round(float(target_pair[0]))),
@@ -326,7 +334,16 @@ class EfficiencyController:
             return Decision()
         try:
             j_per_th(power_w, hashrate_ghs)
-        except ValueError as err:
+            if expected_hashrate_ghs is None:
+                expected = pair[0] * self.gh_per_mhz
+            else:
+                if (isinstance(expected_hashrate_ghs, bool)
+                        or not isinstance(expected_hashrate_ghs, (int, float))):
+                    raise ValueError("expected hashrate must be numeric")
+                expected = float(expected_hashrate_ghs)
+                if not math.isfinite(expected) or expected <= 0:
+                    raise ValueError("expected hashrate must be finite and positive")
+        except (OverflowError, ValueError) as err:
             # Do not mix samples from before and after an invalid reading.
             self.samples = []
             self.window_started = None
@@ -348,7 +365,8 @@ class EfficiencyController:
             self.window_started = now
         if self.samples and now <= self.samples[-1][0]:
             return Decision()
-        self.samples.append((now, float(power_w), float(hashrate_ghs)))
+        self.samples.append((now, float(power_w), float(hashrate_ghs),
+                             float(expected)))
         self.last_decision = f"sampling_{self.state}"
         if (now - self.window_started < self.window_s
                 or len(self.samples) < self.min_samples):
@@ -357,11 +375,12 @@ class EfficiencyController:
         count = len(self.samples)
         avg_power = sum(sample[1] for sample in self.samples) / count
         avg_hashrate = sum(sample[2] for sample in self.samples) / count
+        avg_expected = sum(sample[3] for sample in self.samples) / count
         value = j_per_th(avg_power, avg_hashrate)
-        expected = pair[0] * self.gh_per_mhz
-        stable = avg_hashrate >= expected * self.stability_ratio
+        stable = avg_hashrate >= avg_expected * self.stability_ratio
         phase = self.state
         self.last_evaluated_jth = value
+        self.last_expected_hashrate_ghs = avg_expected
         self.evaluation_pair = None
         self.samples = []
         self.window_started = None

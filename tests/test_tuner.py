@@ -15,7 +15,10 @@ BASE_MINER = {
     "name": "t1",
     "ip": "10.0.0.1",
     "mode": "climb",
-    "tuning": {"sample_interval_s": 15, "hang_identical_reads": 3},
+    "tuning": {"sample_interval_s": 15, "hang_identical_reads": 3,
+              # the flatline confirmation has its own dedicated tests in
+              # test_vcurve.py; here we test the raw detection logic
+              "hang_confirm_readings": 1},
     "corewatch": {"enabled": False},
 }
 
@@ -176,11 +179,16 @@ class TestNoApply(unittest.TestCase):
 class TestAutoCores(unittest.TestCase):
 
     def test_autodetect_from_asic_model(self):
-        # num_cores not set by the user -> derived from asicModel
+        # num_cores not set by the user -> derived from ASICModel
         t = make_tuner({"corewatch": {"enabled": True}})
         self.assertEqual(t.watcher.num_cores, 128)  # default
+        t._maybe_autodetect_cores({"ASICModel": "BM1366"})
+        self.assertEqual(t.watcher.num_cores, 112)
+
+    def test_autodetect_accepts_legacy_lowercase_field(self):
+        t = make_tuner({"corewatch": {"enabled": True}})
         t._maybe_autodetect_cores({"asicModel": "BM1366"})
-        self.assertEqual(t.watcher.num_cores, 80)
+        self.assertEqual(t.watcher.num_cores, 112)
 
     def test_explicit_num_cores_is_respected(self):
         t = make_tuner({"corewatch": {"enabled": True, "num_cores": 128}})

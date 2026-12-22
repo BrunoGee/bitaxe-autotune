@@ -79,6 +79,7 @@ class TestSoftMargins(unittest.TestCase):
 
     def test_margin_dwell_does_not_hide_hang_watchdog(self):
         t = make_tuner({"tuning": {"hang_identical_reads": 2,
+                                   "hang_confirm_readings": 1,
                                    "settle_s": 90}})
         t.freq = 800
         t._last_climb = time.monotonic()

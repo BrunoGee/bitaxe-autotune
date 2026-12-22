@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """End-to-end simulation: fake AxeOS server + real MinerTuner thread.
 
-The eleven phases cover overtemp backoff, climbing after cooldown, frozen
-hashrate restart, status output, invalid-sensor fail-safe, --no-apply,
-soft temperature and input-rail margins, safe preset on clean shutdown, a
-validated envelope rejecting 900/1210 both at startup and after an
-external change, and measured J/TH optimization with restore after rejection.
+The fourteen phases cover overtemp backoff, climbing after cooldown, frozen
+hashrate restart, status output and secret-free history, invalid-sensor
+fail-safe, --no-apply, soft temperature and input-rail margins, safe preset
+on clean shutdown, a validated envelope rejecting 900/1210 both at startup
+and after an external change, measured J/TH optimization with restore after
+rejection, a real silent-domain pattern, and low hashrate in hold/efficiency.
 The fake server tracks PATCHes so the envelope test models a real external
 tool reapplying the forbidden pair.
 
@@ -29,7 +30,9 @@ from bitaxe_autotune.tuner import MinerTuner
 STATE = {"temp": 70.0, "hashRate": 1200.0, "patches": [], "restarts": 0,
          "gets": 0, "vary": True, "frequency": 600, "coreVoltage": 1160,
          "voltage": 5020, "track_patches": False,
-         "efficiency_model": False}
+         "efficiency_model": False, "expected_hashrate": None,
+         "domains": [300, 300, 300, 300], "monitor": True,
+         "domain_errors": 0, "miningPaused": False, "uptimeSeconds": 1000}
 
 
 class FakeAxeOS(BaseHTTPRequestHandler):
@@ -61,15 +64,37 @@ class FakeAxeOS(BaseHTTPRequestHandler):
                 power = 15.0
                 if STATE["vary"]:
                     hr = hr + (STATE["gets"] % 5) * 0.37
-            self._json({
-                "asicModel": "BM1370", "version": "2.15.4",
+            expected = STATE["expected_hashrate"]
+            if expected is None:
+                expected = STATE["frequency"] * 2.06
+            monitor = None
+            if STATE["monitor"]:
+                monitor = {"asics": [{
+                    "total": sum(STATE["domains"]),
+                    "domains": STATE["domains"],
+                    "errorCount": STATE["domain_errors"],
+                }]}
+            payload = {
+                "ASICModel": "BM1370", "version": "2.15.4",
                 "frequency": STATE["frequency"],
                 "coreVoltage": STATE["coreVoltage"],
-                "hashRate": hr, "temp": STATE["temp"],
+                "hashRate": hr, "hashRate_1m": hr, "hashRate_10m": hr,
+                "expectedHashrate": expected,
+                "temp": STATE["temp"],
                 "vrTemp": 55, "power": power, "voltage": STATE["voltage"],
                 "bestDiff": "1.2T", "sharesAccepted": 100,
                 "sharesRejected": 0,
-            })
+                "miningPaused": STATE["miningPaused"],
+                "uptimeSeconds": STATE["uptimeSeconds"],
+                # Deliberately present in API responses: history must never
+                # copy these fields into its JSONL files.
+                "stratumURL": "stratum+tcp://private.invalid:3333",
+                "stratumUser": "secret-wallet.worker",
+                "stratumPassword": "secret-password",
+            }
+            if monitor is not None:
+                payload["hashrateMonitor"] = monitor
+            self._json(payload)
         else:
             self._json({}, 404)
 
@@ -101,10 +126,14 @@ def main():
         "log_level": "DEBUG",
         "status_dir": tempfile.mkdtemp(),
         "snapshot_dir": tempfile.mkdtemp(),
+        "curve_dir": tempfile.mkdtemp(),
+        "history_dir": tempfile.mkdtemp(),
         "miners": [{
             "name": "sim", "ip": "127.0.0.1:18499", "mode": "climb",
             "tuning": {"sample_interval_s": 0.2, "settle_s": 0.5,
-                       "climb_interval_s": 0.5, "hang_identical_reads": 3},
+                       "climb_interval_s": 0.5, "hang_identical_reads": 3,
+                       "hang_confirm_readings": 3,
+                       "hang_confirm_interval_s": 0.1},
             "corewatch": {"enabled": False},
             "limits": {"max_temp": 66},
         }],
@@ -154,12 +183,28 @@ def main():
             status = json.load(fh)
         assert status["miner"] == "sim" and "corewatch" in status
         assert status["measured"]["chip_temp_c"] == 50.0
-        print("phase 4 OK: status JSON written:", json.dumps(status["target"]))
+        history_files = [name for name in os.listdir(
+            cfg["global"]["history_dir"]) if name.endswith(".jsonl")]
+        assert history_files, "telemetry history was not written"
+        raw_history = ""
+        for name in history_files:
+            with open(os.path.join(cfg["global"]["history_dir"], name),
+                      encoding="utf-8") as fh:
+                raw_history += fh.read()
+        assert "private.invalid" not in raw_history
+        assert "secret-wallet" not in raw_history
+        assert "secret-password" not in raw_history
+        print("phase 4 OK: status JSON and secret-free history written:",
+              json.dumps(status["target"]))
 
         # phase 5: invalid chip-temp sensor -> tuning must freeze (no PATCH)
         STATE["vary"] = True        # fluctuating hashrate: no hang involved
         STATE["hashRate"] = 2000.0
         STATE["temp"] = None        # sensor reads null
+        # let the tuner observe the fault first: a climb PATCH from a
+        # cycle that read the last VALID temperature may still be in
+        # flight, and must not count as "acting while invalid"
+        time.sleep(0.6)
         before = len(STATE["patches"])
         time.sleep(1.2)
         assert len(STATE["patches"]) == before, \
@@ -396,6 +441,119 @@ def main():
         print("phase 11 OK: J/TH rejection, restore, voltage improvement "
               "and ceiling", [(p["frequency"], p["coreVoltage"])
                               for p in eff_patches])
+
+        def run_watchdog_phase(name, mode, hashrate, expected, domains,
+                               domains_enabled):
+            raw = json.loads(json.dumps(cfg_raw))
+            raw["log_level"] = "WARNING"
+            for key in ("status_dir", "snapshot_dir", "curve_dir",
+                        "history_dir"):
+                raw[key] = tempfile.mkdtemp()
+            miner = raw["miners"][0]
+            miner.update({
+                "name": name, "mode": mode,
+                "start": {"frequency": 600, "coreVoltage": 1160},
+                "hashrate_watchdog": {
+                    "enabled": True, "domains_enabled": domains_enabled,
+                    "low_ratio": 0.80, "near_zero_ratio": 0.10,
+                    "confirm_checks": 3, "startup_grace_s": 0,
+                    "restart_cooldown_s": 60,
+                },
+            })
+            miner["limits"]["max_frequency"] = 600
+            miner["tuning"].update({
+                "sample_interval_s": 0.1, "settle_s": 0.2,
+                "climb_interval_s": 60, "hang_identical_reads": 1000,
+                "hang_restart_enabled": False,
+            })
+            if mode == "efficiency":
+                miner.setdefault("efficiency", {}).update({
+                    "window_s": 0.3, "min_samples": 3, "max_evaluations": 2,
+                })
+            with tempfile.NamedTemporaryFile(
+                    "w", suffix=".json", delete=False) as fh:
+                json.dump(raw, fh)
+                watchdog_path = fh.name
+            try:
+                watchdog_cfg = load_config(watchdog_path)
+            finally:
+                os.unlink(watchdog_path)
+            STATE.update({
+                "temp": 50.0, "hashRate": hashrate, "vary": False,
+                "frequency": 600, "coreVoltage": 1160, "voltage": 5020,
+                "track_patches": True, "efficiency_model": False,
+                "expected_hashrate": expected, "domains": domains,
+                "monitor": True, "domain_errors": 0,
+                "miningPaused": False, "uptimeSeconds": 1000,
+            })
+            before_restarts = STATE["restarts"]
+            before_patches = len(STATE["patches"])
+            watchdog_tuner = MinerTuner(
+                watchdog_cfg["miners"][0], watchdog_cfg["global"],
+                Alerter(watchdog_cfg["global"]["status_dir"]))
+            running_tuners.append(watchdog_tuner)
+            watchdog_tuner.start()
+            deadline = time.monotonic() + 6
+            while (STATE["restarts"] == before_restarts
+                   and time.monotonic() < deadline):
+                time.sleep(0.05)
+            watchdog_tuner.stop()
+            watchdog_tuner.join(timeout=5)
+            assert not watchdog_tuner.is_alive(), f"{name} tuner did not stop"
+            assert STATE["restarts"] == before_restarts + 1, (
+                f"{name}: expected exactly one confirmed restart")
+            patches = STATE["patches"][before_patches:]
+            assert all((patch["frequency"], patch["coreVoltage"])
+                       == (600, 1160) for patch in patches), (
+                f"{name}: tuning moved despite suspect hashrate: {patches}")
+            with open(os.path.join(watchdog_cfg["global"]["status_dir"],
+                                   f"{name}.json"), encoding="utf-8") as fh:
+                watchdog_status = json.load(fh)
+            records = []
+            for filename in os.listdir(watchdog_cfg["global"]["history_dir"]):
+                if not filename.endswith(".jsonl"):
+                    continue
+                with open(os.path.join(watchdog_cfg["global"]["history_dir"],
+                                       filename), encoding="utf-8") as fh:
+                    records.extend(json.loads(line) for line in fh if line.strip())
+            assert records, f"{name}: no history records"
+            return watchdog_status, records
+
+        # Phase 12: the issue-2004 pattern identifies ASIC 0/domain 1.  The
+        # global hashrate is above 80% of expected, so only the domain
+        # watchdog can explain the restart.
+        domain_status, domain_records = run_watchdog_phase(
+            "domains", "hold", 1100, 1224, [288, 0, 313, 289], True)
+        assert any(record["hashrate_watchdog"]["silent_domain_checks"] > 0
+                   for record in domain_records)
+        assert all(record["hashrate_watchdog"]["low_hashrate_checks"] == 0
+                   for record in domain_records)
+        assert any(record["hashrate_monitor"]
+                   and record["hashrate_monitor"][0]["domains"]
+                   == [288, 0, 313, 289] for record in domain_records)
+        print("phase 12 OK: [288,0,313,289] confirmed domain 1 and "
+              "restarted once in hold mode")
+
+        # Phase 13: low hashrate must not be ignored by hold mode.
+        hold_status, hold_records = run_watchdog_phase(
+            "low-hold", "hold", 700, 1000, [250, 250, 250, 250], False)
+        assert any(record["hashrate_watchdog"]["low_hashrate_checks"] > 0
+                   for record in hold_records)
+        assert hold_status["target"] == {
+            "frequency_mhz": 600.0, "core_voltage_mv": 1160.0}
+        print("phase 13 OK: low hashrate restarted once in hold mode")
+
+        # Phase 14: the same fault blocks efficiency candidates and resets
+        # the search when the confirmed restart is issued.
+        efficiency_status, efficiency_records = run_watchdog_phase(
+            "low-eff", "efficiency", 700, 1000,
+            [250, 250, 250, 250], False)
+        assert any(record["hashrate_watchdog"]["low_hashrate_checks"] > 0
+                   for record in efficiency_records)
+        assert efficiency_status["efficiency"]["evaluations"] == 0
+        assert efficiency_status["efficiency"]["best_frequency_mhz"] is None
+        print("phase 14 OK: low hashrate blocked efficiency search and "
+              "restarted once")
     finally:
         for item in running_tuners:
             item.stop()

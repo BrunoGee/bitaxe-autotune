@@ -14,6 +14,11 @@ DEFAULT_GLOBAL = {
     "log_file": "bitaxe-autotune.log",
     "status_dir": "status",
     "snapshot_dir": "snapshots",
+    "curve_dir": "curves",
+    "history_enabled": True,
+    # None keeps history beside the status files in <status_dir>/history.
+    "history_dir": None,
+    "history_retention_days": 30,
     "restore_on_start": False,
     "alert": {
         "webhook_url": None,
@@ -71,6 +76,22 @@ DEFAULT_TUNING = {
     "gh_per_mhz": 2.06,
     "hang_identical_reads": 5,
     "hang_restart_enabled": True,
+    # rapid raw-hashrate confirmation before a hang restart (10 x 2 s);
+    # set hang_confirm_readings to 1 to restore the pre-1.5 behaviour
+    "hang_confirm_readings": 10,
+    "hang_confirm_interval_s": 2.0,
+    # share-rejection watchdog: > reject_rate_warn_pct rejected shares in
+    # an interval (with at least reject_min_shares shares) means the chip
+    # computes invalid hashes (undervolted for the current clock)
+    "reject_rate_warn_pct": 1.5,
+    "reject_min_shares": 5,
+    # learned voltage curve: records every confirmed-stable (freq, volt)
+    # pair and reuses it (climb jumps, backoff drops, divergence fix).
+    # curve_enabled false disables both learning and usage
+    "curve_enabled": True,
+    # voltage above the learned curve that triggers a divergence
+    # correction (0 disables the correction, learning still happens)
+    "curve_divergence_gap_mv": 60,
 }
 
 DEFAULT_THERMAL = {
@@ -86,6 +107,18 @@ DEFAULT_EFFICIENCY = {
     "max_j_per_th": None,
 }
 
+DEFAULT_HASHRATE_WATCHDOG = {
+    # Active in every tuning mode.  Near-zero readings are pool/pause/boot
+    # symptoms, not evidence for this partial-hashrate failure.
+    "enabled": True,
+    "domains_enabled": True,
+    "low_ratio": 0.80,
+    "near_zero_ratio": 0.10,
+    "confirm_checks": 5,
+    "startup_grace_s": 300,
+    "restart_cooldown_s": 21600,
+}
+
 DEFAULT_COREWATCH = {
     "enabled": True,
     "num_cores": 128,
@@ -94,6 +127,9 @@ DEFAULT_COREWATCH = {
     "min_silent_run": 16,
     "max_backoffs": 3,
     "backoff_freq_step": 25,
+    # after max_backoffs failed backoffs, try one miner restart; this is
+    # the minimum delay between two such restarts (avoids restart loops)
+    "core_restart_cooldown_s": 1800,
 }
 
 MODES = ("climb", "hold", "thermal", "efficiency")
@@ -150,6 +186,12 @@ def load_config(path):
             efficiency_override = {}
         if not isinstance(efficiency_override, dict):
             raise ValueError(f"miners[{i}].efficiency must be an object")
+        watchdog_override = miner.get("hashrate_watchdog")
+        if watchdog_override is None:
+            watchdog_override = {}
+        if not isinstance(watchdog_override, dict):
+            raise ValueError(
+                f"miners[{i}].hashrate_watchdog must be an object")
         entry = {
             "name": miner.get("name") or f"bitaxe-{miner['ip']}",
             "ip": miner["ip"],
@@ -164,6 +206,8 @@ def load_config(path):
             "thermal": _deep_merge(DEFAULT_THERMAL, miner.get("thermal", {})),
             "efficiency": _deep_merge(DEFAULT_EFFICIENCY,
                                       efficiency_override),
+            "hashrate_watchdog": _deep_merge(DEFAULT_HASHRATE_WATCHDOG,
+                                               watchdog_override),
             "corewatch": _deep_merge(DEFAULT_COREWATCH, miner.get("corewatch", {})),
             "safe": _deep_merge(DEFAULT_SAFE, miner.get("safe") or {}),
         }
@@ -244,6 +288,21 @@ def load_config(path):
         if int(tun["hang_identical_reads"]) < 2:
             raise ValueError(f"miners[{i}]: tuning.hang_identical_reads must "
                              "be >= 2")
+        if int(tun.get("hang_confirm_readings", 10)) < 1:
+            raise ValueError(f"miners[{i}]: tuning.hang_confirm_readings "
+                             "must be >= 1")
+        if float(tun.get("hang_confirm_interval_s", 2.0)) < 0:
+            raise ValueError(f"miners[{i}]: tuning.hang_confirm_interval_s "
+                             "must be >= 0")
+        if float(tun.get("reject_rate_warn_pct", 1.5)) < 0:
+            raise ValueError(f"miners[{i}]: tuning.reject_rate_warn_pct "
+                             "must be >= 0")
+        if int(tun.get("reject_min_shares", 5)) < 0:
+            raise ValueError(f"miners[{i}]: tuning.reject_min_shares "
+                             "must be >= 0")
+        if float(tun.get("curve_divergence_gap_mv", 60)) < 0:
+            raise ValueError(f"miners[{i}]: tuning.curve_divergence_gap_mv "
+                             "must be >= 0")
         if tun["freq_step"] <= 0 or tun["volt_step"] <= 0:
             raise ValueError(f"miners[{i}]: freq_step and volt_step must "
                              "be > 0")
@@ -279,6 +338,33 @@ def load_config(path):
             if window_s < min_window:
                 raise ValueError(f"miners[{i}]: efficiency.window_s is too "
                                  "short for sample_interval_s and min_samples")
+        wd = entry["hashrate_watchdog"]
+        for key in ("enabled", "domains_enabled"):
+            if not isinstance(wd[key], bool):
+                raise ValueError(f"miners[{i}]: hashrate_watchdog.{key} "
+                                 "must be true or false")
+        for key in ("low_ratio", "near_zero_ratio", "startup_grace_s",
+                    "restart_cooldown_s"):
+            value = wd[key]
+            if not _finite_number(value):
+                raise ValueError(f"miners[{i}]: hashrate_watchdog.{key} "
+                                 "must be a finite number")
+        if not 0 < float(wd["low_ratio"]) <= 1:
+            raise ValueError(f"miners[{i}]: hashrate_watchdog.low_ratio "
+                             "must be in ]0, 1]")
+        if not 0 <= float(wd["near_zero_ratio"]) < float(wd["low_ratio"]):
+            raise ValueError(f"miners[{i}]: hashrate_watchdog.near_zero_ratio "
+                             "must be >= 0 and < low_ratio")
+        if (float(wd["startup_grace_s"]) < 0
+                or float(wd["restart_cooldown_s"]) < 0):
+            raise ValueError(f"miners[{i}]: hashrate_watchdog grace/cooldown "
+                             "must be >= 0")
+        checks = wd["confirm_checks"]
+        if (not _finite_number(checks) or int(checks) != checks
+                or checks < 1):
+            raise ValueError(f"miners[{i}]: hashrate_watchdog.confirm_checks "
+                             "must be a whole number >= 1")
+        wd["confirm_checks"] = int(checks)
         cw = entry["corewatch"]
         if int(cw["num_cores"]) < 1:
             raise ValueError(f"miners[{i}]: corewatch.num_cores must be >= 1")
@@ -363,6 +449,18 @@ def load_config(path):
             raise ValueError(f"miners[{i}]: safe.on_exit/on_unreachable "
                              "require safe.frequency and safe.coreVoltage")
         cfg["miners"].append(entry)
+
+    history_enabled = cfg["global"].get("history_enabled", True)
+    if not isinstance(history_enabled, bool):
+        raise ValueError("global.history_enabled must be true or false")
+    retention = cfg["global"].get("history_retention_days", 30)
+    if (isinstance(retention, bool) or not isinstance(retention, int)
+            or retention < 1):
+        raise ValueError("global.history_retention_days must be an integer >= 1")
+    history_dir = cfg["global"].get("history_dir")
+    if history_dir is not None and (
+            not isinstance(history_dir, str) or not history_dir.strip()):
+        raise ValueError("global.history_dir must be null or a non-empty path")
 
     logger.info("Config loaded: %d miner(s): %s",
                 len(cfg["miners"]),

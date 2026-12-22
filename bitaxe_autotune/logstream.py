@@ -1,10 +1,12 @@
 """WebSocket log stream: feeds CoreWatcher with per-core hits.
 
 Connects to ws://<ip>/api/ws (the same log feed the AxeOS web UI shows) and
-parses `asic_result` lines such as:
+parses `asic_result` lines such as (one log line in ESP-Miner v2.15.4):
 
-  I (590528459) asic_result: ID: 15, ASIC nr: 0, Core: 97/14, ver: 2003C000
-  Nonce 295CA3C3 diff 838.5 of 2048.
+  I (590528459) asic_result: ID: 15, ASIC nr: 0, Core: 97/14, ver: 2003C000 Nonce 295CA3C3 diff 838.5 of 2048.
+
+In `Core: 97/14`, 97 is the core ID and 14 is the small-core ID. The second
+number is NOT a core total (ESP-Miner v2.15.4 asic_result_task.c).
 
 Requires `websocket-client` (the only non-stdlib dependency). The import is
 lazy and failure is non-fatal: without the library, core watching is simply
@@ -87,6 +89,8 @@ class LogStream(threading.Thread):
             return
         for match in RESULT_RE.finditer(message):
             try:
+                # group 1 = ASIC index, group 2 = core_id. Group 3 is
+                # small_core_id and must never be used as a core count.
                 self.on_result(int(match.group(1)), int(match.group(2)),
                                message)
             except (ValueError, TypeError):

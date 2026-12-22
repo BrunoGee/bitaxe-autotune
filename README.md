@@ -1,9 +1,11 @@
 # bitaxe-autotune
 
 Auto-tuning daemon for Bitaxe miners (AxeOS / ESP-Miner). One Python process
-watches **several Bitaxes** on your network, tunes each one live over its HTTP
-API (no reboot, mining never stops), and watches the one failure mode the
-hashrate alone does not show: **silent cores**.
+watches **several Bitaxes** on your network and tunes each one live over its
+HTTP API. Frequency/voltage changes do not reboot the miner; only confirmed
+fault watchdogs can request a restart. It watches failure modes that a quick
+look at the web UI can miss: **silent cores**, **silent hash domains** and
+**persistently low hashrate**.
 
 Inspired by [BitaxePID](https://github.com/kha1n3vol3/BitaxePID) (MIT) and
 [Bitaxe-Hashrate-Benchmark](https://github.com/mrv777/Bitaxe-Hashrate-Benchmark)
@@ -15,13 +17,16 @@ A Bitaxe overclocked without enough core voltage does not throw errors or
 reject shares. Whole blocks of ASIC cores silently stop producing valid
 hashes: the hashrate just drops (e.g. 0.9 TH/s instead of 1.8 TH/s at
 900 MHz) while the web UI looks perfectly healthy. ESP-Miner logs each
-accepted share with the core that produced it (`Core: X/Y`): when a
-contiguous block of cores stops appearing, the chip is misbehaving at the
-current frequency/voltage.
+ASIC nonce result as `Core: X/Y`, where X is the `core_id` and Y is the
+`small_core_id`, not a total core count. When a contiguous block of core IDs
+stops appearing, the chip may be misbehaving at the current frequency/voltage.
+The API's `hashrateMonitor` provides a separate, domain-level view.
 
-bitaxe-autotune streams those logs over WebSocket, detects the silent
-blocks, backs the frequency off automatically (up to 3 times), and alerts
-you if the cores do not come back.
+bitaxe-autotune streams those logs over WebSocket, detects silent core blocks
+per ASIC, backs the frequency off automatically (up to 3 times), and can
+restart the miner if they do not come back. Independent API watchdogs confirm
+silent domains and low hashrate before restarting, with boot guards and a
+cooldown to avoid reboot loops.
 
 ## Features
 
@@ -35,9 +40,15 @@ you if the cores do not come back.
   **0 GH/s**), invalid sensor readings (a missing/null chip temp **freezes
   tuning** instead of letting the frequency rise blind; safety watchdogs
   always run before the hang restart)
-- **Silent-core detection** over the WebSocket log stream, with automatic
-  frequency backoff (3 attempts) then alert; backoff budget rebuilds once
-  the core window is conclusively clean
+- **Low-hashrate and silent-domain watchdogs**: consecutive API checks in
+  every mode, near-zero/`miningPaused`/startup guards, restart cooldown,
+  and no tuning changes while a fault is only suspected
+- **Silent-core detection** over the WebSocket log stream, evaluated per
+  ASIC, with automatic frequency backoff (3 attempts) then restart/alert;
+  backoff budget rebuilds once the core window is conclusively clean
+- **Secret-free daily JSONL history**: UTC-daily per-miner telemetry with
+  retention, including smoothed/expected hashrate and hash domains, built
+  from an explicit whitelist rather than the full API payload
 - **Soft safety margins**: configurable temperature, VR-temperature and
   power margins start a gradual backoff before the hard ceilings
 - **Validated operating envelope** (`validated`, optional and per miner):
@@ -57,8 +68,8 @@ you if the cores do not come back.
   restart, no webhook. Validate the tuning on your real hardware before
   going live
 - **Automatic core count**: `corewatch.num_cores` is derived from the
-  `asicModel` reported by the miner (BM1370 → 128, BM1366 → 80, BM1368 →
-  120, BM1397 → 128) unless you set it explicitly
+  `ASICModel` reported by the miner (BM1370 → 128, BM1366 → 112, BM1368 →
+  80, BM1397 → 168) unless you set it explicitly
 - Pure Python stdlib core; single optional dependency
   (`websocket-client`) for core watching
 
@@ -77,7 +88,7 @@ sudo git clone https://github.com/BrunoGee/bitaxe-autotune.git /opt/bitaxe-autot
 sudo python3 -m venv /opt/bitaxe-autotune/venv
 sudo /opt/bitaxe-autotune/venv/bin/pip install -r /opt/bitaxe-autotune/requirements.txt
 
-# 3. hand the directory to the service user (it writes log/status/snapshots there)
+# 3. hand the directory to the service user (it writes logs/status/state/history there)
 sudo chown -R bitaxe:bitaxe /opt/bitaxe-autotune
 
 # 4. configuration: the wizard scans the LAN, writes config.json and runs --dry-run
@@ -92,6 +103,10 @@ sudo -u bitaxe HOME=/opt/bitaxe-autotune venv/bin/python -m bitaxe_autotune.main
 # 6. recommended: rehearse on the real miners before going live
 #    (logs every decision, changes nothing; Ctrl+C when satisfied)
 sudo -u bitaxe HOME=/opt/bitaxe-autotune venv/bin/python -m bitaxe_autotune.main -c config.json --no-apply
+
+# one-shot per-core health test on any miner of the LAN, no config needed
+#    (exit 0 = healthy, 1 = suspicious block, 2 = insufficient usable results)
+sudo -u bitaxe HOME=/opt/bitaxe-autotune venv/bin/python -m bitaxe_autotune.main --core-test 192.168.1.21 --test-duration 300
 
 # 7. install + start the systemd service (the unit already points to /opt/bitaxe-autotune)
 sudo cp systemd/bitaxe-autotune.service /etc/systemd/system/
@@ -108,8 +123,8 @@ sudo systemctl restart bitaxe-autotune
 ```
 
 The daemon runs as the unprivileged `bitaxe` user and expects to write
-`bitaxe-autotune.log`, `status/` and `snapshots/` in its working directory,
-hence the `chown` in step 3. Bitaxe must run ESP-Miner v2.15.x (re-test after
+`bitaxe-autotune.log`, `status/`, `snapshots/`, `curves/` and `history/` in
+its working directory, hence the `chown` in step 3. Bitaxe must run ESP-Miner v2.15.x (re-test after
 any firmware update; the v2.16 pre-release adds optional HTTP Basic auth —
 set `miners[].password` then).
 
@@ -146,8 +161,8 @@ adopting an external overclock.
 
 Each miner runs in exactly one of four modes. The mode decides **how the
 tuner chooses the next frequency/voltage pair**; the watchdogs (temperature,
-VR temperature, power, 5V rail, frozen hashrate, silent cores) are always
-active in every mode, including `hold`. Pick the mode per miner in the
+VR temperature, power, 5V rail, frozen/low hashrate, silent domains and
+silent cores) are always active in every mode, including `hold`. Pick the mode per miner in the
 wizard or in `config.json` via `"mode"`.
 
 ### `climb` — maximum hashrate
@@ -239,8 +254,10 @@ change it, while the watchdogs still protect the hardware.
    is given).
 2. The tuner never climbs or adjusts voltage on its own.
 3. All watchdogs remain active: overtemp, VR overtemp, overpower, 5V rail,
-   frozen hashrate, silent cores. A watchdog backoff still lowers the
-   frequency; the tuner does not climb back up.
+   frozen/low hashrate, silent domains and silent cores. A watchdog backoff
+   still lowers the frequency; the tuner does not climb back up. A confirmed
+   low-hashrate/domain fault can restart the miner after the configured
+   consecutive checks.
 
 **When to use**: you have manually benchmarked a pair and want to lock it,
 or you want pure watchdog protection without any tuning.
@@ -262,8 +279,10 @@ hashrate.
 **How it works**:
 
 1. A stable starting pair is measured for `efficiency.window_s` (with at
-   least `efficiency.min_samples` samples). An unstable baseline stops the
-   search with an alert instead of exploring blindly.
+   least `efficiency.min_samples` samples). Stability compares average
+   hashrate with the API's `expectedHashrate`, falling back to the linear
+   `gh_per_mhz` model only when the API value is unavailable. An unstable
+   baseline stops the search with an alert instead of exploring blindly.
 2. From the best retained pair, untried neighbours are tested in this
    order: frequency minus `tuning.freq_step`, voltage minus
    `tuning.volt_step`, frequency plus the step, then voltage plus the
@@ -333,8 +352,8 @@ sample count and last decision. Alert codes include `efficiency_baseline`,
 | Typical use | max hashrate | stable temperature | locked pair, protection only | min energy per TH |
 
 In every mode, the watchdogs (chip/VR temperature, power, 5V rail, frozen
-hashrate, silent cores) run before any tuning decision. A safety action
-always wins over the mode's optimisation.
+and low hashrate, silent domains and silent cores) run before any tuning
+decision. A safety action always wins over the mode's optimisation.
 
 ## Configuration
 
@@ -354,6 +373,14 @@ See `config.example.json`. Key points:
 | `efficiency.min_improvement_ratio` | required relative J/TH improvement (default 0.02, meaning 2%) |
 | `efficiency.max_evaluations` | maximum measured candidate evaluations per search (default 12) |
 | `efficiency.max_j_per_th` | optional J/TH ceiling; `null` disables it (default `null`) |
+| `hashrate_watchdog.enabled` / `domains_enabled` | enable low-hashrate and `hashrateMonitor` domain checks in every mode (both default `true`) |
+| `hashrate_watchdog.low_ratio` | confirmed restart threshold versus `expectedHashrate` (default `0.80`) |
+| `hashrate_watchdog.near_zero_ratio` | at or below this fraction, treat the sample as pool/pause/boot-related and do not restart (default `0.10`) |
+| `hashrate_watchdog.confirm_checks` | consecutive samples required for the same fault (default `5`) |
+| `hashrate_watchdog.startup_grace_s` | daemon/API-recovery and miner-uptime restart grace (default `300` s) |
+| `hashrate_watchdog.restart_cooldown_s` | shared delay between low-hashrate/domain restarts (default `21600` s, 6 h) |
+| `history_enabled` / `history_dir` | enable daily JSONL telemetry and choose its directory (default `true`, `<status_dir>/history`) |
+| `history_retention_days` | number of UTC-daily files to keep per miner (default `30`) |
 | `limits.max_power_w` | per-miner power cap, **default 40 W** |
 | `limits.max_core_voltage` | outer voltage ceiling for tuning, default **1300 mV**; set a miner-specific `validated` envelope for normal operation |
 | `limits.temp_margin_c` / `vr_temp_margin_c` / `power_margin_w` | soft margins before the corresponding hard ceiling (defaults 3 °C / 5 °C / 2 W; `0` disables one) |
@@ -364,11 +391,22 @@ See `config.example.json`. Key points:
 | `tuning.gh_per_mhz` | expected scaling (BM1370 ≈ 2.06 GH/s per MHz) |
 | `tuning.settle_s` | minimum dwell between voltage/frequency corrections (default 90 s) |
 | `tuning.max_ceiling_backoffs` | frequency drops at the voltage ceiling before alerting and holding (default 3) |
-| `corewatch.num_cores` | ASIC core count; **auto-derived from `asicModel`** if omitted (BM1370 → 128, BM1366 → 80, BM1368 → 120, BM1397 → 128) |
+| `tuning.curve_enabled` | learn and reuse the per-chip voltage curve (default true) |
+| `tuning.curve_divergence_gap_mv` | voltage above the proven curve that triggers a divergence drop, 0 disables (default 60) |
+| `tuning.reject_rate_warn_pct` | interval share-rejection rate that flags instability, 0 disables (default 1.5 %) |
+| `tuning.reject_min_shares` | minimum shares in an interval before judging the rejection rate (default 5) |
+| `tuning.hang_confirm_readings` | rapid raw readings confirming a hang before restart, 1 disables (default 10) |
+| `tuning.hang_confirm_interval_s` | gap between hang-confirmation readings (default 2 s) |
+| `corewatch.num_cores` | ASIC core count; **auto-derived from `ASICModel`** if omitted (BM1370 → 128, BM1366 → 112, BM1368 → 80, BM1397 → 168) |
 | `corewatch.min_silent_run` | contiguous silent cores that trigger a backoff (default 16) |
 | `api.timeout_s` / `api.retries` / `api.retry_sleep_s` | HTTP client behaviour towards the miners (defaults 10 s / 3 / 2 s); raise the timeout on a slow link |
 | `corewatch.max_backoffs` | backoffs before alerting and holding (default 3) |
+| `corewatch.core_restart_cooldown_s` | minimum delay between two silent-core restarts (default 1800 s) |
 | `alert.webhook_url` | optional POST target (JSON payload) for alerts |
+
+Keep the real `config.json` local: `.gitignore` excludes it together with
+logs, status, snapshots, curves, history, virtualenvs and Python bytecode.
+Only the credential-free `config.example.json` is intended for publication.
 
 Without `validated`, startup preserves the legacy behaviour: the tuner
 **adopts the miner's current settings** as its baseline, unless
@@ -484,6 +522,56 @@ If every tuner thread dies, the main process exits non-zero so systemd's
 `Restart=on-failure` can relaunch it. If only one miner thread dies, the
 other miners keep running and a `tuner_died` alert is emitted.
 
+## Low hashrate, silent domains and history (v1.6.0)
+
+The `hashrate_watchdog` section is per miner and runs in **all four modes**.
+It uses `hashRate_1m`/`hashRate_10m` and `expectedHashrate` in GH/s. The
+instantaneous `hashRate` is used only when no smoothed field exists. A valid
+firmware `expectedHashrate` is mandatory for either low-hashrate or domain
+restart: unlike tuning/efficiency, these protective checks never substitute
+the configurable `gh_per_mhz` model, so a calibration error cannot reboot a
+healthy miner. Without that field, their state is `expected_unavailable`.
+
+- A sample below `low_ratio` (default 80% of expected) pauses tuning
+  immediately, but does not restart on its own. `confirm_checks` consecutive
+  low samples (default 5) are required before `low_hashrate_restart`.
+- `hashrateMonitor.asics[].domains` is checked separately. The same
+  ASIC/domain zero signature must persist for `confirm_checks` samples before
+  `silent_domains_restart`. Hash domains are not core IDs and this check does
+  not replace the WebSocket CoreWatcher. An entirely zero monitor is treated
+  as inconclusive rather than proof that every domain died; a dead ASIC remains
+  detectable when another ASIC still has positive domains.
+- Readings at or below `near_zero_ratio` (default 10% of expected), a true
+  `miningPaused`, missing/invalid telemetry, daemon startup, API recovery and
+  miner `uptimeSeconds` below `startup_grace_s` do not trigger these restarts.
+  Pause and near-zero samples still block tuning while the situation is
+  ambiguous.
+- `restart_cooldown_s` (default 21600 s, 6 h) suppresses further
+  low-hashrate/domain restarts. Any successful hang/core/hashrate restart also
+  feeds the boot grace and cooldown used by these two watchdogs; the older
+  hang and CoreWatcher restart policies keep their own confirmations and
+  cooldowns. A persistent fault raises `*_persist` and asks for a manual check
+  instead of reboot-looping. A restart is not proof of a hardware fault: an
+  unstable overclock can produce the same telemetry.
+
+If `hashrateMonitor` is absent or malformed, domain detection stays
+inconclusive and the independent low-hashrate check still works. Set
+`domains_enabled` or `enabled` to `false` to disable the corresponding check.
+Status JSON exposes counts, the current domain signature, grace/cooldown
+remaining and the last watchdog state under `hashrate_watchdog`.
+
+Telemetry history is enabled by default. Each miner appends to
+`history_dir/<miner>.YYYY-MM-DD.jsonl`, using UTC dates. The default directory
+is `<status_dir>/history`, and `history_retention_days` defaults to 30. Records
+include target/actual settings, smoothed and expected hashrate, temperatures,
+power, share counters, hash domains, CoreWatcher and watchdog state. They are
+built field by field from a whitelist: the full API payload is never dumped,
+so `stratumURL`, `stratumUser`, passwords, pool details, wallets and tokens are
+not written. Set `history_enabled` to `false` to disable history. Retention
+is isolated by miner: a writer only prunes its own dated JSONL files and
+cannot delete another miner's history in a shared directory. A history write
+failure is logged and retried without stopping the tuner.
+
 ## Logs
 
 Everything the daemon does is logged, each action with its reason
@@ -557,39 +645,177 @@ extract (no daemon needed):
 python3 tools/parse_log.py bitaxe-log.txt --num-cores 128
 ```
 
-Prints the per-core histogram, the largest contiguous silent run and a
-DEGRADED / OK / INCONCLUSIVE verdict.
+Prints an independent report for each observed ASIC: usable result count,
+active cores, busiest cores, largest contiguous silent run and a DEGRADED /
+OK / INCONCLUSIVE verdict. Activity on one ASIC cannot mask a silent block
+on another. Low-traffic captures stay inconclusive. Exit codes are 0 when
+all observed ASICs are OK, 1 for a degraded ASIC, and 2 when no usable
+result exists or any observed ASIC is inconclusive.
 
 ## Tests
 
 ```bash
-python3 -m unittest discover -s tests        # unit tests (150)
-python3 tools/sim_e2e.py                    # end-to-end simulation (11 phases)
+python3 -m unittest discover -s tests -v     # 260 unit tests
+python3 tools/sim_e2e.py                    # 14 end-to-end phases
 ```
 
 Unit tests cover the core watcher (including a real-world 64-silent-core
-case), the thermal-mode decisions, hang detection (frozen hashrate, frozen
-0 GH/s), sensor fail-safe, `--no-apply`, core-count autodetection, config
-validation, soft margins, safe presets, validated envelopes, external
+case), real single-line `Core: core_id/small_core_id` log parsing, per-ASIC
+attribution, coretest bounds, low-traffic/no-result inconclusive exits and
+proof that an expired window cannot be reported as a recovery. They also
+cover thermal-mode decisions, hang detection (frozen hashrate,
+frozen 0 GH/s), sensor fail-safe, `--no-apply`, core-count autodetection,
+config validation, soft margins, safe presets, validated envelopes, external
 setting changes, input-rail protection and daemon exit behaviour. The
 efficiency suite covers the J/TH formula and units, averaged windows,
-stable/unstable baselines, downward frequency and voltage candidates,
-acceptance, rejection and restore, optional ceilings, invalid measurements,
-bounds, evaluation limits, reset behaviour, uncertain PATCHes, status and
-configuration validation. Wizard tests cover the automatic dry-run, custom
-output paths, failure propagation, `--scan-only` and proof that no daemon
-tuner is started. In particular, the soft-margin dwell blocks climbing
-without hiding the hang watchdog. `tools/sim_e2e.py` runs a real
-`MinerTuner` thread against a fake AxeOS HTTP server: overtemp backoff,
-climb on cooldown, restart on frozen hashrate, status file, tuning freeze on
-an invalid chip-temp sensor, a `--no-apply` rehearsal that sends zero PATCH,
-a soft-margin backoff at 64 °C, a clean shutdown whose last PATCH is the
-configured safe preset, rejection of 900/1210 at startup and after an
-external change, a soft 5V-margin backoff, and a synthetic J/TH run that
-rejects a downward frequency candidate, restores the best pair, then accepts
-a downward voltage candidate that meets the ceiling.
+`expectedHashrate` priority and fallback, stable/unstable baselines,
+downward frequency and voltage candidates, acceptance, rejection and restore,
+optional ceilings, invalid measurements, bounds, evaluation limits, reset
+behaviour, uncertain PATCHes, status and configuration validation. Watchdog
+tests cover all four modes, consecutive confirmations, startup/API/pause and
+near-zero guards, domain signatures, restart cooldowns and persistence,
+mandatory firmware `expectedHashrate` for protective restarts, and
+all-zero/stale monitor handling. Offline-analyzer tests prove per-ASIC
+isolation and inconclusive exit codes. History tests cover UTC rollover,
+per-miner retention isolation, write failures and proof that
+pool/wallet/token fields are not persisted. Wizard tests cover the automatic
+dry-run, custom output paths, failure propagation, `--scan-only`, defaults and
+proof that no daemon tuner is started.
+
+`tools/sim_e2e.py` runs a real `MinerTuner` thread against a fake AxeOS HTTP
+server: overtemp backoff, climb on cooldown, restart on frozen hashrate,
+status file, tuning freeze on an invalid chip-temp sensor, a `--no-apply`
+rehearsal that sends zero PATCH, a soft-margin backoff at 64 °C, a clean
+shutdown whose last PATCH is the configured safe preset, rejection of
+900/1210 at startup and after an external change, a soft 5V-margin backoff,
+a synthetic J/TH reject/restore/accept run, secret-free history, the real
+`[288,0,313,289]` domain signature, and confirmed low-hashrate restarts in
+both `hold` and `efficiency` modes.
 
 ## Changelog
+
+### 1.6.0
+- **Real ESP-Miner core-log format fixed**: `Core: X/Y` means
+  `core_id/small_core_id`; Y is not a total core count. Core reporting is
+  isolated per ASIC and invalid/out-of-range coretest hits are ignored.
+  BM1370 remains at 128 core IDs. Hash domains from `hashrateMonitor` are a
+  separate detection level and are never substituted for core IDs
+- **Low-hashrate and silent-domain watchdogs**: active in all four modes,
+  with 80% low / 10% near-zero ratios, five consecutive confirmations,
+  startup/API/`miningPaused` guards and a 6 h restart cooldown. Suspicion
+  blocks tuning; persistent faults alert instead of reboot-looping. Successful
+  hang/core/hashrate restarts feed the new watchdogs' grace and cooldown,
+  while the older hang/CoreWatcher policies retain their own timing
+- **Protective restart safeguards**: low-hashrate/domain restarts require
+  the firmware's raw, valid `expectedHashrate`; the linear tuning model can
+  no longer trigger them alone. An entirely zero monitor is inconclusive
+  rather than proof that every domain died
+- **Diagnostic correctness**: the offline analyzer reports and judges each
+  ASIC independently. Low-traffic/no-result core tests return INCONCLUSIVE
+  instead of a suspicious verdict, one healthy ASIC cannot hide an
+  inconclusive one, and an expired/low-traffic CoreWatcher window cannot be
+  announced as a recovery or reset the backoff budget
+- **Secret-free persistent history**: per-miner UTC-daily JSONL files,
+  isolated 30-day retention and an explicit telemetry whitelist. Full API
+  payloads, stratum URLs, pool credentials, wallets and tokens are never
+  written; one miner's retention cannot prune another miner's files
+- **Efficiency stability**: uses averaged API `expectedHashrate` when
+  available, with the historical linear `gh_per_mhz` fallback
+- **Validation**: 260 unit tests and 14 offline end-to-end phases; example
+  configuration, wizard defaults, status/alerts and documentation synchronized
+
+### 1.5.0
+- **Full code review after the 1.4.5 feature drop** (learned curve,
+  flatline confirmation, rejection watchdog, `--core-test`). Five bugs
+  found and fixed, with regression tests:
+  - **Inverted failure semantics in the learned curve (major)**: after a
+    failure at V, the curve refused confirmations ABOVE V (which can be
+    stable) and accepted confirmations BELOW V (undervolted). Physics is
+    the other way round: `confirm` now rejects `volt <= fail_at`,
+    `mark_unstable` tracks the HIGHEST failed voltage and invalidates
+    points at or below a failure, `volt_for` ignores points at or below
+    `fail_at`
+  - **Divergence correction could PATCH the same pair every cycle
+    forever** when the start-voltage floor sat above the curve point:
+    the gap is now measured against the voltage actually applied, and
+    no action is taken when the floor prevents a sufficient drop
+  - **`mark_unstable` in the silent-core path ran after the voltage
+    revert**, marking the wrong pair: it now marks the pair actually
+    running when the cores died
+  - **An unwritable curve directory crashed the daemon at startup**:
+    curve init is now defensive (OSError → curve disabled, daemon
+    starts)
+  - **`--core-test` core-count calculation reviewed**: superseded in 1.6.0
+    after source verification showed that the log's Y field is
+    `small_core_id`, not a total; the earlier `max(Y, highest core + 1)`
+    heuristic was therefore incorrect
+- **API field names fixed (critical)**: ESP-Miner's `/api/system/info`
+  exposes the smoothed hashrates as `hashRate_1m` / `hashRate_10m` (with an
+  underscore) and the chip model as `ASICModel`. The tuner previously read
+  `hashRate1m` / `asicModel`, which do not exist: it silently fell back to
+  the very noisy instantaneous `hashRate` and never auto-detected the core
+  count. This caused false instability detections and endless frequency
+  backoffs down to the configured minimum. Both spellings are now accepted,
+  with the real ESP-Miner names preferred
+- **Core counts corrected** (from the ESP-Miner source): BM1366 = 112,
+  BM1368 = 80, BM1370 = 128, BM1397 = 168. The previous wrong values caused
+  false silent-core alerts on Supra (BM1368) and missed detection on
+  BM1366/BM1397
+- **Voltage follows frequency on backoff**: every frequency backoff now also
+  reduces the core voltage by one `volt_step` toward the start voltage.
+  Previously the voltage only ever went up in climb/thermal modes, which
+  wasted power at reduced frequencies (the "400 MHz / 1300 mV" state)
+- **Miner restart on persistent silent cores**: when a contiguous block of
+  cores stays silent after `max_backoffs` frequency backoffs, the tuner now
+  restarts the miner (field reports show only a reboot recovers such cores).
+  Rate-limited by `corewatch.core_restart_cooldown_s` (default 1800 s) to
+  avoid restart loops; a `silent_cores_restart` alert is emitted, and the
+  legacy `silent_cores_persist` alert fires only inside the cooldown
+- **`expectedHashrate` from the API**: the stability check now prefers the
+  miner's own `expectedHashrate` field (it knows the real core count and
+  architecture) over the configured linear `gh_per_mhz` model
+- **Learned per-chip voltage curve** (`tuning.curve_enabled`, default on):
+  every (frequency, voltage) pair that proves stable over a settle window is
+  recorded in `curves/<miner>.json` and reused: a climb jumps straight to
+  the proven voltage for the new frequency (one adjustment instead of three
+  20 mV steps), a backoff drops straight to it (immediate power/heat cut),
+  and a divergence correction drops inherited overvolts (voltage more than
+  `curve_divergence_gap_mv` above the proven value while stable). Failed
+  pairs are marked unstable and never suggested again. Only exact proven
+  frequencies are used, no interpolation. The curve densifies over time and
+  survives restarts
+- **Flatline confirmation before hang restart**: after `hang_identical_reads`
+  identical smoothed readings, the tuner takes `hang_confirm_readings` raw
+  instantaneous samples (`hang_confirm_interval_s` apart) and only restarts
+  if every sample is identical: a healthy miner's instantaneous hashrate
+  always fluctuates, so identical raw values across ~20 s mean the miner is
+  truly stuck, while any variation means it is merely very stable
+- **Share-rejection watchdog**: more than `reject_rate_warn_pct` (default
+  1.5 %) rejected shares in an interval (with at least `reject_min_shares`
+  shares) means the chip computes invalid hashes, typically undervolted for
+  the current clock. Emits a `reject_rate` alert and feeds the same
+  voltage-support logic as the hashrate check
+- **`--core-test IP` one-shot diagnostic**: listens to a miner's log stream
+  for a fixed duration and reports which cores produced shares, without
+  needing a config file (exit 0 healthy, 1 suspicious contiguous block,
+  2 inconclusive). `python -m bitaxe_autotune.coretest 192.168.1.21`
+
+### 1.4.4
+- **Climb floor**: in `climb` mode, the tuner never backs off below the
+  starting frequency (`start.frequency`, default 525 MHz for Bitaxe). At the
+  floor, it reduces the core voltage toward the start voltage instead of
+  raising it: an inherited overvolt can itself cause instability, and
+  max voltage at minimum frequency is wasteful. A new `climb_floor` alert
+  fires when the tuner cannot improve further at the floor
+- **Ceiling backoff oscillation fix**: `_ceiling_backoffs` is no longer reset
+  by a clean core window in `_check_cores()` (that caused an infinite
+  backoff/climb loop when the hashrate hovered around the stability
+  threshold). The counter now only resets on a successful frequency climb
+- **Voltage support at the floor**: when the hashrate is unstable at the
+  climb floor, the tuner no longer raises voltage (the start pair is
+  known-good, so undervolt is not the cause). It reduces voltage or holds
+- **Validation**: 155 unit tests (5 new climb-floor tests) and 11
+  end-to-end simulation phases
 
 ### 1.4.3
 - **Measured efficiency mode**: new `efficiency` mode minimises J/TH using
@@ -683,6 +909,11 @@ a downward voltage candidate that meets the ceiling.
   by mrv777: benchmark/safety-limit ideas
 - [ESP-Miner](https://github.com/skot/ESP-Miner) / Bitaxe by skot and
   contributors
-- Special thanks to **Lanfeust09** on Discord.
+- [bitaxe-tuner-discord](https://github.com/maximevaulch/bitaxe-tuner-discord)
+  by maximevaulch (Lanfeust on Discord): API field names (`hashRate_1m`,
+  `ASICModel`), ESP-Miner core counts, reboot-on-silent-cores field
+  evidence, the voltage-follows-frequency principle, conservative low-hashrate
+  thresholds and persistent JSONL history. Its miner-specific calibration and
+  unit conversions are not reused
 
 MIT license, see [LICENSE](LICENSE).

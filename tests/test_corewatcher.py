@@ -10,9 +10,9 @@ class TestCoresForModel(unittest.TestCase):
 
     def test_known_models(self):
         self.assertEqual(cores_for_model("BM1370"), 128)
-        self.assertEqual(cores_for_model("BM1366"), 80)
-        self.assertEqual(cores_for_model("BM1368"), 120)
-        self.assertEqual(cores_for_model("BM1397"), 128)
+        self.assertEqual(cores_for_model("BM1366"), 112)
+        self.assertEqual(cores_for_model("BM1368"), 80)
+        self.assertEqual(cores_for_model("BM1397"), 168)
 
     def test_variations(self):
         self.assertEqual(cores_for_model("bm1370"), 128)
@@ -128,6 +128,17 @@ class TestCoreWatcher(unittest.TestCase):
         self.assertTrue(h.ok)
         self.assertFalse(getattr(h, "recovered", False))  # reset cleared flag
 
+    def test_conclusive_clean_window_can_confirm_recovery(self):
+        w = CoreWatcher(num_cores=8, window_s=10.0, min_results=8,
+                        min_silent_run=3)
+        feed(w, [core for _ in range(2) for core in range(5)], ts=1000.0)
+        self.assertTrue(w.health(now=1001.0).degraded)
+        feed(w, [core for _ in range(2) for core in range(8)], ts=1012.0)
+        healed = w.health(now=1013.0)
+        self.assertTrue(healed.ok)
+        self.assertTrue(healed.conclusive)
+        self.assertTrue(healed.recovered)
+
     def test_window_expiry_prunes_old_events(self):
         w = CoreWatcher(num_cores=128, window_s=10.0, min_results=150,
                         min_silent_run=16)
@@ -136,6 +147,9 @@ class TestCoreWatcher(unittest.TestCase):
         # same events, evaluated long after the window: pruned away
         h = w.health(now=1200.0)
         self.assertTrue(h.ok)
+        self.assertFalse(h.conclusive)
+        self.assertFalse(h.recovered,
+                         "expired traffic must not look like a recovery")
         self.assertIn("not conclusive", h.reason)
 
 

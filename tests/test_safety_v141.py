@@ -203,8 +203,10 @@ class TestValidatedBehaviour(unittest.TestCase):
         t.freq, t.volt = 850, 1210
         t._last_climb = 0
         t._climb(readings(frequency=850, coreVoltage=1210, hashRate=100))
-        self.assertEqual((t.freq, t.volt), (825, 1210))
-        t.api.patch_settings.assert_called_once_with(1210, 825)
+        # backoff reduces frequency and brings the voltage down with it
+        # (start coreVoltage 1150, volt_step 20: 1210 -> 1190)
+        self.assertEqual((t.freq, t.volt), (825, 1190))
+        t.api.patch_settings.assert_called_once_with(1190, 825)
 
     def test_no_apply_validated_fallback_sends_no_patch(self):
         t = make_tuner(old_validated(), no_apply=True)

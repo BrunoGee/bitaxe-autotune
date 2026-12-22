@@ -3,6 +3,10 @@
   "log_file": "bitaxe-autotune.log",
   "status_dir": "status",
   "snapshot_dir": "snapshots",
+  "curve_dir": "curves",
+  "history_enabled": true,
+  "history_dir": "history",
+  "history_retention_days": 30,
   "restore_on_start": false,
   "alert": {
     "webhook_url": null,
@@ -20,14 +24,20 @@
       "ip": "192.168.1.20",
       "password": null,
       "mode": "climb",
-      "start": { "frequency": 525, "coreVoltage": 1150 },
+      "start": {
+        "frequency": 525,
+        "coreVoltage": 1150
+      },
       "validated": {
         "min_frequency": 400,
         "max_frequency": 875,
         "min_core_voltage": 1150,
         "max_core_voltage": 1210
       },
-      "thermal": { "target_temp": 58, "hysteresis_c": 2 },
+      "thermal": {
+        "target_temp": 58,
+        "hysteresis_c": 2
+      },
       "efficiency": {
         "window_s": 300,
         "min_samples": 3,
@@ -60,7 +70,13 @@
         "stability_ratio": 0.92,
         "gh_per_mhz": 2.06,
         "hang_identical_reads": 5,
-        "hang_restart_enabled": true
+        "hang_restart_enabled": true,
+        "hang_confirm_readings": 10,
+        "hang_confirm_interval_s": 2.0,
+        "reject_rate_warn_pct": 1.5,
+        "reject_min_shares": 5,
+        "curve_enabled": true,
+        "curve_divergence_gap_mv": 60
       },
       "corewatch": {
         "enabled": true,
@@ -69,7 +85,17 @@
         "min_results": 150,
         "min_silent_run": 16,
         "max_backoffs": 3,
-        "backoff_freq_step": 25
+        "backoff_freq_step": 25,
+        "core_restart_cooldown_s": 1800
+      },
+      "hashrate_watchdog": {
+        "enabled": true,
+        "domains_enabled": true,
+        "low_ratio": 0.8,
+        "near_zero_ratio": 0.1,
+        "confirm_checks": 5,
+        "startup_grace_s": 300,
+        "restart_cooldown_s": 21600
       },
       "safe": {
         "frequency": 525,
@@ -81,11 +107,17 @@
     },
     {
       "name": "bitaxe-new",
-      "ip": "192.168.1.84",
+      "ip": "192.168.1.21",
       "password": null,
       "mode": "climb",
-      "start": { "frequency": 525, "coreVoltage": 1150 },
-      "thermal": { "target_temp": 60, "hysteresis_c": 2 },
+      "start": {
+        "frequency": 525,
+        "coreVoltage": 1150
+      },
+      "thermal": {
+        "target_temp": 60,
+        "hysteresis_c": 2
+      },
       "efficiency": {
         "window_s": 300,
         "min_samples": 3,
@@ -118,7 +150,13 @@
         "stability_ratio": 0.92,
         "gh_per_mhz": 2.06,
         "hang_identical_reads": 5,
-        "hang_restart_enabled": true
+        "hang_restart_enabled": true,
+        "hang_confirm_readings": 10,
+        "hang_confirm_interval_s": 2.0,
+        "reject_rate_warn_pct": 1.5,
+        "reject_min_shares": 5,
+        "curve_enabled": true,
+        "curve_divergence_gap_mv": 60
       },
       "corewatch": {
         "enabled": true,
@@ -127,7 +165,17 @@
         "min_results": 150,
         "min_silent_run": 16,
         "max_backoffs": 3,
-        "backoff_freq_step": 25
+        "backoff_freq_step": 25,
+        "core_restart_cooldown_s": 1800
+      },
+      "hashrate_watchdog": {
+        "enabled": true,
+        "domains_enabled": true,
+        "low_ratio": 0.8,
+        "near_zero_ratio": 0.1,
+        "confirm_checks": 5,
+        "startup_grace_s": 300,
+        "restart_cooldown_s": 21600
       },
       "safe": {
         "frequency": 525,

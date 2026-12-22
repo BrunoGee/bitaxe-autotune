@@ -9,9 +9,12 @@ Four modes:
                and an optional J/TH ceiling.
 
 In every mode the watchdogs stay active: chip/VR temperature ceilings,
-power cap, 5V input rail, frozen hashrate (restart), and silent-core
-detection via the WebSocket log stream (auto frequency backoff, then alert).
-An optional per-miner ``validated`` envelope bounds every target and rejects
+power cap, 5V input rail, frozen/low hashrate, silent hash domains and
+silent-core detection via the WebSocket log stream. Low-hashrate/domain
+restarts use boot/cooldown suppression fed by every successful restart; the
+legacy hang/CoreWatcher policies keep their own timing. Daily JSONL history
+uses an explicit secret-free whitelist. An optional per-miner ``validated``
+envelope bounds every target and rejects
 external out-of-envelope settings without hardcoding a particular Bitaxe.
 """
 
@@ -27,14 +30,24 @@ from .api import AxeOSClient
 from .corewatcher import CoreWatcher, cores_for_model
 from .efficiency import EfficiencyController, j_per_th
 from .envelope import pair_violation
+from .history import HistoryWriter
 from .logstream import LogStream
+from .vcurve import VoltageCurve
+from .watchdogs import HashrateWatchdog
 
 logger = logging.getLogger(__name__)
 
 
 def pick_hashrate(info):
-    """Best available hashrate estimate (GH/s)."""
-    for key in ("hashRate1m", "hashRate", "hashRate10m"):
+    """Best available hashrate estimate (GH/s).
+
+    ESP-Miner's /api/system/info exposes smoothed values as `hashRate_1m`
+    and `hashRate_10m` (with an underscore). The instantaneous `hashRate`
+    is very noisy and is only used as a last resort: reading it by default
+    caused false instability detections and endless frequency backoffs.
+    """
+    for key in ("hashRate_1m", "hashRate1m",
+                "hashRate_10m", "hashRate10m", "hashRate"):
         value = info.get(key)
         if _finite_number(value) and value > 0:
             return float(value)
@@ -73,6 +86,9 @@ class MinerTuner(threading.Thread):
         self.thermal = miner_cfg["thermal"]
         self.efficiency_cfg = miner_cfg["efficiency"]
         self.cw_cfg = miner_cfg["corewatch"]
+        self.hashrate_watchdog = HashrateWatchdog(
+            miner_cfg.get("hashrate_watchdog"))
+        self.history = HistoryWriter(global_cfg, miner_cfg["name"])
         self.efficiency = None
         # (attempted pair, previous pair) after a failed efficiency PATCH.
         # It prevents a lost/uncertain PATCH from being mistaken for an
@@ -121,6 +137,30 @@ class MinerTuner(threading.Thread):
         self._backoffs = 0
         self._ceiling_backoffs = 0
         self._clean_cycles = 0
+        self._last_core_restart = 0.0
+        self._last_shares = None
+        self._rejects_unstable = False
+        # Learned voltage curve: records confirmed-stable (freq, volt)
+        # pairs and reuses them for climb jumps, backoff drops and
+        # divergence corrections. The start pair is known-good (the
+        # wizard captured a working miner), so seed the curve with it.
+        self.curve = None
+        if self.tuning.get("curve_enabled", True):
+            try:
+                curve_dir = global_cfg.get("curve_dir", "curves")
+                os.makedirs(curve_dir, exist_ok=True)
+                self.curve = VoltageCurve(
+                    os.path.join(curve_dir, f"{self.cfg['name']}.json"),
+                    name=self.cfg["name"])
+                self.curve.confirm(self.cfg["start"]["frequency"],
+                                   self.cfg["start"]["coreVoltage"])
+            except OSError as err:
+                # an unwritable curve dir must never prevent the daemon
+                # from starting: the curve is an optimization, not a
+                # safety mechanism
+                logger.warning("%s: voltage curve disabled (%s)",
+                               self.cfg["name"], err)
+                self.curve = None
         self._base_volt = float(miner_cfg["start"]["coreVoltage"])
         self._cores_autodetected = False
         self._last_status = {}
@@ -404,14 +444,20 @@ class MinerTuner(threading.Thread):
         self._apply_safe(f"API unreachable for {elapsed:.0f}s")
 
     def _restart(self):
-        """Restart the miner (hang watchdog), unless rehearsing."""
+        """Restart the miner, unless rehearsing; share restart suppression."""
         if self.efficiency is not None:
             self._reset_efficiency()
         if self.no_apply:
             logger.info("%s: [no-apply] would restart miner",
                         self.cfg["name"])
-            return True
-        return self.api.restart()
+            result = True
+        else:
+            result = self.api.restart()
+        if result:
+            # Hang, silent-core and hashrate/domain restarts all suppress a
+            # new low-hashrate restart during boot and the configured cooldown.
+            self.hashrate_watchdog.note_restart(time.monotonic())
+        return result
 
     def _maybe_autodetect_cores(self, info):
         """Derive corewatch.num_cores from the reported ASIC model when the
@@ -421,15 +467,17 @@ class MinerTuner(threading.Thread):
                 or self._cores_autodetected:
             return
         self._cores_autodetected = True
-        model = info.get("asicModel")
+        # ESP-Miner's API exposes the model as `ASICModel` (capital
+        # letters); accept the lowercase spelling as a fallback.
+        model = info.get("ASICModel") or info.get("asicModel")
         detected = cores_for_model(model)
         if detected is None:
-            logger.warning("%s: unknown asicModel %r, keeping num_cores=%d "
+            logger.warning("%s: unknown ASICModel %r, keeping num_cores=%d "
                            "from config (set corewatch.num_cores explicitly "
                            "if it is wrong)", self.cfg["name"], model,
                            self.watcher.num_cores)
         elif detected != self.watcher.num_cores:
-            logger.info("%s: asicModel=%s -> %d cores (config said %d)",
+            logger.info("%s: ASICModel=%s -> %d cores (config said %d)",
                         self.cfg["name"], model, detected,
                         self.watcher.num_cores)
             self.watcher.num_cores = detected
@@ -438,7 +486,21 @@ class MinerTuner(threading.Thread):
     def _backoff_freq(self, reason):
         step = float(self.cw_cfg.get("backoff_freq_step",
                                      self.tuning["freq_step"]))
-        self.freq = max(self._limit("min_frequency"), self.freq - step)
+        new_freq = max(self._limit("min_frequency"), self.freq - step)
+        # Bring the voltage down with the frequency: an inherited overvolt
+        # at a reduced frequency is wasteful and can itself destabilise
+        # the chip. If the curve has a confirmed-stable voltage for the
+        # new frequency, drop straight to it (immediate power/heat cut);
+        # otherwise converge toward the start voltage step by step.
+        start_volt = float(self.cfg["start"]["coreVoltage"])
+        curve_volt = (self.curve.volt_for(new_freq)
+                      if self.curve is not None else None)
+        if curve_volt is not None and curve_volt < self.volt:
+            self.volt = max(curve_volt, start_volt)
+        elif self.volt > start_volt:
+            self.volt = max(self.volt - int(self.tuning["volt_step"]),
+                            start_volt)
+        self.freq = new_freq
         return self._apply(reason)
 
     # ------------------------------------------------------------- checks
@@ -567,7 +629,8 @@ class MinerTuner(threading.Thread):
         # hashrate is stuck at 0 GH/s is hung too (pick_hashrate ignores 0,
         # so handle the zero case explicitly here)
         raw = None
-        for key in ("hashRate1m", "hashRate", "hashRate10m"):
+        for key in ("hashRate_1m", "hashRate1m", "hashRate",
+                    "hashRate_10m", "hashRate10m"):
             value = info.get(key)
             if isinstance(value, (int, float)) and value >= 0:
                 raw = float(value)
@@ -585,6 +648,15 @@ class MinerTuner(threading.Thread):
                 and len(set(hist)) == 1 and (hist[0] > 0 or frozen_zero)
                 and self.tuning.get("hang_restart_enabled", True)):
             self._hashrate_hist.clear()
+            # Confirm with rapid RAW readings before restarting: a healthy
+            # miner's instantaneous hashrate always fluctuates a little,
+            # so identical raw values across ~20 s mean the miner is truly
+            # stuck, while any variation means it is merely very stable
+            # (field-proven confirmation protocol from bitaxe-tuner-discord)
+            if not self._confirm_flatline():
+                if hist[0] > 0:
+                    self._ever_positive_hashrate = True
+                return False
             # require seeing hashrate > 0 again before another zero-hang
             # can fire (avoids a restart loop while the miner reboots)
             self._ever_positive_hashrate = False
@@ -593,6 +665,109 @@ class MinerTuner(threading.Thread):
                                f"restarting miner", level="WARN")
             self._restart()
             return True
+        return False
+
+    def _check_hashrate_watchdog(self, info):
+        """Block tuning on suspect hashrate; restart only confirmed faults."""
+        # A protective restart requires the firmware's own expectation.
+        # _expected_hashrate() intentionally falls back to gh_per_mhz for
+        # tuning/efficiency, but a calibration error must never reboot a
+        # healthy miner when expectedHashrate is missing or invalid.
+        decision = self.hashrate_watchdog.update(
+            info, time.monotonic(), info.get("expectedHashrate"))
+        if decision is None:
+            return False
+        if not decision["alert"]:
+            logger.debug("%s: hashrate watchdog: %s",
+                         self.cfg["name"], decision["message"])
+        else:
+            self.alerter.alert(
+                self.cfg["name"], decision["code"], decision["message"],
+                data=decision["data"], level=decision["level"])
+        if decision["restart"] and not self._restart():
+            # A failed request must not turn into a tight restart loop.
+            self.hashrate_watchdog.reset_counts()
+            self.alerter.alert(
+                self.cfg["name"], "hashrate_restart_failed",
+                "confirmed hashrate fault, but miner restart request failed; "
+                "new consecutive confirmations are required before another "
+                "attempt",
+                level="ERROR")
+        # Candidates, near-zero/paused guards and cooldown holds all prevent
+        # voltage/frequency changes while the evidence is ambiguous or bad.
+        return True
+
+    def _confirm_flatline(self):
+        """Rapid raw-hashrate confirmation of a suspected hang.
+
+        Takes `hang_confirm_readings` instantaneous `hashRate` samples
+        `hang_confirm_interval_s` apart. Returns True only when every
+        sample is identical (true flatline). A miner that answers with
+        varying values, or does not answer at all, is NOT confirmed.
+        """
+        count = int(self.tuning.get("hang_confirm_readings", 10))
+        if count <= 1:
+            return True  # confirmation disabled: historic behaviour
+        gap = float(self.tuning.get("hang_confirm_interval_s", 2.0))
+        values = []
+        for _ in range(count):
+            info = self.api.get_info()
+            if not info:
+                # unreachable during confirmation: do not restart on
+                # missing data, the "hang" may have been a network blip
+                return False
+            raw = info.get("hashRate")
+            if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+                return False
+            values.append(round(float(raw), 3))
+            time.sleep(gap)
+        flat = len(set(values)) == 1
+        if not flat:
+            logger.info("%s: raw hashrate varies %s: miner is stable, "
+                        "not hung, holding", self.cfg["name"], values[:3])
+        return flat
+
+    def _check_rejects(self, info):
+        """Watch the interval share-rejection rate.
+
+        A high rejection rate means the chip computes invalid hashes at
+        the current frequency/voltage (typically undervolted for that
+        clock): shares are submitted but refused by the pool. The flag
+        feeds _climb's voltage-support logic alongside the hashrate
+        check; a `reject_rate` alert is emitted (deduplicated by the
+        alerter). Returns False: this is a signal, not an action.
+        """
+        self._rejects_unstable = False
+        threshold = float(self.tuning.get("reject_rate_warn_pct", 1.5))
+        if threshold <= 0:
+            return False
+        accepted = info.get("sharesAccepted")
+        rejected = info.get("sharesRejected")
+        if (isinstance(accepted, bool) or isinstance(rejected, bool)
+                or not isinstance(accepted, (int, float))
+                or not isinstance(rejected, (int, float))):
+            return False
+        accepted, rejected = int(accepted), int(rejected)
+        if self._last_shares is None or accepted < self._last_shares[0]:
+            # first sample, or the cumulative counter went backwards
+            # (miner reboot): re-baseline silently
+            self._last_shares = (accepted, rejected)
+            return False
+        d_acc = accepted - self._last_shares[0]
+        d_rej = rejected - self._last_shares[1]
+        self._last_shares = (accepted, rejected)
+        total = d_acc + d_rej
+        if total < max(int(self.tuning.get("reject_min_shares", 5)), 1):
+            return False  # too few shares in the interval to judge
+        rate = d_rej * 100.0 / total
+        if rate <= threshold:
+            return False
+        self._rejects_unstable = True
+        self.alerter.alert(
+            self.cfg["name"], "reject_rate",
+            f"{rate:.1f}% of shares rejected in the last interval "
+            f"({d_rej}/{total}), chip likely undervolted for "
+            f"{self.freq:.0f} MHz", level="WARN")
         return False
 
     def _check_thermal(self, info):
@@ -623,6 +798,11 @@ class MinerTuner(threading.Thread):
         if health.degraded:
             if self._backoffs < int(self.cw_cfg["max_backoffs"]):
                 self._backoffs += 1
+                # a dying core block invalidates the curve claim for the
+                # pair that is ACTUALLY running (before any voltage
+                # revert): the chip is NOT stable here
+                if self.curve is not None:
+                    self.curve.mark_unstable(self.freq, self.volt)
                 # revert any speculative voltage bump: dead cores are not
                 # an undervolt problem, and pushing voltage higher while
                 # cores are dying is counterproductive
@@ -638,36 +818,69 @@ class MinerTuner(threading.Thread):
                     data={"silent_cores": health.silent_cores[:80]},
                     level="WARN")
             else:
-                self.alerter.alert(
-                    self.cfg["name"], "silent_cores_persist",
-                    f"{health.reason} after "
-                    f"{self.cw_cfg['max_backoffs']} backoffs, holding at "
-                    f"{self.freq:.0f} MHz. Manual check needed.",
-                    data={"silent_cores": health.silent_cores[:80]})
+                # Silent cores survived all frequency backoffs. Field
+                # reports show that neither voltage bumps nor frequency
+                # drops recover such cores: only a reboot does. Try one
+                # restart, rate-limited to avoid a restart loop (the
+                # miner needs several minutes to boot and refill the
+                # core-watch window).
+                now = time.monotonic()
+                cooldown = float(self.cw_cfg.get(
+                    "core_restart_cooldown_s", 1800))
+                if now - self._last_core_restart >= cooldown:
+                    self._last_core_restart = now
+                    self._backoffs = 0
+                    self.watcher.reset()
+                    self.alerter.alert(
+                        self.cfg["name"], "silent_cores_restart",
+                        f"{health.reason} after "
+                        f"{self.cw_cfg['max_backoffs']} backoffs, "
+                        f"restarting miner", level="WARN")
+                    self._restart()
+                else:
+                    self.alerter.alert(
+                        self.cfg["name"], "silent_cores_persist",
+                        f"{health.reason} after "
+                        f"{self.cw_cfg['max_backoffs']} backoffs, holding at "
+                        f"{self.freq:.0f} MHz. Manual check needed.",
+                        data={"silent_cores": health.silent_cores[:80],
+                          "asic_id": health.asic_id})
             return True
         if getattr(health, "recovered", False):
             self._backoffs = 0
-            self._ceiling_backoffs = 0
             self._clean_cycles = 0
             self.alerter.alert(self.cfg["name"], "cores_recovered",
                                f"all cores active again ({health.reason})",
                                level="INFO")
         elif health.ok and health.total_results >= int(
                 self.cw_cfg["min_results"]):
-            # conclusive, fully clean window: rebuild the backoff budget
-            # (a reset() right after a backoff clears the watcher's
-            # degraded flag, so the recovered path above cannot fire)
+            # conclusive, fully clean window: rebuild the silent-core
+            # backoff budget only. The ceiling backoff counter tracks
+            # hashrate scaling failures and must only be reset by a
+            # successful climb in _climb(), not by core health: resetting
+            # it here caused an infinite backoff/climb oscillation loop
+            # when the hashrate hovered around the stability threshold.
             self._clean_cycles += 1
-            if self._clean_cycles >= 2 and (self._backoffs or
-                                            self._ceiling_backoffs):
-                logger.info("%s: core window clean, backoff budget reset",
-                            self.cfg["name"])
+            if self._clean_cycles >= 2 and self._backoffs:
+                logger.info("%s: core window clean, silent-core backoff "
+                            "budget reset", self.cfg["name"])
                 self._backoffs = 0
-                self._ceiling_backoffs = 0
                 self._clean_cycles = 0
         else:
             self._clean_cycles = 0
         return False
+
+    def _expected_hashrate(self, info):
+        """Expected hashrate at the current frequency (GH/s).
+
+        Prefer the miner's own `expectedHashrate` from the API: it knows
+        the real core count and architecture. Fall back to the configured
+        linear model (frequency * gh_per_mhz) when the field is absent.
+        """
+        api_expected = info.get("expectedHashrate")
+        if _finite_number(api_expected) and api_expected > 0:
+            return float(api_expected)
+        return self.freq * float(self.tuning["gh_per_mhz"])
 
     def _climb(self, info):
         if self.cfg["mode"] == "hold" or self._margin_hold:
@@ -675,19 +888,60 @@ class MinerTuner(threading.Thread):
         hashrate = pick_hashrate(info)
         if hashrate is None:
             return
-        expected = self.freq * float(self.tuning["gh_per_mhz"])
-        if hashrate < expected * float(self.tuning["stability_ratio"]):
-            # Not scaling with frequency: undervolted for this clock.
-            # Wait at least settle_s between adjustments so the miner
-            # has time to stabilise (and the core watcher to gather data)
-            # before judging again.
+        expected = self._expected_hashrate(info)
+        hashrate_unstable = (hashrate
+                             < expected * float(self.tuning["stability_ratio"]))
+        if hashrate_unstable or self._rejects_unstable:
+            # Not scaling with frequency (or hashing invalid shares).
+            # Wait at least settle_s between adjustments so the miner has
+            # time to stabilise (and the core watcher to gather data)
+            # before judging.
             if (time.monotonic() - self._last_climb
                     < float(self.tuning.get("settle_s", 90))):
                 return
+            # this pair just failed: invalidate any curve point that
+            # claimed this frequency stable at or above this voltage
+            if self.curve is not None:
+                self.curve.mark_unstable(self.freq, self.volt)
+            # Climb floor: in climb mode, never descend below the
+            # starting frequency (the miner's default or configured
+            # start). At the floor, the hashrate being unstable is not
+            # an undervolt problem (the start pair is known-good), so
+            # do NOT raise voltage. Instead, reduce the voltage toward
+            # the start value: an inherited overvolt can itself cause
+            # instability, and staying at max voltage at minimum
+            # frequency is both wasteful and counterproductive.
+            climb_floor = max(
+                self._limit("min_frequency"),
+                float(self.tuning.get(
+                    "climb_floor_frequency",
+                    self.cfg["start"]["frequency"])))
+            if self.freq <= climb_floor:
+                start_volt = float(self.cfg["start"]["coreVoltage"])
+                if self.volt > start_volt:
+                    self.volt = max(
+                        self.volt - int(self.tuning["volt_step"]),
+                        start_volt)
+                    self._apply(
+                        f"at climb floor {climb_floor:.0f} MHz, "
+                        f"reducing voltage to {self.volt:.0f} mV "
+                        f"(overvolt suspected)")
+                else:
+                    self.alerter.alert(
+                        self.cfg["name"], "climb_floor",
+                        f"unstable at climb floor {climb_floor:.0f} "
+                        f"MHz / {self.volt:.0f} mV, holding "
+                        f"(manual check advised)",
+                        data={"hashrate_ghs": hashrate},
+                        level="ERROR")
+                return
+            # above the climb floor: normal support/backoff logic
+            cause = (f"{hashrate:.0f} GH/s < {expected:.0f} expected"
+                     if hashrate_unstable
+                     else "high share-rejection rate")
             if self.volt < self._limit("max_core_voltage"):
                 self.volt += int(self.tuning["volt_step"])
-                self._apply(f"support: {hashrate:.0f} GH/s < "
-                            f"{expected:.0f} expected")
+                self._apply(f"support: {cause}")
             else:
                 # at the voltage ceiling and still not scaling: the
                 # frequency is too high for this chip. Back off, but
@@ -703,9 +957,41 @@ class MinerTuner(threading.Thread):
                         data={"hashrate_ghs": hashrate})
                     return
                 self._backoff_freq(f"unstable at voltage ceiling "
-                                   f"({hashrate:.0f} GH/s)")
+                                   f"({cause})")
             return
-        self._ceiling_backoffs = 0
+        # Stable at the current pair. Once the settle window has
+        # elapsed the pair has proven itself: feed the learned curve
+        # (confirm keeps the LOWEST proven voltage per frequency).
+        if (self.curve is not None
+                and time.monotonic() - self._last_climb
+                >= float(self.tuning.get("settle_s", 90))):
+            self.curve.confirm(self.freq, self.volt)
+        # Divergence correction: stable, but the voltage sits far above
+        # the curve's proven value for this exact frequency -> inherited
+        # overvolt (e.g. a previous tuning session left 1300 mV at a
+        # frequency proven stable at 1150 mV). Drop straight to the
+        # proven voltage; instability can never happen because this
+        # chip already held this exact pair.
+        if self.curve is not None:
+            gap_mv = float(self.tuning.get("curve_divergence_gap_mv", 60))
+            if gap_mv > 0:
+                target = self.curve.volt_for(self.freq)
+                if target is not None:
+                    # measure the gap against the voltage we would
+                    # actually apply (start-voltage floor included):
+                    # if the floor prevents a sufficient drop, do
+                    # nothing rather than re-PATCHing the same pair
+                    # every cycle forever
+                    new_volt = max(
+                        target, float(self.cfg["start"]["coreVoltage"]))
+                    if self.volt - new_volt >= gap_mv:
+                        old_volt = self.volt
+                        self.volt = new_volt
+                        self._apply(
+                            f"curve divergence: {self.freq:.0f} MHz "
+                            f"proven stable at {target:.0f} mV, "
+                            f"dropping from {old_volt:.0f} mV")
+                        return
         if self.cfg["mode"] == "thermal":
             # only climb when clearly cooler than the target band
             temp = info.get("temp") or 0
@@ -716,6 +1002,19 @@ class MinerTuner(threading.Thread):
                 >= float(self.tuning["climb_interval_s"])
                 and self.freq < self._limit("max_frequency")):
             self.freq += int(self.tuning["freq_step"])
+            # jump straight to the curve's proven voltage for the new
+            # frequency instead of stepping up 20 mV per cycle: one
+            # adjustment instead of three, and no unstable intermediate
+            if self.curve is not None:
+                target = self.curve.volt_for(self.freq)
+                if target is not None and target > self.volt:
+                    self.volt = min(
+                        target, self._limit("max_core_voltage"))
+            # only reset the ceiling backoff counter on a successful
+            # climb, not on a single stable sample: resetting it early
+            # caused an infinite backoff/climb oscillation when the
+            # hashrate hovered around the stability threshold
+            self._ceiling_backoffs = 0
             self._apply(f"stable at {hashrate:.0f} GH/s, climbing")
 
     def _efficiency(self, info):
@@ -725,7 +1024,8 @@ class MinerTuner(threading.Thread):
         now = time.monotonic()
         decision = self.efficiency.update(
             now, now - self._last_climb, (self.freq, self.volt),
-            info.get("power"), pick_hashrate(info))
+            info.get("power"), pick_hashrate(info),
+            self._expected_hashrate(info))
         if decision.message and not decision.apply:
             logger.info("%s: %s", self.cfg["name"], decision.message)
         for event in decision.events:
@@ -740,6 +1040,10 @@ class MinerTuner(threading.Thread):
             # Silent-core backoff must revert to the best confirmed voltage,
             # not to a speculative candidate voltage.
             self._base_volt = float(best[1])
+            # the efficiency controller confirmed this pair over a full
+            # measurement window: it is curve-grade evidence
+            if self.curve is not None:
+                self.curve.confirm(best[0], best[1])
         self.freq, self.volt = float(pair[0]), float(pair[1])
         if self._apply(decision.reason, from_efficiency=True):
             self._efficiency_failed_apply = None
@@ -793,6 +1097,9 @@ class MinerTuner(threading.Thread):
                 "active_cores": health.active_cores,
                 "largest_silent_run": health.largest_silent_run,
                 "reason": health.reason,
+                "asic_id": health.asic_id,
+                "asics_seen": health.asics_seen,
+                "conclusive": health.conclusive,
             }),
             "backoffs": self._backoffs,
             "no_apply": self.no_apply,
@@ -804,11 +1111,16 @@ class MinerTuner(threading.Thread):
             "validated_range": self.validated,
             "efficiency": (None if self.efficiency is None
                            else self.efficiency.status()),
+            "hashrate_watchdog": self.hashrate_watchdog.status(),
+            "vcurve": (None if self.curve is None
+                       else self.curve.summary()),
             "log_stream_connected": bool(
                 self.stream and self.stream.connected_at),
         }
         self._last_status = payload
         self.alerter.update_status(self.cfg["name"], payload)
+        self.history.write(info, payload)
+        return payload
 
     # ------------------------------------------------------------- main loop
 
@@ -871,7 +1183,8 @@ class MinerTuner(threading.Thread):
         if self.watcher:
             self.stream = LogStream(
                 self.cfg["ip"], password=self.cfg.get("password"),
-                on_result=lambda asic, core, sub: self.watcher.add(core),
+                on_result=lambda asic, core, sub: self.watcher.add(
+                    core, asic_id=asic),
                 name=f"log-{self.cfg['name']}")
             self.stream.start()
 
@@ -905,6 +1218,8 @@ class MinerTuner(threading.Thread):
                 was_safe = self._safe_mode_active
                 if self._unreachable_since is not None:
                     logger.info("%s: API reachable again", self.cfg["name"])
+                    self.hashrate_watchdog.reset(
+                        now=time.monotonic(), grace=True)
                     if self.efficiency is not None:
                         # Require a fresh post-outage settle and measurement
                         # window before considering another candidate.
@@ -935,6 +1250,10 @@ class MinerTuner(threading.Thread):
                     acted = self._check_safety(info)
                 if not acted:
                     acted = self._check_hang(info)
+                # share-rejection watchdog: pure signal, feeds _climb
+                self._check_rejects(info)
+                if not acted:
+                    acted = self._check_hashrate_watchdog(info)
                 if not acted:
                     acted = self._check_thermal(info)
                 if not acted:

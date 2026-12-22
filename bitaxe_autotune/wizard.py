@@ -24,8 +24,8 @@ import sys
 import urllib.request
 
 from .config import (DEFAULT_COREWATCH, DEFAULT_EFFICIENCY, DEFAULT_GLOBAL,
-                     DEFAULT_LIMITS, DEFAULT_SAFE, DEFAULT_THERMAL,
-                     DEFAULT_TUNING, _deep_merge)
+                     DEFAULT_HASHRATE_WATCHDOG, DEFAULT_LIMITS, DEFAULT_SAFE,
+                     DEFAULT_THERMAL, DEFAULT_TUNING, _deep_merge)
 from .corewatcher import cores_for_model
 
 PROBE_PATH = "/api/system/info"
@@ -58,7 +58,8 @@ def probe(ip, port=80, timeout=PROBE_TIMEOUT):
         return None
     if not isinstance(data, dict):
         return None
-    if "asicModel" in data or ("frequency" in data and "version" in data):
+    if ("ASICModel" in data or "asicModel" in data
+            or ("frequency" in data and "version" in data)):
         return data
     return None
 
@@ -92,7 +93,7 @@ def scan(cidr, port=80, timeout=PROBE_TIMEOUT, workers=SCAN_WORKERS,
 def describe(ip, info):
     """One-line human summary of a detected miner."""
     hashrate = info.get("hashRate")
-    return (f"{ip}: {info.get('asicModel') or 'Bitaxe'} "
+    return (f"{ip}: {info.get('ASICModel') or info.get('asicModel') or 'Bitaxe'} "
             f"(fw {info.get('version') or '?'}), "
             f"{info.get('frequency', '?')} MHz / "
             f"{info.get('coreVoltage', '?')} mV, "
@@ -175,6 +176,7 @@ def build_entry(ip, info, answers):
     tuning = _deep_merge(DEFAULT_TUNING, {})
     thermal = _deep_merge(DEFAULT_THERMAL, {})
     efficiency = _deep_merge(DEFAULT_EFFICIENCY, {})
+    hashrate_watchdog = _deep_merge(DEFAULT_HASHRATE_WATCHDOG, {})
     corewatch = _deep_merge(DEFAULT_COREWATCH, {})
     safe = _deep_merge(DEFAULT_SAFE, {})
     safe_frequency = answers.get("safe_frequency")
@@ -191,8 +193,9 @@ def build_entry(ip, info, answers):
                 "safe_unreachable_after_s", 300),
         })
     # fill the core count from the detected ASIC model when known, so the
-    # user never has to look it up (BM1370 -> 128, BM1366 -> 80, ...)
-    detected_cores = cores_for_model(info.get("asicModel"))
+    # user never has to look it up (BM1370 -> 128, BM1366 -> 112, ...)
+    detected_cores = cores_for_model(
+        info.get("ASICModel") or info.get("asicModel"))
     if detected_cores:
         corewatch["num_cores"] = detected_cores
 
@@ -225,6 +228,7 @@ def build_entry(ip, info, answers):
         "start": start,
         "thermal": thermal,
         "efficiency": efficiency,
+        "hashrate_watchdog": hashrate_watchdog,
         "limits": limits,
         "tuning": tuning,
         "corewatch": corewatch,
