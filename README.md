@@ -9,7 +9,9 @@ look at the web UI can miss: **silent cores**, **silent hash domains** and
 
 Inspired by [BitaxePID](https://github.com/kha1n3vol3/BitaxePID) (MIT) and
 [Bitaxe-Hashrate-Benchmark](https://github.com/mrv777/Bitaxe-Hashrate-Benchmark)
-by mrv777. No 15 W cap, no hardcoded limits: everything is configurable.
+by mrv777. No 15 W cap. Limits are configurable; v1.6.2 defaults to a
+generic BM1370 research envelope of **900 MHz / 1300 mV / 85 °C VR**.
+Each miner can narrow it; raising the global envelope is deliberate.
 
 ## Why this exists
 
@@ -35,6 +37,11 @@ cooldown to avoid reboot loops.
   core voltage changes apply at runtime, mining is never interrupted
 - **Four tuning modes**: `climb`, `thermal`, `hold`, `efficiency`
   (see [Tuning modes](#tuning-modes))
+- **Measured hashrate-gain probes**: every frequency step is compared
+  with the previous settled hashrate. An unproductive step restores the
+  best stable pair and latches a climb hold instead of adding voltage
+- **Protective restart recovery**: restore the configured start pair,
+  then wait for a fresh settle and healthy samples before tuning again
 - **Watchdogs** (always on, in every mode): chip/VR temperature ceilings,
   power cap, 5V input rail, frozen hashrate (restart, including a frozen
   **0 GH/s**), invalid sensor readings (a missing/null chip temp **freezes
@@ -54,7 +61,8 @@ cooldown to avoid reboot loops.
 - **Validated operating envelope** (`validated`, optional and per miner):
   bounds the frequency/voltage search, rejects an out-of-envelope pair at
   startup and on every subsequent sample, and applies the explicit safe
-  preset instead. No Bitaxe-specific MHz/mV pair is hardcoded
+  preset instead. Generic ceilings and per-miner envelopes are configuration,
+  not proof that every pair is stable 24/7
 - **5V rail protection**: an input voltage outside the hard range causes an
   immediate frequency backoff; `limits.input_margin_v` adds an optional soft
   low-rail margin before the minimum
@@ -172,16 +180,22 @@ crossing any safety limit.
 
 **How it works**:
 
-1. The tuner raises the frequency by `tuning.freq_step` at each
-   `climb_interval_s`, as long as the measured hashrate scales with the
-   expected `gh_per_mhz` ratio.
-2. When the hashrate falls below the expected value (the chip is
-   undervolted for the current clock), the tuner raises the core voltage by
-   `tuning.volt_step` instead of climbing further.
-3. When the voltage reaches its ceiling and the hashrate still does not
-   scale, the tuner backs the frequency off (up to
-   `tuning.max_ceiling_backoffs` times, then holds and alerts).
-4. Any watchdog (overtemp, VR overtemp, overpower, 5V rail, silent cores)
+1. The tuner raises the frequency by `tuning.freq_step` after both
+   `climb_interval_s` and the `settle_s` measurement dwell.
+2. It then compares the **actual settled hashrate with the previous pair**.
+   The step must remain stable and gain at least
+   `tuning.climb_min_gain_ratio` (default 1%). A productive step is kept and
+   becomes the next reference.
+3. A flat, regressing or unstable step is **not rescued with voltage**. The
+   tuner restores the best settled stable pair, raises `climb_no_progress`
+   and latches a climb hold. Only a protective restart or a new tuner process
+   clears that hold.
+4. Outside a frequency probe, the legacy support path can still raise voltage
+   by `tuning.volt_step` when an adopted pair is below `stability_ratio`.
+   This path is never used to rescue a just-tested unproductive frequency step.
+5. At the voltage ceiling, the legacy path backs frequency off up to
+   `tuning.max_ceiling_backoffs` times, then holds and alerts.
+6. Any watchdog (overtemp, VR overtemp, overpower, 5V rail, silent cores)
    immediately backs the frequency off.
 
 **When to use**: you want the highest stable hashrate and accept the
@@ -199,7 +213,11 @@ not optimise J/TH.
     "gh_per_mhz": 2.06,
     "climb_interval_s": 300,
     "settle_s": 90,
-    "stability_ratio": 0.85
+    "stability_ratio": 0.85,
+    "climb_progress_enabled": true,
+    "climb_min_gain_ratio": 0.01,
+    "post_restart_settle_s": 300,
+    "post_restart_healthy_samples": 2
   }
 }
 ```
@@ -207,8 +225,9 @@ not optimise J/TH.
 **Typical log output**:
 
 ```
-bitaxe-old: 875 MHz / 1180 mV (stable at 1790 GH/s, climbing)
-bitaxe-old: 900 MHz / 1210 mV (support: 1701 GH/s < 1854 expected)
+bitaxe-old: 875 MHz / 1180 mV (stable at 1790 GH/s, climbing from 875 MHz)
+bitaxe-old: no hashrate gain (0.00% vs required 1.00%), restoring best stable pair
+bitaxe-old: climb_no_progress: probe 900 MHz gave 1790 GH/s vs 1790 GH/s; climbing held
 ```
 
 ### `thermal` — regulate around a target temperature
@@ -346,7 +365,7 @@ sample count and last decision. Alert codes include `efficiency_baseline`,
 | | `climb` | `thermal` | `hold` | `efficiency` |
 |---|---|---|---|---|
 | Adjusts frequency | up and down | up and down | never (watchdogs only) | bounded search |
-| Adjusts voltage | up (support) | up (support) | never | bounded search |
+| Adjusts voltage | up (support outside probes) | up (support outside probes) | never | bounded search |
 | Optimises | hashrate | temperature | nothing (fixed) | J/TH |
 | Climbs back after a watchdog backoff | yes | only below target − hysteresis | no | resets search |
 | Typical use | max hashrate | stable temperature | locked pair, protection only | min energy per TH |
@@ -365,6 +384,7 @@ See `config.example.json`. Key points:
 | `miners[].password` | AxeOS admin password, if you set one (Basic auth `:password`) |
 | `miners[].mode` | `climb`, `thermal` (target temperature), `hold` or `efficiency` (measured J/TH) |
 | `miners[].validated` | optional per-miner search envelope: `min_frequency`, `max_frequency`, `min_core_voltage`, `max_core_voltage`; omitted bounds inherit `limits`; requires an in-envelope `safe` pair |
+| `hard_envelope` | global generic maxima `max_frequency` 900, `max_core_voltage` 1300, `max_vr_temp` 85; per-miner maxima may be lower, not higher |
 | `log_level` / `log_file` | log verbosity (`INFO`, `DEBUG`...) and file path (see [Logs](#logs)) |
 | `thermal.target_temp` | chip temperature the `thermal` mode regulates around (must stay below `limits.max_temp`) |
 | `thermal.hysteresis_c` | dead-band around the target (no flapping) |
@@ -382,14 +402,18 @@ See `config.example.json`. Key points:
 | `history_enabled` / `history_dir` | enable daily JSONL telemetry and choose its directory (default `true`, `<status_dir>/history`) |
 | `history_retention_days` | number of UTC-daily files to keep per miner (default `30`) |
 | `limits.max_power_w` | per-miner power cap, **default 40 W** |
-| `limits.max_core_voltage` | outer voltage ceiling for tuning, default **1300 mV**; set a miner-specific `validated` envelope for normal operation |
+| `limits.max_core_voltage` | outer voltage ceiling for tuning, default **1300 mV**; set a lower per-miner value or `validated` envelope for normal operation |
+| `limits.max_vr_temp` / `vr_temp_margin_c` | VR hard ceiling **85 °C** and soft margin **5 °C**, so gradual backoff starts at **80 °C** by default |
 | `limits.temp_margin_c` / `vr_temp_margin_c` / `power_margin_w` | soft margins before the corresponding hard ceiling (defaults 3 °C / 5 °C / 2 W; `0` disables one) |
 | `limits.input_margin_v` | optional low-rail soft margin in volts above `min_input_v` (default `0`, disabled); hard rail violations always back off immediately |
 | `safe.frequency` / `safe.coreVoltage` | optional per-miner fallback pair; both must be set together and stay inside the configured limits; mandatory and inside `validated` when that envelope is present |
 | `safe.on_exit` / `safe.on_unreachable` | enable the fallback on clean shutdown and/or after a sustained API outage (both default `false`) |
 | `safe.unreachable_after_s` | outage delay before the first safe attempt and between retries (default 300 s) |
 | `tuning.gh_per_mhz` | expected scaling (BM1370 ≈ 2.06 GH/s per MHz) |
-| `tuning.settle_s` | minimum dwell between voltage/frequency corrections (default 90 s) |
+| `tuning.settle_s` | minimum dwell between voltage/frequency corrections and before judging a frequency probe (default 90 s) |
+| `tuning.climb_progress_enabled` | measure real gain after every tuner-initiated frequency step (default `true`) |
+| `tuning.climb_min_gain_ratio` | minimum relative hashrate gain required to keep a probe (default `0.01`, 1%) |
+| `tuning.post_restart_settle_s` / `post_restart_healthy_samples` | post-restart settle and consecutive healthy samples required before tuning (defaults 300 s / 2); AxeOS must also report the intended frequency/voltage pair |
 | `tuning.max_ceiling_backoffs` | frequency drops at the voltage ceiling before alerting and holding (default 3) |
 | `tuning.curve_enabled` | learn and reuse the per-chip voltage curve (default true) |
 | `tuning.curve_divergence_gap_mv` | voltage above the proven curve that triggers a divergence drop, 0 disables (default 60) |
@@ -446,6 +470,14 @@ never raises voltage. Between two soft backoffs, the normal `settle_s` dwell
 applies: climbing is held, but hang, thermal and silent-core watchdogs keep
 running. Hard ceilings bypass that dwell.
 
+After any successful protective restart, v1.6.2 does not resume from the
+failed pair. On the first API response it applies the configured `start`
+pair, then blocks tuning for `post_restart_settle_s` plus the required
+consecutive healthy hashrate samples. The frozen-hashrate restart detector is
+also suppressed during this recovery hold so identical boot samples cannot
+cause a restart loop. Thermal and other hard safety protections remain active.
+A failed start-pair PATCH is retried while tuning stays blocked.
+
 The `safe` preset is **opt-in and per miner**, except that it is mandatory
 when `validated` is configured. Never infer it from current or start
 settings, which may be overclocked, and never copy a pair from another Bitaxe
@@ -476,7 +508,7 @@ boundary, **not a 24/7 validation**:
         "min_core_voltage": 1000,
         "max_core_voltage": 1300,
         "max_temp": 66,
-        "max_vr_temp": 86,
+        "max_vr_temp": 85,
         "max_power_w": 40,
         "temp_margin_c": 3,
         "vr_temp_margin_c": 5,
@@ -610,7 +642,9 @@ Where to read them:
 
 - `status/<miner>.json`: live snapshot (targets, measured hashrate/temps,
   instantaneous J/TH, efficiency search state, core health, backoff count),
-  also shown by `--status`.
+  also shown by `--status`. v1.6.2 adds `effective_limits` and
+  `climb_progress` (current probe, best pair, hold reason and post-restart
+  recovery state).
 - `snapshots/<miner>.json`: last-known-good settings.
 - Alerts (throttled per event type): unreachable API (the status file then
   shows `"state": "unreachable"` instead of stale values), overtemp,
@@ -618,7 +652,9 @@ Where to read them:
   cores recovered, not scaling at the voltage ceiling, invalid sensor
   readings (`sensor_fault`), soft-margin backoffs, 5V rail violations,
   out-of-envelope settings (`validated_range`), safe-preset success or
-  failure, tuner thread died (the other miners keep running). Efficiency
+  failure, no-progress climb holds (`climb_no_progress`), post-restart restore
+  and recovery (`post_restart_restore`, `post_restart_restore_failed`,
+  `post_restart_healthy`), tuner thread died (the other miners keep running). Efficiency
   mode adds baseline, acceptance, ceiling, hold, instability, sensor, range
   and PATCH-failure events. Status and snapshot files are written atomically.
 
@@ -661,18 +697,22 @@ result exists or any observed ASIC is inconclusive.
 ## Tests
 
 ```bash
-python3 -m unittest discover -s tests -v     # 268 unit tests
+python3 -m unittest discover -s tests -v     # 284 unit tests
 python3 tools/sim_e2e.py                    # 14 end-to-end phases
 ```
 
 Unit tests cover the core watcher (including a real-world 64-silent-core
-case), real single-line `Core: core_id/small_core_id` log parsing, per-ASIC
+case), deterministic multithreaded `add`/`health`/`reset` regression tests,
+real single-line `Core: core_id/small_core_id` log parsing, per-ASIC
 attribution, coretest bounds, low-traffic/no-result inconclusive exits and
 proof that an expired window cannot be reported as a recovery. They also
 cover thermal-mode decisions, hang detection (frozen hashrate,
 frozen 0 GH/s), sensor fail-safe, `--no-apply`, core-count autodetection,
 config validation, soft margins, safe presets, validated envelopes, external
-setting changes, input-rail protection and daemon exit behaviour. The
+setting changes, input-rail protection and daemon exit behaviour. v1.6.2 tests
+prove flat-hashrate revert without a voltage spiral, productive-probe
+continuation, post-restart restore/healthy holds and reported-pair mismatch
+recovery, generic envelope rejection, and VR backoff at 80/85 °C. The efficiency
 efficiency suite covers the J/TH formula and units, averaged windows,
 `expectedHashrate` priority and fallback, stable/unstable baselines,
 downward frequency and voltage candidates, acceptance, rejection and restore,
@@ -689,8 +729,9 @@ dry-run, custom output paths, failure propagation, `--scan-only`, defaults and
 proof that no daemon tuner is started.
 
 `tools/sim_e2e.py` runs a real `MinerTuner` thread against a fake AxeOS HTTP
-server: overtemp backoff, climb on cooldown, restart on frozen hashrate,
-status file, tuning freeze on an invalid chip-temp sensor, a `--no-apply`
+server: overtemp backoff, four measured-gain climbs on cooldown, one restart
+on frozen hashrate followed by explicit 525/1150 restoration and recovery
+hold, status file, tuning freeze on an invalid chip-temp sensor, a `--no-apply`
 rehearsal that sends zero PATCH, a soft-margin backoff at 64 °C, a clean
 shutdown whose last PATCH is the configured safe preset, rejection of
 900/1210 at startup and after an external change, a soft 5V-margin backoff,
@@ -699,6 +740,35 @@ a synthetic J/TH reject/restore/accept run, secret-free history, the real
 both `hold` and `efficiency` modes.
 
 ## Changelog
+
+### 1.6.2
+- **Measured climb progress replaces blind climbing**: each tuner-initiated
+  frequency step gets a full settle window and is compared with the previous
+  settled hashrate. A stable gain of at least 1% is kept; a flat, regressing
+  or unstable probe restores the best stable pair and latches `climb_no_progress`.
+  Voltage support cannot rescue that unproductive probe
+- **Protective restart recovery**: the configured start pair is restored on
+  the first API response, then tuning waits for a fresh settle and two healthy
+  samples. External-pair adoption is suspended during the hold and AxeOS must
+  report the intended pair; a mismatch rearms restoration. Adoption, hang
+  handling and protective restart checks are gated during the hold to prevent
+  boot-sample restart loops, while hard safety protections remain active and
+  can lower the recovery target
+- **CoreWatcher thread safety**: an `RLock` now protects the event deque,
+  pending degraded set and core-count updates across LogStream and tuner
+  threads. A deterministic real-thread regression reproduces the old
+  `deque mutated during iteration` failure on v1.6.1
+- **Generic BM1370 envelope**: defaults are 900 MHz, 1300 mV and VR 85 °C,
+  with the existing 5 °C soft margin starting at 80 °C. Per-miner maxima can
+  be lower; higher values are rejected unless `global.hard_envelope` is
+  deliberately changed. Dry-run and status now show voltage/VR limits and
+  climb-progress state
+- **Verification**: 284 unit tests and 14 offline E2E phases pass. The E2E
+  productive phase requires four real-gain climbs and the restart phase
+  requires exactly one restart plus 525/1150 restoration. Regression tests
+  fail on v1.6.1 with the original deque race and a 900 MHz / 1240 mV
+  no-gain voltage bump. These are offline results, not BM1370 hardware
+  validation or a claim of bug-free operation
 
 ### 1.6.1
 - **CoreWatcher recovery evidence preserved across a quiet window**: a

@@ -1,0 +1,434 @@
+"""v1.6.2 regressions: concurrent core watch and measured climb progress."""
+
+import json
+import os
+import tempfile
+import threading
+import time
+import unittest
+from collections import deque
+from unittest import mock
+
+from bitaxe_autotune.config import load_config
+from bitaxe_autotune.corewatcher import CoreWatcher
+from bitaxe_autotune.tuner import MinerTuner
+
+
+BASE_MINER = {
+    "name": "t1",
+    "ip": "10.0.0.1",
+    "mode": "climb",
+    "start": {"frequency": 525, "coreVoltage": 1150},
+    "tuning": {
+        "sample_interval_s": 15,
+        "settle_s": 90,
+        "climb_interval_s": 300,
+        "climb_min_gain_ratio": 0.01,
+        "post_restart_settle_s": 300,
+        "post_restart_healthy_samples": 2,
+        "hang_identical_reads": 3,
+    },
+    "corewatch": {"enabled": False},
+}
+
+
+def load_raw(miner_overrides=None, global_overrides=None):
+    raw = {"miners": [dict(BASE_MINER, **(miner_overrides or {}))]}
+    raw.update(global_overrides or {})
+    with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as fh:
+        json.dump(raw, fh)
+        path = fh.name
+    try:
+        return load_config(path)
+    finally:
+        os.unlink(path)
+
+
+def make_tuner(miner_overrides=None, global_overrides=None):
+    global_cfg = {
+        "status_dir": tempfile.mkdtemp(),
+        "snapshot_dir": tempfile.mkdtemp(),
+        "curve_dir": tempfile.mkdtemp(),
+        "history_dir": tempfile.mkdtemp(),
+    }
+    global_cfg.update(global_overrides or {})
+    cfg = load_raw(miner_overrides, global_cfg)
+    alerter = mock.Mock()
+    alerter.status_dir = cfg["global"]["status_dir"]
+    tuner = MinerTuner(cfg["miners"][0], cfg["global"], alerter)
+    tuner.api = mock.Mock()
+    tuner.api.patch_settings.return_value = True
+    tuner.api.restart.return_value = True
+    return tuner
+
+
+def readings(**overrides):
+    values = {
+        "temp": 50, "vrTemp": 50, "power": 15, "voltage": 5000,
+        "frequency": 800, "coreVoltage": 1180,
+        "hashRate": 1600, "hashRate_1m": 1600,
+        "expectedHashrate": 1632,
+        "sharesAccepted": 100, "sharesRejected": 0,
+    }
+    values.update(overrides)
+    return values
+
+
+class PausingDeque(deque):
+    """Real deque whose iterator paused inside health() for a thread test."""
+
+    def __init__(self, items, started, release):
+        super().__init__(items)
+        self.started = started
+        self.release = release
+
+    def __iter__(self):
+        iterator = super().__iter__()
+        try:
+            first = next(iterator)
+        except StopIteration:
+            return
+        self.started.set()
+        if not self.release.wait(2):
+            raise RuntimeError("test did not release the iterator")
+        yield first
+        yield from iterator
+
+
+class TestCoreWatcherConcurrency(unittest.TestCase):
+
+    def test_add_cannot_mutate_deque_during_health_iteration(self):
+        watcher = CoreWatcher(num_cores=4, window_s=600,
+                              min_results=1, min_silent_run=2)
+        started = threading.Event()
+        release = threading.Event()
+        writer_done = threading.Event()
+        watcher._events = PausingDeque(
+            [(1000.0, 0, 0), (1000.0, 0, 1)], started, release)
+        errors = []
+
+        def read_health():
+            try:
+                watcher.health(now=1001.0)
+            except Exception as err:  # surfaced in the main test thread
+                errors.append(err)
+
+        def add_result():
+            try:
+                watcher.add(2, timestamp=1001.0, asic_id=0)
+            except Exception as err:
+                errors.append(err)
+            finally:
+                writer_done.set()
+
+        reader = threading.Thread(target=read_health)
+        writer = threading.Thread(target=add_result)
+        reader.start()
+        self.assertTrue(started.wait(1), "health never started iterating")
+        writer.start()
+        # Without a lock the writer finishes here and mutates the active
+        # deque iterator. With the fix it waits until health() releases it.
+        writer_done.wait(0.1)
+        release.set()
+        reader.join(timeout=2)
+        writer.join(timeout=2)
+        self.assertFalse(reader.is_alive(), "health thread deadlocked")
+        self.assertFalse(writer.is_alive(), "writer thread deadlocked")
+        self.assertTrue(writer_done.is_set())
+        self.assertEqual(errors, [])
+
+    def test_concurrent_add_health_and_reset_stress(self):
+        watcher = CoreWatcher(num_cores=8, window_s=600,
+                              min_results=1000, min_silent_run=3)
+        workers = [("add", 0), ("add", 1), ("health", 0),
+                   ("health", 1), ("reset", 0)]
+        barrier = threading.Barrier(len(workers) + 1)
+        errors = []
+
+        def run(kind, worker_id):
+            try:
+                barrier.wait()
+                for index in range(250):
+                    if kind == "add":
+                        watcher.add((index + worker_id) % 8,
+                                    timestamp=1000.0 + index * 0.001)
+                    elif kind == "health":
+                        watcher.health(now=1001.0)
+                    else:
+                        watcher.reset()
+            except Exception as err:
+                errors.append(err)
+
+        threads = [threading.Thread(target=run, args=item) for item in workers]
+        for thread in threads:
+            thread.start()
+        barrier.wait()
+        for thread in threads:
+            thread.join(timeout=5)
+        self.assertTrue(all(not thread.is_alive() for thread in threads))
+        self.assertEqual(errors, [])
+
+
+class TestMeasuredClimbProgress(unittest.TestCase):
+
+    def test_flat_unstable_step_restores_best_and_never_raises_voltage(self):
+        """Regression for the observed 1220 -> 1300 mV voltage spiral."""
+        tuner = make_tuner()
+        tuner.freq, tuner.volt = 875.0, 1220.0
+        tuner._last_climb = time.monotonic() - 1000
+        # 1650/1785 = 92.4%: stable enough to attempt the 900 MHz probe.
+        tuner._climb(readings(
+            frequency=875, coreVoltage=1220, hashRate=1650,
+            hashRate_1m=1650, expectedHashrate=1785))
+        self.assertEqual((tuner.freq, tuner.volt), (900.0, 1220.0))
+        if hasattr(tuner, "_climb_probe"):
+            self.assertIsNotNone(tuner._climb_probe)
+
+        # The miner still runs, but the extra 25 MHz gives no hashrate. The
+        # candidate is now below 92% of expected: v1.6.1 raised voltage here.
+        tuner._last_climb = time.monotonic() - 100
+        tuner._climb(readings(
+            frequency=900, coreVoltage=1220, hashRate=1650,
+            hashRate_1m=1650, expectedHashrate=1836))
+        self.assertEqual((tuner.freq, tuner.volt), (875.0, 1220.0))
+        self.assertTrue(tuner._climb_hold)
+        self.assertIsNone(getattr(tuner, "_climb_probe", None))
+        self.assertEqual(tuner.api.patch_settings.call_count, 2)
+        for call in tuner.api.patch_settings.call_args_list:
+            self.assertLessEqual(call.args[0], 1220)
+
+        # A later healthy-looking sample must not release the latched hold or
+        # start another climb/voltage cycle by itself.
+        tuner._last_climb = time.monotonic() - 1000
+        tuner._climb(readings(
+            frequency=875, coreVoltage=1220, hashRate=1800,
+            hashRate_1m=1800, expectedHashrate=1785))
+        self.assertEqual((tuner.freq, tuner.volt), (875.0, 1220.0))
+        self.assertEqual(tuner.api.patch_settings.call_count, 2)
+        alert_codes = [call.args[1] for call in tuner.alerter.alert.call_args_list]
+        self.assertIn("climb_no_progress", alert_codes)
+
+    def test_productive_step_is_kept_and_allows_the_next_probe(self):
+        tuner = make_tuner()
+        tuner.freq, tuner.volt = 800.0, 1180.0
+        tuner._last_climb = time.monotonic() - 1000
+        tuner._climb(readings())
+        self.assertEqual((tuner.freq, tuner.volt), (825.0, 1180.0))
+
+        # +3.75% measured gain: above the configured 1% minimum and stable.
+        tuner._last_climb = time.monotonic() - 100
+        tuner._climb(readings(
+            frequency=825, coreVoltage=1180, hashRate=1660,
+            hashRate_1m=1660, expectedHashrate=1683))
+        self.assertEqual((tuner.freq, tuner.volt), (825.0, 1180.0))
+        self.assertFalse(tuner._climb_hold)
+        self.assertIsNone(tuner._climb_probe)
+        self.assertEqual(tuner._best_climb_pair, (825.0, 1180.0))
+
+        tuner._last_climb = time.monotonic() - 1000
+        tuner._climb(readings(
+            frequency=825, coreVoltage=1180, hashRate=1660,
+            hashRate_1m=1660, expectedHashrate=1683))
+        self.assertEqual((tuner.freq, tuner.volt), (850.0, 1180.0))
+        self.assertIsNotNone(tuner._climb_probe)
+
+    def test_probe_waits_for_the_full_settle_window(self):
+        tuner = make_tuner()
+        tuner.freq, tuner.volt = 800.0, 1180.0
+        tuner._last_climb = time.monotonic() - 1000
+        tuner._climb(readings())
+        patch_count = tuner.api.patch_settings.call_count
+        tuner._last_climb = time.monotonic() - 10
+        tuner._climb(readings(
+            frequency=825, coreVoltage=1180, hashRate=1600,
+            hashRate_1m=1600, expectedHashrate=1683))
+        self.assertEqual((tuner.freq, tuner.volt), (825.0, 1180.0))
+        self.assertFalse(tuner._climb_hold)
+        self.assertEqual(tuner.api.patch_settings.call_count, patch_count)
+
+
+class TestProtectiveRestartRecovery(unittest.TestCase):
+
+    def test_restart_restores_start_then_waits_for_healthy_samples(self):
+        tuner = make_tuner()
+        tuner.freq, tuner.volt = 900.0, 1300.0
+        tuner._climb_hold = True
+        self.assertTrue(tuner._restart())
+        self.assertTrue(tuner._restart_restore_pending)
+        self.assertTrue(tuner._post_restart_hold)
+        self.assertFalse(tuner._climb_hold)
+
+        self.assertTrue(tuner._restore_start_after_restart())
+        self.assertEqual((tuner.freq, tuner.volt), (525.0, 1150.0))
+        tuner.api.patch_settings.assert_called_once_with(1150, 525)
+        self.assertFalse(tuner._restart_restore_pending)
+        self.assertTrue(tuner._post_restart_hold)
+        restored_at = tuner._post_restart_restored_at
+
+        with mock.patch("bitaxe_autotune.tuner.time.monotonic",
+                        return_value=restored_at + 299):
+            self.assertTrue(tuner._post_restart_tuning_blocked(
+                readings(frequency=525, coreVoltage=1150,
+                             hashRate=1000, hashRate_1m=1000)))
+        with mock.patch("bitaxe_autotune.tuner.time.monotonic",
+                        return_value=restored_at + 300):
+            self.assertTrue(tuner._post_restart_tuning_blocked(
+                readings(frequency=525, coreVoltage=1150,
+                             hashRate=1000, hashRate_1m=1000)))
+            self.assertEqual(tuner._post_restart_healthy, 1)
+            self.assertFalse(tuner._post_restart_tuning_blocked(
+                readings(frequency=525, coreVoltage=1150,
+                             hashRate=1000, hashRate_1m=1000)))
+        self.assertFalse(tuner._post_restart_hold)
+        self.assertEqual(tuner._best_climb_pair, (525.0, 1150.0))
+
+    def test_failed_start_restore_keeps_tuning_blocked_and_retries(self):
+        tuner = make_tuner()
+        tuner.api.patch_settings.return_value = False
+        self.assertTrue(tuner._restart())
+        self.assertTrue(tuner._restore_start_after_restart())
+        self.assertTrue(tuner._restart_restore_pending)
+        self.assertTrue(tuner._post_restart_tuning_blocked(readings()))
+        tuner.api.patch_settings.return_value = True
+        self.assertTrue(tuner._restore_start_after_restart())
+        self.assertFalse(tuner._restart_restore_pending)
+        self.assertEqual((tuner.freq, tuner.volt), (525.0, 1150.0))
+
+    def test_post_restart_rechecks_reported_pair_and_reapplies_target(self):
+        tuner = make_tuner()
+        self.assertTrue(tuner._restart())
+        self.assertTrue(tuner._restore_start_after_restart())
+        restored_at = tuner._post_restart_restored_at
+
+        # The PATCH succeeded, but AxeOS still reports the old external pair.
+        # Recovery must not mistake that pair for a healthy restored miner.
+        with mock.patch("bitaxe_autotune.tuner.time.monotonic",
+                        return_value=restored_at + 300):
+            self.assertTrue(tuner._post_restart_tuning_blocked(readings(
+                frequency=900, coreVoltage=1300,
+                hashRate=1800, hashRate_1m=1800)))
+        self.assertTrue(tuner._restart_restore_pending)
+        self.assertTrue(tuner._post_restart_hold)
+        self.assertIsNone(tuner._post_restart_restored_at)
+
+        self.assertTrue(tuner._restore_start_after_restart())
+        self.assertEqual((tuner.freq, tuner.volt), (525.0, 1150.0))
+        self.assertEqual(tuner.api.patch_settings.call_count, 2)
+        tuner.api.patch_settings.assert_called_with(1150, 525)
+
+    def test_run_loop_gate_precedes_protective_restarts(self):
+        tuner = make_tuner()
+        tuner._initialize_base = mock.Mock()
+        tuner._write_status = mock.Mock()
+        tuner._check_rejects = mock.Mock()
+        tuner._check_safety = mock.Mock(return_value=False)
+        tuner._post_restart_tuning_blocked = mock.Mock(return_value=True)
+        tuner._protective_checks = mock.Mock(return_value=True)
+        tuner._check_hang = mock.Mock(return_value=False)
+        tuner._climb = mock.Mock()
+        tuner._post_restart_hold = True
+        tuner._post_restart_restored_at = time.monotonic()
+        calls = 0
+
+        def get_info():
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                # Enter one loop iteration, then leave after that iteration.
+                tuner._halt.set()
+            return readings(frequency=525, coreVoltage=1150)
+
+        tuner.api.get_info.side_effect = get_info
+        tuner._run()
+
+        tuner._check_safety.assert_called_once()
+        tuner._post_restart_tuning_blocked.assert_called_once()
+        tuner._protective_checks.assert_not_called()
+        tuner._check_hang.assert_not_called()
+        tuner._climb.assert_not_called()
+
+    def test_post_restart_hold_suppresses_frozen_sample_restart_loop(self):
+        tuner = make_tuner({"tuning": {
+            "hang_identical_reads": 2, "hang_confirm_readings": 1,
+        }})
+        self.assertTrue(tuner._restart())
+        self.assertTrue(tuner._restore_start_after_restart())
+        frozen = {"hashRate": 100.0, "hashRate_1m": 100.0}
+        for _ in range(5):
+            self.assertFalse(tuner._check_hang(frozen))
+        # Only the original protective restart was requested, never a loop.
+        self.assertEqual(tuner.api.restart.call_count, 1)
+        self.assertEqual(len(tuner._hashrate_hist), 0)
+
+    def test_failed_restart_does_not_arm_restore(self):
+        tuner = make_tuner()
+        tuner.api.restart.return_value = False
+        self.assertFalse(tuner._restart())
+        self.assertFalse(tuner._restart_restore_pending)
+        self.assertFalse(tuner._post_restart_hold)
+
+
+class TestGenericEnvelopeAndStatus(unittest.TestCase):
+
+    def test_defaults_are_900_1300_vr85_with_soft_80(self):
+        cfg = load_raw()
+        miner = cfg["miners"][0]
+        self.assertEqual(miner["limits"]["max_frequency"], 900)
+        self.assertEqual(miner["limits"]["max_core_voltage"], 1300)
+        self.assertEqual(miner["limits"]["max_vr_temp"], 85)
+        self.assertEqual(miner["limits"]["vr_temp_margin_c"], 5)
+        self.assertEqual(cfg["global"]["hard_envelope"], {
+            "max_frequency": 900, "max_core_voltage": 1300,
+            "max_vr_temp": 85,
+        })
+
+    def test_lower_per_miner_limits_are_accepted(self):
+        cfg = load_raw({"limits": {
+            "max_frequency": 875, "max_core_voltage": 1210,
+            "max_vr_temp": 80,
+        }})
+        self.assertEqual(cfg["miners"][0]["limits"]["max_frequency"], 875)
+        self.assertEqual(cfg["miners"][0]["limits"]["max_core_voltage"], 1210)
+        self.assertEqual(cfg["miners"][0]["limits"]["max_vr_temp"], 80)
+
+    def test_per_miner_maxima_above_generic_envelope_are_rejected(self):
+        for key, value in (("max_frequency", 925),
+                           ("max_core_voltage", 1320),
+                           ("max_vr_temp", 86)):
+            with self.subTest(key=key):
+                with self.assertRaisesRegex(ValueError, "generic hard envelope"):
+                    load_raw({"limits": {key: value}})
+
+    def test_vr_soft_backoff_at_80_and_hard_backoff_at_85(self):
+        soft = make_tuner()
+        soft.freq = 800.0
+        soft._last_climb = time.monotonic() - 1000
+        self.assertTrue(soft._check_safety(readings(vrTemp=80)))
+        self.assertEqual(soft.freq, 775.0)
+        self.assertEqual(soft.alerter.alert.call_args.args[1],
+                         "vr_overtemp_margin")
+
+        hard = make_tuner()
+        hard.freq = 800.0
+        hard._last_climb = time.monotonic() - 1000
+        self.assertTrue(hard._check_safety(readings(vrTemp=85)))
+        self.assertEqual(hard.freq, 775.0)
+        self.assertEqual(hard.alerter.alert.call_args.args[1],
+                         "vr_overtemp")
+
+    def test_status_exposes_limits_probe_and_is_json_serializable(self):
+        tuner = make_tuner()
+        tuner.freq, tuner.volt = 800.0, 1180.0
+        tuner._last_climb = time.monotonic() - 1000
+        tuner._climb(readings())
+        status = tuner._write_status(readings(), None)
+        self.assertEqual(status["effective_limits"]["max_frequency_mhz"], 900)
+        self.assertEqual(status["effective_limits"]["max_core_voltage_mv"], 1300)
+        self.assertEqual(status["effective_limits"]["max_vr_temp_c"], 85)
+        self.assertEqual(status["effective_limits"]["vr_soft_temp_c"], 80)
+        self.assertIsNotNone(status["climb_progress"]["probe"])
+        json.dumps(status)
+
+
+if __name__ == "__main__":
+    unittest.main()

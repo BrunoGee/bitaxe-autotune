@@ -27,7 +27,7 @@ BASE_MINER = {
     "limits": {
         "min_frequency": 400, "max_frequency": 900,
         "min_core_voltage": 1000, "max_core_voltage": 1300,
-        "max_temp": 66, "max_vr_temp": 86, "max_power_w": 40,
+        "max_temp": 66, "max_vr_temp": 85, "max_power_w": 40,
         "temp_margin_c": 3, "vr_temp_margin_c": 5,
         "power_margin_w": 2,
         "min_input_v": 4.8, "max_input_v": 5.5,

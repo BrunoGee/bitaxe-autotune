@@ -1,8 +1,8 @@
 """Per-miner tuning thread.
 
 Four modes:
-  climb      - raise frequency while the hashrate scales, bump voltage when
-               it does not, back off on any safety limit.
+  climb      - probe frequency steps by measured hashrate gain, restore the
+               best stable pair on no progress, back off on any safety limit.
   thermal    - regulate frequency around a target chip temperature.
   hold       - keep fixed settings, watchdogs only.
   efficiency - minimise measured J/TH with reversible frequency/voltage steps
@@ -174,6 +174,21 @@ class MinerTuner(threading.Thread):
         # A soft margin blocks climbing and efficiency candidates, but must
         # not hide the other watchdogs while waiting for the next backoff.
         self._margin_hold = False
+        # v1.6.2: measure the real gain of each frequency probe. The best
+        # stable pair is retained so an unproductive step can be reverted
+        # instead of being "rescued" with more voltage.
+        self._climb_probe = None
+        self._best_climb_pair = None
+        self._best_climb_hashrate = None
+        self._climb_hold = False
+        self._climb_hold_reason = ""
+        # A successful protective restart restores the configured start pair
+        # on the first API read, then holds tuning until fresh healthy samples.
+        self._restart_restore_pending = False
+        self._post_restart_hold = False
+        self._post_restart_restored_at = None
+        self._post_restart_healthy = 0
+        self._post_restart_target = None
 
     # ------------------------------------------------------------- helpers
 
@@ -227,8 +242,29 @@ class MinerTuner(threading.Thread):
         if self.efficiency is not None:
             self.efficiency.reset()
 
+    def _reset_climb_tracking(self):
+        """Forget probes/best pair and release the no-progress climb hold."""
+        self._climb_probe = None
+        self._best_climb_pair = None
+        self._best_climb_hashrate = None
+        self._climb_hold = False
+        self._climb_hold_reason = ""
+
+    def _remember_best_climb(self, hashrate):
+        """Remember the highest-hashrate settled, stable pair this run."""
+        if not self.tuning.get("climb_progress_enabled", True):
+            return
+        pair = (float(self.freq), float(self.volt))
+        if (self._best_climb_pair is None
+                or hashrate > self._best_climb_hashrate):
+            self._best_climb_pair = pair
+            self._best_climb_hashrate = float(hashrate)
+
     def _apply(self, reason, from_efficiency=False):
         """Apply current freq/volt targets (live, no reboot)."""
+        # Any non-climb adjustment invalidates a probe in flight. A successful
+        # frequency climb installs its new probe immediately after this call.
+        self._climb_probe = None
         if self.efficiency is not None and not from_efficiency:
             # Safety actions, safe presets and legacy tuning invalidate the
             # current efficiency baseline and all of its measurement windows.
@@ -241,12 +277,19 @@ class MinerTuner(threading.Thread):
             # rehearsal: track the simulated trajectory in memory so the
             # decision logic stays realistic, but touch nothing on the miner
             self._last_climb = time.monotonic()
+            if self._post_restart_hold:
+                self._post_restart_target = (self.freq, self.volt)
             logger.info("%s: [no-apply] would set %.0f MHz / %.0f mV (%s)",
                         self.cfg["name"], self.freq, self.volt, reason)
             return True
         if self.api.patch_settings(self.volt, self.freq):
             self._save_snapshot()
             self._last_climb = time.monotonic()
+            if self._post_restart_hold:
+                # A safety backoff during the hold lowers the recovery target;
+                # a later mismatch must reapply this safe pair, not raise the
+                # miner back to the original start pair.
+                self._post_restart_target = (self.freq, self.volt)
             logger.info("%s: %.0f MHz / %.0f mV (%s)",
                         self.cfg["name"], self.freq, self.volt, reason)
             return True
@@ -361,6 +404,7 @@ class MinerTuner(threading.Thread):
         self.freq, self.volt = pair
         self._base_volt = self.volt
         self._last_climb = now
+        self._climb_probe = None
         if self.efficiency is not None:
             self._reset_efficiency()
         logger.info("%s: adopted external settings inside validated "
@@ -461,10 +505,122 @@ class MinerTuner(threading.Thread):
         else:
             result = self.api.restart()
         if result:
+            now = time.monotonic()
             # Hang, silent-core and hashrate/domain restarts all suppress a
             # new low-hashrate restart during boot and the configured cooldown.
-            self.hashrate_watchdog.note_restart(time.monotonic())
+            self.hashrate_watchdog.note_restart(now)
+            # Never resume from the failed/overclocked pair. The actual PATCH
+            # is deferred until the API answers again after the reboot.
+            self._reset_climb_tracking()
+            self._restart_restore_pending = True
+            self._post_restart_hold = True
+            self._post_restart_restored_at = None
+            self._post_restart_healthy = 0
+            self._post_restart_target = (
+                float(self.cfg["start"]["frequency"]),
+                float(self.cfg["start"]["coreVoltage"]),
+            )
+            self._last_climb = now
+            self._hashrate_hist.clear()
+            self._last_shares = None
+            if self.watcher:
+                self.watcher.reset()
         return result
+
+    def _restore_start_after_restart(self):
+        """Restore the configured start pair after a protective restart.
+
+        Returns True for this cycle whether the PATCH succeeded or must be
+        retried; no tuning or other corrective action runs during the attempt.
+        """
+        if not self._restart_restore_pending:
+            return False
+        target = self._post_restart_target or (
+            float(self.cfg["start"]["frequency"]),
+            float(self.cfg["start"]["coreVoltage"]),
+        )
+        self.freq, self.volt = target
+        self._base_volt = self.volt
+        reason = "protective restart: restoring configured start pair"
+        if not self._apply(reason):
+            self.alerter.alert(
+                self.cfg["name"], "post_restart_restore_failed",
+                f"could not restore {self.freq:.0f} MHz / "
+                f"{self.volt:.0f} mV after restart; retrying and holding "
+                "tuning", level="ERROR")
+            return True
+        now = time.monotonic()
+        self._restart_restore_pending = False
+        self._post_restart_restored_at = now
+        self._post_restart_healthy = 0
+        self._last_climb = now
+        self.alerter.alert(
+            self.cfg["name"], "post_restart_restore",
+            f"start pair restored ({self.freq:.0f} MHz / "
+            f"{self.volt:.0f} mV); waiting for healthy measurements",
+            level="INFO")
+        return True
+
+    def _post_restart_tuning_blocked(self, info):
+        """Hold all tuning until the restored miner produces healthy data."""
+        if not self._post_restart_hold:
+            return False
+        if (self._restart_restore_pending
+                or self._post_restart_restored_at is None):
+            return True
+        now = time.monotonic()
+        settle = float(self.tuning.get("post_restart_settle_s", 300))
+        if now - self._post_restart_restored_at < settle:
+            return True
+        if not self.no_apply:
+            # A successful PATCH is not enough: after boot, AxeOS must report
+            # the pair we actually intend to run. Otherwise an old external
+            # setting could be adopted as soon as the hold ends.
+            try:
+                reported = (float(info.get("frequency")),
+                            float(info.get("coreVoltage")))
+            except (TypeError, ValueError):
+                reported = None
+            if (reported is None
+                    or not all(math.isfinite(v) and v > 0 for v in reported)):
+                self._post_restart_healthy = 0
+                self.alerter.alert(
+                    self.cfg["name"], "post_restart_pair_invalid",
+                    "AxeOS reports no valid frequency/coreVoltage after "
+                    "restart; tuning remains held", level="WARN")
+                return True
+            target = (float(self.freq), float(self.volt))
+            if any(abs(a - b) > 0.5 for a, b in zip(reported, target)):
+                self._restart_restore_pending = True
+                self._post_restart_restored_at = None
+                self._post_restart_healthy = 0
+                self.alerter.alert(
+                    self.cfg["name"], "post_restart_pair_mismatch",
+                    f"AxeOS reports {reported[0]:.0f} MHz / "
+                    f"{reported[1]:.0f} mV instead of {target[0]:.0f} / "
+                    f"{target[1]:.0f}; restoring and holding tuning",
+                    level="WARN")
+                return True
+        hashrate = pick_hashrate(info)
+        if hashrate is None:
+            self._post_restart_healthy = 0
+            return True
+        self._post_restart_healthy += 1
+        required = int(self.tuning.get("post_restart_healthy_samples", 2))
+        if self._post_restart_healthy < required:
+            return True
+        self._post_restart_hold = False
+        self._post_restart_target = None
+        self._reset_climb_tracking()
+        self._remember_best_climb(hashrate)
+        # Start a full climb interval only now, not at the reboot request.
+        self._last_climb = now
+        self.alerter.alert(
+            self.cfg["name"], "post_restart_healthy",
+            f"{self._post_restart_healthy} healthy post-restart samples at "
+            f"{hashrate:.0f} GH/s; tuning may resume after the climb interval",
+            level="INFO")
+        return False
 
     def _maybe_autodetect_cores(self, info):
         """Derive corewatch.num_cores from the reported ASIC model when the
@@ -487,7 +643,7 @@ class MinerTuner(threading.Thread):
             logger.info("%s: ASICModel=%s -> %d cores (config said %d)",
                         self.cfg["name"], model, detected,
                         self.watcher.num_cores)
-            self.watcher.num_cores = detected
+            self.watcher.set_num_cores(detected)
             self.watcher.reset()
 
     def _backoff_freq(self, reason):
@@ -632,6 +788,12 @@ class MinerTuner(threading.Thread):
         return False
 
     def _check_hang(self, info):
+        # Boot samples can be identical while the miner starts. They are not
+        # evidence for another restart during the explicit recovery hold.
+        if self._post_restart_hold:
+            self._hashrate_hist.clear()
+            self._ever_positive_hashrate = False
+            return False
         # raw value including 0: a miner whose API still answers but whose
         # hashrate is stuck at 0 GH/s is hung too (pick_hashrate ignores 0,
         # so handle the zero case explicitly here)
@@ -855,7 +1017,8 @@ class MinerTuner(threading.Thread):
                 if now - self._last_core_restart >= cooldown:
                     self._last_core_restart = now
                     self._backoffs = 0
-                    self.watcher.reset()
+                    # _restart() clears the core window for every protective
+                    # restart, so do not reset it a second time here.
                     self.alerter.alert(
                         self.cfg["name"], "silent_cores_restart",
                         f"{health.reason} after "
@@ -907,13 +1070,86 @@ class MinerTuner(threading.Thread):
             return float(api_expected)
         return self.freq * float(self.tuning["gh_per_mhz"])
 
+    def _evaluate_climb_probe(self, info, hashrate, expected):
+        """Judge a frequency step by its measured gain, not by expectation.
+
+        Returns True when the probe is still settling or was just resolved;
+        in both cases the caller must not run the legacy support/climb path.
+        """
+        probe = self._climb_probe
+        if probe is None:
+            return False
+        now = time.monotonic()
+        settle = float(self.tuning.get("settle_s", 90))
+        if now - self._last_climb < settle:
+            return True
+
+        previous_hashrate = float(probe["previous_hashrate"])
+        gain_ratio = ((hashrate - previous_hashrate) / previous_hashrate
+                      if previous_hashrate > 0 else 0.0)
+        min_gain = float(self.tuning.get("climb_min_gain_ratio", 0.01))
+        stable = (hashrate >= expected * float(self.tuning["stability_ratio"])
+                  and not self._rejects_unstable)
+        candidate_pair = (float(self.freq), float(self.volt))
+        if stable and gain_ratio >= min_gain:
+            # Productive step: keep it and make it the new reference. No new
+            # climb happens in this same cycle; the normal dwell still applies.
+            self._climb_probe = None
+            self._remember_best_climb(hashrate)
+            if self.curve is not None:
+                self.curve.confirm(self.freq, self.volt)
+            logger.info(
+                "%s: frequency probe gained %.2f%% (%.1f -> %.1f GH/s), "
+                "keeping %.0f MHz / %.0f mV",
+                self.cfg["name"], gain_ratio * 100.0, previous_hashrate,
+                hashrate, self.freq, self.volt)
+            return True
+
+        # Flat, regressing or unstable candidate: never add voltage to rescue
+        # it. Restore the best settled pair seen during this tuning run.
+        if not stable and self.curve is not None:
+            self.curve.mark_unstable(self.freq, self.volt)
+        best_pair = probe.get("best_pair") or probe["previous_pair"]
+        best_hashrate = probe.get("best_hashrate")
+        self.freq, self.volt = float(best_pair[0]), float(best_pair[1])
+        self._base_volt = self.volt
+        reason = (f"no hashrate gain ({gain_ratio * 100:.2f}% vs required "
+                  f"{min_gain * 100:.2f}%), restoring best stable pair")
+        applied = self._apply(reason)
+        self._climb_hold = True
+        self._climb_hold_reason = (
+            f"probe {candidate_pair[0]:.0f} MHz / {candidate_pair[1]:.0f} mV "
+            f"gave {hashrate:.1f} GH/s vs {previous_hashrate:.1f} GH/s "
+            f"previously; restored {self.freq:.0f} MHz / "
+            f"{self.volt:.0f} mV")
+        self.alerter.alert(
+            self.cfg["name"], "climb_no_progress", self._climb_hold_reason
+            + ("; climbing held" if applied else
+               "; restore PATCH failed, climbing held"),
+            data={
+                "previous_hashrate_ghs": previous_hashrate,
+                "candidate_hashrate_ghs": hashrate,
+                "gain_ratio": gain_ratio,
+                "required_gain_ratio": min_gain,
+                "candidate_pair": candidate_pair,
+                "restored_pair": (self.freq, self.volt),
+                "best_hashrate_ghs": best_hashrate,
+                "restore_applied": applied,
+            }, level="WARN" if applied else "ERROR")
+        return True
+
     def _climb(self, info):
-        if self.cfg["mode"] == "hold" or self._margin_hold:
+        if (self.cfg["mode"] == "hold" or self._margin_hold
+                or self._climb_hold):
             return
         hashrate = pick_hashrate(info)
         if hashrate is None:
             return
         expected = self._expected_hashrate(info)
+        if (self._climb_probe is not None
+                and self.tuning.get("climb_progress_enabled", True)):
+            self._evaluate_climb_probe(info, hashrate, expected)
+            return
         hashrate_unstable = (hashrate
                              < expected * float(self.tuning["stability_ratio"]))
         if hashrate_unstable or self._rejects_unstable:
@@ -987,10 +1223,13 @@ class MinerTuner(threading.Thread):
         # Stable at the current pair. Once the settle window has
         # elapsed the pair has proven itself: feed the learned curve
         # (confirm keeps the LOWEST proven voltage per frequency).
-        if (self.curve is not None
-                and time.monotonic() - self._last_climb
-                >= float(self.tuning.get("settle_s", 90))):
-            self.curve.confirm(self.freq, self.volt)
+        now = time.monotonic()
+        settle_s = float(self.tuning.get("settle_s", 90))
+        settled = now - self._last_climb >= settle_s
+        if settled:
+            if self.curve is not None:
+                self.curve.confirm(self.freq, self.volt)
+            self._remember_best_climb(hashrate)
         # Divergence correction: stable, but the voltage sits far above
         # the curve's proven value for this exact frequency -> inherited
         # overvolt (e.g. a previous tuning session left 1300 mV at a
@@ -1012,10 +1251,15 @@ class MinerTuner(threading.Thread):
                     if self.volt - new_volt >= gap_mv:
                         old_volt = self.volt
                         self.volt = new_volt
-                        self._apply(
-                            f"curve divergence: {self.freq:.0f} MHz "
-                            f"proven stable at {target:.0f} mV, "
-                            f"dropping from {old_volt:.0f} mV")
+                        if self._apply(
+                                f"curve divergence: {self.freq:.0f} MHz "
+                                f"proven stable at {target:.0f} mV, "
+                                f"dropping from {old_volt:.0f} mV"):
+                            # The lower voltage is curve-proven at this exact
+                            # frequency; do not later restore the overvolt.
+                            self._best_climb_pair = (float(self.freq),
+                                                     float(self.volt))
+                            self._best_climb_hashrate = float(hashrate)
                         return
         if self.cfg["mode"] == "thermal":
             # only climb when clearly cooler than the target band
@@ -1023,10 +1267,17 @@ class MinerTuner(threading.Thread):
             if not temp or temp > (self.thermal["target_temp"]
                                    - self.thermal["hysteresis_c"]):
                 return
-        if (time.monotonic() - self._last_climb
-                >= float(self.tuning["climb_interval_s"])
+        climb_delay = float(self.tuning["climb_interval_s"])
+        if self.tuning.get("climb_progress_enabled", True):
+            # A probe always gets a full measurement window, even if the user
+            # configured a shorter climb interval.
+            climb_delay = max(climb_delay, settle_s)
+        if (now - self._last_climb >= climb_delay
                 and self.freq < self._limit("max_frequency")):
-            self.freq += int(self.tuning["freq_step"])
+            previous_pair = (float(self.freq), float(self.volt))
+            self._remember_best_climb(hashrate)
+            self.freq = min(self.freq + int(self.tuning["freq_step"]),
+                            self._limit("max_frequency"))
             # jump straight to the curve's proven voltage for the new
             # frequency instead of stepping up 20 mV per cycle: one
             # adjustment instead of three, and no unstable intermediate
@@ -1035,12 +1286,24 @@ class MinerTuner(threading.Thread):
                 if target is not None and target > self.volt:
                     self.volt = min(
                         target, self._limit("max_core_voltage"))
-            # only reset the ceiling backoff counter on a successful
-            # climb, not on a single stable sample: resetting it early
-            # caused an infinite backoff/climb oscillation when the
-            # hashrate hovered around the stability threshold
+            applied = self._apply(
+                f"stable at {hashrate:.0f} GH/s, climbing from "
+                f"{previous_pair[0]:.0f} MHz")
+            if not applied:
+                self.freq, self.volt = previous_pair
+                return
+            # Only a successful climb resets the ceiling backoff counter.
             self._ceiling_backoffs = 0
-            self._apply(f"stable at {hashrate:.0f} GH/s, climbing")
+            if self.tuning.get("climb_progress_enabled", True):
+                self._climb_probe = {
+                    "previous_pair": previous_pair,
+                    "previous_hashrate": float(hashrate),
+                    "candidate_pair": (float(self.freq), float(self.volt)),
+                    "best_pair": (self._best_climb_pair or previous_pair),
+                    "best_hashrate": (self._best_climb_hashrate
+                                      if self._best_climb_hashrate is not None
+                                      else float(hashrate)),
+                }
 
     def _efficiency(self, info):
         """Run one efficiency controller step after all watchdogs passed."""
@@ -1134,6 +1397,28 @@ class MinerTuner(threading.Thread):
                 and self.cfg.get("safe", {}).get("coreVoltage") is not None),
             "validated_configured": bool(self.validated),
             "validated_range": self.validated,
+            "effective_limits": {
+                "max_frequency_mhz": self._limit("max_frequency"),
+                "max_core_voltage_mv": self._limit("max_core_voltage"),
+                "max_vr_temp_c": self.limits["max_vr_temp"],
+                "vr_soft_temp_c": max(
+                    0.0, float(self.limits["max_vr_temp"])
+                    - float(self.limits.get("vr_temp_margin_c", 0))),
+            },
+            "climb_progress": {
+                "enabled": bool(self.tuning.get(
+                    "climb_progress_enabled", True)),
+                "min_gain_ratio": float(self.tuning.get(
+                    "climb_min_gain_ratio", 0.01)),
+                "hold": self._climb_hold,
+                "hold_reason": self._climb_hold_reason,
+                "probe": self._climb_probe,
+                "best_pair": self._best_climb_pair,
+                "best_hashrate_ghs": self._best_climb_hashrate,
+                "post_restart_hold": self._post_restart_hold,
+                "post_restart_restore_pending": self._restart_restore_pending,
+                "post_restart_healthy_samples": self._post_restart_healthy,
+            },
             "efficiency": (None if self.efficiency is None
                            else self.efficiency.status()),
             "hashrate_watchdog": self.hashrate_watchdog.status(),
@@ -1259,11 +1544,29 @@ class MinerTuner(threading.Thread):
                 self._state = "running"
                 self._api_failures = 0
                 self._maybe_autodetect_cores(info)
-                # Reject external/out-of-envelope settings before any tuning.
-                # Safety still wins over a hang restart.
-                acted = self._check_validated(info)
+                # A protective restart always returns to the configured start
+                # pair before any adoption, safety tuning or climb decision.
+                acted = self._restore_start_after_restart()
+                post_restart_blocked = False
+                safety_checked = False
+                if not acted and self._post_restart_hold:
+                    # Recovery gate comes before adoption, hang handling and
+                    # protective restarts. Only thermal/electrical safety may
+                    # act while the gate is closed; a safety backoff also
+                    # lowers the target that the gate will verify.
+                    acted = self._check_safety(info)
+                    safety_checked = True
+                    if not acted:
+                        post_restart_blocked = \
+                            self._post_restart_tuning_blocked(info)
+                # Reject external/out-of-envelope settings before any tuning,
+                # but never adopt an old external pair during recovery.
+                if (not acted and not post_restart_blocked
+                        and not self._post_restart_hold):
+                    acted = self._check_validated(info)
                 efficiency_blocked = False
-                if not acted:
+                if (not acted and not post_restart_blocked
+                        and not self._post_restart_hold):
                     if self.cfg["mode"] == "efficiency":
                         # Efficiency has its own external-pair synchronizer:
                         # running the legacy synchronizer first could erase
@@ -1271,15 +1574,16 @@ class MinerTuner(threading.Thread):
                         efficiency_blocked = self._sync_efficiency_pair(info)
                     else:
                         self._sync_validated_pair(info)
-                if not acted:
+                if not acted and not post_restart_blocked and not safety_checked:
                     acted = self._check_safety(info)
-                if not acted:
+                if not acted and not post_restart_blocked:
                     acted = self._check_hang(info)
                 # share-rejection watchdog: pure signal, feeds _climb
                 self._check_rejects(info)
-                if not acted:
+                if not acted and not post_restart_blocked:
                     acted = self._protective_checks(info)
-                if not acted and not efficiency_blocked:
+                if (not acted and not post_restart_blocked
+                        and not efficiency_blocked):
                     if self.cfg["mode"] == "efficiency":
                         self._efficiency(info)
                     else:

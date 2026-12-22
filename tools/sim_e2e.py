@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """End-to-end simulation: fake AxeOS server + real MinerTuner thread.
 
-The fourteen phases cover overtemp backoff, climbing after cooldown, frozen
-hashrate restart, status output and secret-free history, invalid-sensor
+The fourteen phases cover overtemp backoff, four measured-gain climbs after
+cooldown, frozen-hashrate restart with 525/1150 restoration and recovery hold,
+status output and secret-free history, invalid-sensor
 fail-safe, --no-apply, soft temperature and input-rail margins, safe preset
 on clean shutdown, a validated envelope rejecting 900/1210 both at startup
 and after an external change, measured J/TH optimization with restore after
@@ -30,7 +31,8 @@ from bitaxe_autotune.tuner import MinerTuner
 STATE = {"temp": 70.0, "hashRate": 1200.0, "patches": [], "restarts": 0,
          "gets": 0, "vary": True, "frequency": 600, "coreVoltage": 1160,
          "voltage": 5020, "track_patches": False,
-         "efficiency_model": False, "expected_hashrate": None,
+         "efficiency_model": False, "climb_model": False,
+         "expected_hashrate": None,
          "domains": [300, 300, 300, 300], "monitor": True,
          "domain_errors": 0, "miningPaused": False, "uptimeSeconds": 1000}
 
@@ -53,7 +55,13 @@ class FakeAxeOS(BaseHTTPRequestHandler):
             # Real miners fluctuate; only freeze the hashrate on demand.
             # The efficiency phase uses a deterministic synthetic model so
             # the expected local-search transitions are reproducible.
-            if STATE["efficiency_model"]:
+            if STATE["climb_model"]:
+                # Productive climb model: every real frequency step raises
+                # measured hashrate by more than the 1% probe threshold.
+                hr = (STATE["frequency"] * 2.06 * 1.05
+                      + (STATE["gets"] % 5) * 0.01)
+                power = 15.0
+            elif STATE["efficiency_model"]:
                 frequency = STATE["frequency"]
                 core_voltage = STATE["coreVoltage"]
                 hr = frequency * 2.06
@@ -160,22 +168,57 @@ def main():
             f"frequency did not back off: {freqs}"
         print(f"phase 1 OK: overtemp backoff {freqs}")
 
-        # phase 2: cool down + hashrate scales -> climb back up
-        STATE["temp"] = 50.0
-        STATE["hashRate"] = 2000.0  # above expected*freq*0.92 -> climb
+        # phase 2: cool down + real hashrate scaling -> several productive
+        # climbs. Use a fresh tuner so the fake API and internal pair start
+        # from exactly the same settled point after phase 1.
+        tuner.stop()
+        tuner.join(timeout=5)
+        assert not tuner.is_alive(), "phase 1 tuner did not stop"
+        STATE.update({"temp": 50.0, "frequency": tuner.freq,
+                      "coreVoltage": tuner.volt, "track_patches": True,
+                      "climb_model": True, "efficiency_model": False,
+                      "expected_hashrate": None, "vary": False})
         before = len(STATE["patches"])
-        time.sleep(2.0)
+        tuner = MinerTuner(cfg["miners"][0], cfg["global"],
+                           Alerter(cfg["global"]["status_dir"]))
+        running_tuners.append(tuner)
+        tuner.start()
+        deadline = time.monotonic() + 6
+        while time.monotonic() < deadline:
+            freqs2 = [p["frequency"] for p in STATE["patches"][before:]]
+            if len(freqs2) >= 4:
+                break
+            time.sleep(0.1)
         freqs2 = [p["frequency"] for p in STATE["patches"][before:]]
-        assert any(f > freqs[-1] for f in freqs2), \
-            f"did not climb back up: {freqs2}"
-        print(f"phase 2 OK: climb after cooldown {freqs2}")
+        assert len(freqs2) >= 4, f"not enough productive climbs: {freqs2}"
+        assert all(b > a for a, b in zip(freqs2, freqs2[1:])), \
+            f"climb was not continuously productive: {freqs2}"
+        assert not tuner._climb_hold, "productive model triggered no-progress hold"
+        print(f"phase 2 OK: measured-gain climbs after cooldown {freqs2}")
 
-        # phase 3: frozen hashrate -> restart
-        STATE["vary"] = False
-        STATE["hashRate"] = 1234.56
-        time.sleep(1.5)
-        assert STATE["restarts"] >= 1, "frozen hashrate did not trigger restart"
-        print(f"phase 3 OK: restart on frozen hashrate (restarts={STATE['restarts']})")
+        # phase 3: frozen hashrate -> one restart, then explicit restoration
+        # of the configured 525/1150 start pair and a post-restart tuning hold.
+        STATE.update({"climb_model": False, "vary": False,
+                      "hashRate": 1234.56, "frequency": tuner.freq,
+                      "coreVoltage": tuner.volt})
+        before_restarts = STATE["restarts"]
+        before = len(STATE["patches"])
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            restore_patches = [p for p in STATE["patches"][before:]
+                               if (p["frequency"], p["coreVoltage"])
+                               == (525, 1150)]
+            if STATE["restarts"] > before_restarts and restore_patches:
+                break
+            time.sleep(0.05)
+        assert STATE["restarts"] == before_restarts + 1, \
+            "frozen hashrate did not trigger exactly one restart"
+        restore_patches = [p for p in STATE["patches"][before:]
+                           if (p["frequency"], p["coreVoltage"]) == (525, 1150)]
+        assert restore_patches, "protective restart did not restore 525/1150"
+        assert tuner._post_restart_hold, "tuning was not held after restart"
+        print(f"phase 3 OK: frozen hashrate restart and start-pair restore "
+              f"(restarts={STATE['restarts']})")
 
         # status file written
         spath = os.path.join(cfg["global"]["status_dir"], "sim.json")
@@ -183,6 +226,9 @@ def main():
             status = json.load(fh)
         assert status["miner"] == "sim" and "corewatch" in status
         assert status["measured"]["chip_temp_c"] == 50.0
+        assert status["target"] == {"frequency_mhz": 525.0,
+                                    "core_voltage_mv": 1150.0}
+        assert status["climb_progress"]["post_restart_hold"] is True
         history_files = [name for name in os.listdir(
             cfg["global"]["history_dir"]) if name.endswith(".jsonl")]
         assert history_files, "telemetry history was not written"
@@ -197,10 +243,16 @@ def main():
         print("phase 4 OK: status JSON and secret-free history written:",
               json.dumps(status["target"]))
 
-        # phase 5: invalid chip-temp sensor -> tuning must freeze (no PATCH)
-        STATE["vary"] = True        # fluctuating hashrate: no hang involved
-        STATE["hashRate"] = 2000.0
-        STATE["temp"] = None        # sensor reads null
+        # phase 5: invalid chip-temp sensor -> tuning must freeze (no PATCH).
+        # Explicitly release the phase-3 post-restart hold and dwell so this
+        # phase cannot pass merely because another protection is active.
+        tuner._post_restart_hold = False
+        tuner._restart_restore_pending = False
+        tuner._reset_climb_tracking()
+        tuner._last_climb = time.monotonic() - 1000
+        STATE.update({"vary": True, "hashRate": 2000.0,
+                      "frequency": tuner.freq, "coreVoltage": tuner.volt,
+                      "temp": None, "climb_model": False})
         # let the tuner observe the fault first: a climb PATCH from a
         # cycle that read the last VALID temperature may still be in
         # flight, and must not count as "acting while invalid"
@@ -231,9 +283,10 @@ def main():
 
         # phase 7: 64 C is below the 66 C hard ceiling but inside the
         # default 3 C soft margin -> gradual backoff, not a hard overtemp.
-        STATE["temp"] = 64.0
-        STATE["hashRate"] = 2000.0
-        STATE["vary"] = True
+        STATE.update({"temp": 64.0, "hashRate": 2000.0, "vary": True,
+                      "frequency": 600, "coreVoltage": 1160,
+                      "track_patches": True, "climb_model": False,
+                      "efficiency_model": False})
         before = len(STATE["patches"])
         margin = MinerTuner(
             cfg["miners"][0], cfg["global"],
@@ -269,9 +322,9 @@ def main():
             safe_cfg = load_config(safe_path)
         finally:
             os.unlink(safe_path)
-        STATE["temp"] = 50.0
-        STATE["hashRate"] = 2000.0
-        STATE["vary"] = True
+        STATE.update({"temp": 50.0, "hashRate": 2000.0, "vary": True,
+                      "frequency": 600, "coreVoltage": 1160,
+                      "track_patches": True})
         before = len(STATE["patches"])
         safe_tuner = MinerTuner(
             safe_cfg["miners"][0], safe_cfg["global"],

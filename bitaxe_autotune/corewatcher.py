@@ -11,6 +11,7 @@ mask a silent block on another chip.
 """
 
 import logging
+import threading
 import time
 from collections import deque
 from dataclasses import dataclass, field
@@ -70,6 +71,16 @@ class CoreWatcher:
         # window.  An inconclusive or missing-traffic window must not erase
         # this evidence, otherwise a later real recovery is never reported.
         self._pending_degraded = set()
+        # LogStream callbacks and the tuner thread access this state
+        # concurrently.  An RLock protects both the deque and the pending set;
+        # health() also holds it while iterating, so a deque cannot be mutated
+        # during iteration (the v1.6.1 "deque mutated during iteration" crash).
+        self._lock = threading.RLock()
+
+    def set_num_cores(self, num_cores):
+        """Change the core count atomically with respect to health readers."""
+        with self._lock:
+            self.num_cores = int(num_cores)
 
     def add(self, core_id, timestamp=None, asic_id=0):
         """Record one asic_result hit for `core_id` on `asic_id`.
@@ -79,17 +90,21 @@ class CoreWatcher:
         """
         if timestamp is None:
             timestamp = time.monotonic()
-        self._events.append((timestamp, int(asic_id), int(core_id)))
+        event = (timestamp, int(asic_id), int(core_id))
+        with self._lock:
+            self._events.append(event)
 
     def _prune(self, now):
-        horizon = now - self.window_s
-        while self._events and self._events[0][0] < horizon:
-            self._events.popleft()
+        with self._lock:
+            horizon = now - self.window_s
+            while self._events and self._events[0][0] < horizon:
+                self._events.popleft()
 
     def reset(self):
         """Clear the window (used right after a corrective action)."""
-        self._events.clear()
-        self._pending_degraded = set()
+        with self._lock:
+            self._events.clear()
+            self._pending_degraded = set()
 
     def _longest_silent_run(self, counts):
         best_run, best_start, run, run_start = 0, -1, 0, -1
@@ -141,46 +156,47 @@ class CoreWatcher:
         """
         if now is None:
             now = time.monotonic()
-        self._prune(now)
+        with self._lock:
+            self._prune(now)
 
-        grouped = {}
-        for _, asic_id, core_id in self._events:
-            if asic_id < 0 or not 0 <= core_id < self.num_cores:
-                continue
-            counts = grouped.setdefault(asic_id, [0] * self.num_cores)
-            counts[core_id] += 1
-        asics_seen = len(grouped)
-        if not grouped:
-            grouped[0] = [0] * self.num_cores
+            grouped = {}
+            for _, asic_id, core_id in self._events:
+                if asic_id < 0 or not 0 <= core_id < self.num_cores:
+                    continue
+                counts = grouped.setdefault(asic_id, [0] * self.num_cores)
+                counts[core_id] += 1
+            asics_seen = len(grouped)
+            if not grouped:
+                grouped[0] = [0] * self.num_cores
 
-        multiple = len(grouped) > 1
-        candidates = [self._asic_health(asic_id, counts, multiple)
-                      for asic_id, counts in sorted(grouped.items())]
-        for candidate in candidates:
-            candidate.asics_seen = asics_seen
+            multiple = len(grouped) > 1
+            candidates = [self._asic_health(asic_id, counts, multiple)
+                          for asic_id, counts in sorted(grouped.items())]
+            for candidate in candidates:
+                candidate.asics_seen = asics_seen
 
-        def rank(health):
-            # degraded > inconclusive > clean; then worst silent block
-            category = (2 if health.degraded else
-                        1 if not health.conclusive else 0)
-            return (category, health.largest_silent_run,
-                    -health.active_cores, -health.asic_id)
+            def rank(health):
+                # degraded > inconclusive > clean; then worst silent block
+                category = (2 if health.degraded else
+                            1 if not health.conclusive else 0)
+                return (category, health.largest_silent_run,
+                        -health.active_cores, -health.asic_id)
 
-        selected = max(candidates, key=rank)
-        previous_pending = set(self._pending_degraded)
-        current_degraded = {health.asic_id for health in candidates
-                            if health.degraded}
-        clean_conclusive = {health.asic_id for health in candidates
-                            if health.ok and health.conclusive}
-        # Only a conclusive clean window clears a pending degradation.
-        # Inconclusive windows and disappeared traffic keep it pending.
-        self._pending_degraded.difference_update(clean_conclusive)
-        self._pending_degraded.update(current_degraded)
-        # "All cores active again" is only truthful once every previously
-        # degraded ASIC has produced a conclusive clean window. A clean ASIC
-        # must not mask another ASIC that is merely inconclusive or absent.
-        selected.recovered = bool(
-            selected.ok and selected.conclusive
-            and selected.asic_id in previous_pending
-            and not self._pending_degraded)
-        return selected
+            selected = max(candidates, key=rank)
+            previous_pending = set(self._pending_degraded)
+            current_degraded = {health.asic_id for health in candidates
+                                if health.degraded}
+            clean_conclusive = {health.asic_id for health in candidates
+                                if health.ok and health.conclusive}
+            # Only a conclusive clean window clears a pending degradation.
+            # Inconclusive windows and disappeared traffic keep it pending.
+            self._pending_degraded.difference_update(clean_conclusive)
+            self._pending_degraded.update(current_degraded)
+            # "All cores active again" is only truthful once every previously
+            # degraded ASIC has produced a conclusive clean window. A clean
+            # ASIC must not mask another that is inconclusive or absent.
+            selected.recovered = bool(
+                selected.ok and selected.conclusive
+                and selected.asic_id in previous_pending
+                and not self._pending_degraded)
+            return selected

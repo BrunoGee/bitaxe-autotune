@@ -20,6 +20,13 @@ DEFAULT_GLOBAL = {
     "history_dir": None,
     "history_retention_days": 30,
     "restore_on_start": False,
+    # Generic BM1370 research ceilings, not targets. Each miner may only
+    # narrow these bounds; v1.6.2 rejects a per-miner maximum above them.
+    "hard_envelope": {
+        "max_frequency": 900,
+        "max_core_voltage": 1300,
+        "max_vr_temp": 85,
+    },
     "alert": {
         "webhook_url": None,
         "command": None,
@@ -51,7 +58,7 @@ DEFAULT_LIMITS = {
     "max_core_voltage": 1300,
     "min_core_voltage": 1000,
     "max_temp": 66,
-    "max_vr_temp": 86,
+    "max_vr_temp": 85,
     "max_power_w": 40,
     # Soft margins start a gradual backoff before the hard ceilings above.
     # Set a margin to 0 to disable that soft threshold.
@@ -73,6 +80,15 @@ DEFAULT_TUNING = {
     "settle_s": 90,
     "max_ceiling_backoffs": 3,
     "stability_ratio": 0.92,
+    # Measure the actual hashrate gain after every tuner-initiated frequency
+    # step. A flat/unproductive step restores the best stable pair and latches
+    # a climb hold instead of raising voltage or continuing to climb.
+    "climb_progress_enabled": True,
+    "climb_min_gain_ratio": 0.01,
+    # After a protective restart, restore start and wait for a fresh settle
+    # plus consecutive healthy hashrate samples before tuning again.
+    "post_restart_settle_s": 300,
+    "post_restart_healthy_samples": 2,
     "gh_per_mhz": 2.06,
     "hang_identical_reads": 5,
     "hang_restart_enabled": True,
@@ -175,6 +191,16 @@ def load_config(path):
 
     cfg = {"global": _deep_merge(
         DEFAULT_GLOBAL, {k: v for k, v in raw.items() if k != "miners"})}
+    envelope = cfg["global"]["hard_envelope"]
+    if not isinstance(envelope, dict):
+        raise ValueError("global.hard_envelope must be an object")
+    for key in ("max_frequency", "max_core_voltage", "max_vr_temp"):
+        value = envelope.get(key)
+        if (not _finite_number(value) or value <= 0
+                or int(value) != value):
+            raise ValueError(
+                f"global.hard_envelope.{key} must be a positive whole number")
+        envelope[key] = int(value)
 
     cfg["miners"] = []
     for i, miner in enumerate(miners):
@@ -236,6 +262,13 @@ def load_config(path):
             raise ValueError(f"miners[{i}]: min_frequency must be < max_frequency")
         if lim["min_core_voltage"] >= lim["max_core_voltage"]:
             raise ValueError(f"miners[{i}]: min_core_voltage must be < max_core_voltage")
+        for key in ("max_frequency", "max_core_voltage", "max_vr_temp"):
+            if lim[key] > envelope[key]:
+                raise ValueError(
+                    f"miners[{i}]: limits.{key}={lim[key]} exceeds the "
+                    f"generic hard envelope ({envelope[key]}); set a lower "
+                    "per-miner limit or deliberately raise "
+                    "global.hard_envelope")
         validated = entry["validated"]
         if validated is not None:
             for key in VALIDATED_KEYS:
@@ -285,6 +318,28 @@ def load_config(path):
         if tun["stability_ratio"] <= 0:
             raise ValueError(f"miners[{i}]: tuning.stability_ratio must be "
                              "> 0")
+        if not isinstance(tun["climb_progress_enabled"], bool):
+            raise ValueError(
+                f"miners[{i}]: tuning.climb_progress_enabled must be "
+                "true or false")
+        min_gain = tun["climb_min_gain_ratio"]
+        if not _finite_number(min_gain) or not 0 <= min_gain < 1:
+            raise ValueError(
+                f"miners[{i}]: tuning.climb_min_gain_ratio must be in "
+                "[0, 1[")
+        post_settle = tun["post_restart_settle_s"]
+        if not _finite_number(post_settle) or post_settle < 0:
+            raise ValueError(
+                f"miners[{i}]: tuning.post_restart_settle_s must be a "
+                "finite number >= 0")
+        healthy_samples = tun["post_restart_healthy_samples"]
+        if (not _finite_number(healthy_samples)
+                or int(healthy_samples) != healthy_samples
+                or healthy_samples < 1):
+            raise ValueError(
+                f"miners[{i}]: tuning.post_restart_healthy_samples must "
+                "be a whole number >= 1")
+        tun["post_restart_healthy_samples"] = int(healthy_samples)
         if int(tun["hang_identical_reads"]) < 2:
             raise ValueError(f"miners[{i}]: tuning.hang_identical_reads must "
                              "be >= 2")
