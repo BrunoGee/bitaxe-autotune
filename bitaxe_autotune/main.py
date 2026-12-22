@@ -98,7 +98,17 @@ def main(argv=None):
                   f"VR max {m['limits']['max_vr_temp']}°C "
                   f"(soft {m['limits']['max_vr_temp'] - m['limits']['vr_temp_margin_c']:g}°C), "
                   f"max {m['limits']['max_power_w']} W")
-            print(f"    hashrate-gain control: "
+            perf = m["performance"]
+            if perf["policy"] == "windowed":
+                print(f"    performance: windowed mean GH/s, "
+                      f"window {perf['window_s']:g}s, "
+                      f"min samples {perf['min_samples']}, "
+                      f"minimum gain {perf['min_gain_ratio'] * 100:g}%, "
+                      f"smoothed source required={perf['require_smoothed']}, "
+                      "protective latch=manual restart")
+            else:
+                print("    performance: LEGACY single-sample/support policy")
+            print(f"    legacy hashrate-gain control: "
                   f"{'on' if m['tuning']['climb_progress_enabled'] else 'off'}, "
                   f"minimum gain {m['tuning']['climb_min_gain_ratio'] * 100:g}%, "
                   f"post-restart settle {m['tuning']['post_restart_settle_s']:g}s + "

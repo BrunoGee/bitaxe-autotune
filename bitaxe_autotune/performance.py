@@ -1,0 +1,455 @@
+"""Windowed hashrate-maximising policy introduced in v1.6.4.
+
+A pair is eligible only after its frequency and voltage have remained applied
+for a complete measurement window. The objective is the highest arithmetic
+mean of smoothed GH/s over comparable windows, not a flat instantaneous
+hashrate. Protective actions latch tuning until a deliberate tuner restart;
+watchdogs remain independent and continue to run in the tuner thread.
+"""
+
+import math
+from dataclasses import dataclass, field
+from typing import Any, Dict, List, Optional, Tuple
+
+Pair = Tuple[float, float]
+
+
+def _finite_positive(value: Any) -> bool:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        return math.isfinite(float(value)) and float(value) > 0
+    except (OverflowError, ValueError):
+        return False
+
+
+def pick_hashrate_sample(info: Dict[str, Any], require_smoothed: bool = True):
+    """Return ``(GH/s, source)`` without silently mixing measurement sources.
+
+    A present but invalid 1-minute field invalidates the sample rather than
+    falling back to a noisier or different window. Instantaneous hashrate is
+    available only when ``require_smoothed`` is explicitly false.
+    """
+    groups = (
+        (("hashRate_1m", "hashRate1m"), "1m"),
+        (("hashRate_10m", "hashRate10m"), "10m"),
+    )
+    for keys, source in groups:
+        present = [key for key in keys if key in info]
+        if not present:
+            continue
+        value = info.get(present[0])
+        if _finite_positive(value):
+            return float(value), source
+        return None, None
+    if not require_smoothed and _finite_positive(info.get("hashRate")):
+        return float(info["hashRate"]), "instant"
+    return None, None
+
+
+@dataclass(frozen=True)
+class Event:
+    code: str
+    message: str
+    level: str = "INFO"
+    data: Dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass
+class Decision:
+    apply: Optional[Pair] = None
+    action: str = ""
+    reason: str = ""
+    message: str = ""
+    events: List[Event] = field(default_factory=list)
+    result: Optional[Dict[str, Any]] = None
+    confirm_pair: Optional[Pair] = None
+    unstable_pair: Optional[Pair] = None
+
+
+@dataclass(frozen=True)
+class WindowResult:
+    pair: Pair
+    average_ghs: float
+    minimum_ghs: float
+    maximum_ghs: float
+    expected_average_ghs: Optional[float]
+    samples: int
+    duration_s: float
+    configured_window_s: float
+    source: str
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "frequency_mhz": self.pair[0],
+            "core_voltage_mv": self.pair[1],
+            "average_ghs": self.average_ghs,
+            "min_ghs": self.minimum_ghs,
+            "max_ghs": self.maximum_ghs,
+            "expected_average_ghs": self.expected_average_ghs,
+            "samples": self.samples,
+            "duration_s": self.duration_s,
+            "configured_window_s": self.configured_window_s,
+            "source": self.source,
+        }
+
+
+class HashrateWindow:
+    """Collect one uninterrupted, fixed-pair, fixed-source sample window."""
+
+    def __init__(self, window_s: float, min_samples: int):
+        self.window_s = float(window_s)
+        self.min_samples = int(min_samples)
+        self.reset()
+
+    def reset(self, reason: str = "") -> None:
+        self.pair: Optional[Pair] = None
+        self.source: Optional[str] = None
+        self.started: Optional[float] = None
+        self.samples: List[Tuple[float, float, Optional[float]]] = []
+        self.last_invalid_reason = reason
+
+    def add(self, now: float, pair: Pair, hashrate: float, source: str,
+            expected_hashrate: Optional[float] = None) -> Optional[WindowResult]:
+        pair = (float(pair[0]), float(pair[1]))
+        if self.pair != pair or self.source != source:
+            self.reset()
+            self.pair = pair
+            self.source = source
+            self.started = float(now)
+        if self.started is None or now < self.started:
+            self.reset("non-monotonic sample time")
+            return None
+        expected = (float(expected_hashrate)
+                    if _finite_positive(expected_hashrate) else None)
+        self.samples.append((float(now), float(hashrate), expected))
+        duration = float(now) - self.started
+        if (duration < self.window_s or len(self.samples) < self.min_samples):
+            return None
+        values = [sample[1] for sample in self.samples]
+        expected_values = [sample[2] for sample in self.samples
+                           if sample[2] is not None]
+        expected_average = (sum(expected_values) / len(expected_values)
+                            if len(expected_values) == len(self.samples)
+                            else None)
+        return WindowResult(
+            pair=pair,
+            average_ghs=sum(values) / len(values),
+            minimum_ghs=min(values),
+            maximum_ghs=max(values),
+            expected_average_ghs=expected_average,
+            samples=len(values),
+            duration_s=duration,
+            configured_window_s=self.window_s,
+            source=source,
+        )
+
+    def status(self) -> Dict[str, Any]:
+        values = [sample[1] for sample in self.samples]
+        return {
+            "frequency_mhz": self.pair[0] if self.pair else None,
+            "core_voltage_mv": self.pair[1] if self.pair else None,
+            "source": self.source,
+            "started_monotonic": self.started,
+            "samples": len(values),
+            "min_samples": self.min_samples,
+            "configured_window_s": self.window_s,
+            "average_ghs": sum(values) / len(values) if values else None,
+            "last_invalid_reason": self.last_invalid_reason,
+        }
+
+
+class HashrateController:
+    """Compare complete windows and retain the highest measured mean GH/s."""
+
+    def __init__(self, window_s: float = 300, min_samples: int = 5,
+                 min_gain_ratio: float = 0.0, sample_interval_s: float = 15,
+                 require_smoothed: bool = True):
+        self.window_s = float(window_s)
+        self.min_samples = int(min_samples)
+        self.min_gain_ratio = float(min_gain_ratio)
+        self.sample_interval_s = float(sample_interval_s)
+        self.require_smoothed = bool(require_smoothed)
+        self.window = HashrateWindow(self.window_s, self.min_samples)
+        self.state = "baseline"
+        self.best_pair: Optional[Pair] = None
+        self.best_result: Optional[WindowResult] = None
+        self.evaluation_pair: Optional[Pair] = None
+        self.last_result: Optional[Dict[str, Any]] = None
+        self.last_decision = "init"
+        self.hold = False
+        self.hold_reason = ""
+        self.unstable_pair: Optional[Pair] = None
+        self._restore_hold_reason = ""
+
+    @property
+    def best_average_ghs(self) -> Optional[float]:
+        return self.best_result.average_ghs if self.best_result else None
+
+    @staticmethod
+    def _manual_reason(reason: str) -> str:
+        suffix = ("automatic climb/support locked; manual tuner restart "
+                  "required after inspection")
+        return reason if "manual tuner restart" in reason else f"{reason}; {suffix}"
+
+    def invalidate_window(self, reason: str = "measurement interrupted") -> None:
+        """Invalidate partial samples without clearing a protective latch."""
+        self.window.reset(reason)
+        self.last_decision = reason
+
+    def reset_measurement(self) -> None:
+        """Forget incomparable measurements after an outage/external change."""
+        self.window.reset("measurement reset")
+        self.best_pair = None
+        self.best_result = None
+        self.evaluation_pair = None
+        self.last_result = None
+        self.unstable_pair = None
+        self._restore_hold_reason = ""
+        if not self.hold:
+            self.state = "baseline"
+        self.last_decision = "measurement_reset"
+
+    def protect(self, reason: str) -> None:
+        """Latch all automatic tuning; never auto-restore the alerting pair."""
+        self.window.reset(reason)
+        self.evaluation_pair = None
+        self.state = "hold"
+        self.hold = True
+        self.hold_reason = self._manual_reason(reason)
+        self.last_decision = "protective_hold"
+
+    def note_apply(self, pair: Pair, action: str, success: bool) -> None:
+        """Record the result of a controller-requested PATCH."""
+        pair = (float(pair[0]), float(pair[1]))
+        self.window.reset("pair applied" if success else "pair apply failed")
+        if not success:
+            self.protect(f"{action} PATCH failed for {pair[0]:.0f} MHz / "
+                         f"{pair[1]:.0f} mV")
+            return
+        self.evaluation_pair = pair
+        if action == "candidate":
+            self.state = "candidate"
+        elif action == "restore":
+            self.state = "restore"
+        else:
+            self.state = "baseline"
+            self.evaluation_pair = None
+        self.last_decision = f"{action}_applied"
+
+    def _comparable(self, result: WindowResult) -> bool:
+        best = self.best_result
+        if best is None or result.source != best.source:
+            return False
+        # Fixed sample intervals can make the first-to-last timestamp differ
+        # by one interval. Never compare windows with a larger time mismatch.
+        return abs(result.duration_s - best.duration_s) <= (
+            self.sample_interval_s + 1e-6)
+
+    def _probe(self, pair: Pair, probe_pair: Optional[Pair],
+               allow_probe: bool) -> Optional[Decision]:
+        if (not allow_probe or probe_pair is None
+                or self.best_pair is None or pair != self.best_pair):
+            return None
+        candidate = (float(probe_pair[0]), float(probe_pair[1]))
+        if candidate == pair:
+            return None
+        self.state = "candidate_pending"
+        self.evaluation_pair = candidate
+        self.last_decision = "candidate_requested"
+        reason = (f"windowed baseline {self.best_average_ghs:.1f} GH/s; "
+                  f"probing {candidate[0]:.0f} MHz / {candidate[1]:.0f} mV")
+        return Decision(apply=candidate, action="candidate", reason=reason,
+                        message=reason)
+
+    def _restore_or_hold(self, pair: Pair, reason: str, result: WindowResult,
+                         unstable: bool) -> Decision:
+        pair = (float(pair[0]), float(pair[1]))
+        if unstable:
+            self.unstable_pair = pair
+        full_reason = self._manual_reason(
+            f"{pair[0]:.0f} MHz / {pair[1]:.0f} mV: {reason}")
+        event = Event(
+            "performance_unstable" if unstable else "performance_reject",
+            full_reason, "WARN" if unstable else "INFO",
+            {"result": result.to_dict(), "best_average_ghs": self.best_average_ghs})
+        if (self.best_pair is not None and self.best_result is not None
+                and self.best_pair != pair):
+            best = self.best_pair
+            self.state = "restore"
+            self.evaluation_pair = best
+            self._restore_hold_reason = full_reason
+            self.last_decision = "restore_requested"
+            message = (f"{reason}; restoring best measured pair "
+                       f"{best[0]:.0f} MHz / {best[1]:.0f} mV "
+                       f"({self.best_average_ghs:.1f} GH/s), then hold")
+            return Decision(
+                apply=best, action="restore",
+                reason=f"restore best measured pair after {reason}",
+                message=message, events=[event], result=result.to_dict(),
+                unstable_pair=pair if unstable else None)
+        self.protect(full_reason)
+        return Decision(message=full_reason, events=[event],
+                        result=result.to_dict(),
+                        unstable_pair=pair if unstable else None)
+
+    def _finish_candidate(self, result: WindowResult) -> Decision:
+        pair = result.pair
+        if self.evaluation_pair != pair or self.best_result is None:
+            self.protect("candidate identity changed during its measurement window")
+            return Decision(message=self.hold_reason, result=result.to_dict())
+        if not self._comparable(result):
+            reason = ("incomparable measurement source or duration; "
+                      f"candidate {result.source}/{result.duration_s:.1f}s vs "
+                      f"best {self.best_result.source}/"
+                      f"{self.best_result.duration_s:.1f}s")
+            self.protect(reason)
+            return Decision(message=self.hold_reason,
+                            events=[Event("performance_incomparable",
+                                          self.hold_reason, "WARN")],
+                            result=result.to_dict())
+        previous = self.best_average_ghs
+        required = previous * (1.0 + self.min_gain_ratio)
+        if result.average_ghs > required:
+            self.best_pair = pair
+            self.best_result = result
+            self.state = "ready"
+            self.evaluation_pair = None
+            self.last_decision = "candidate_accepted"
+            message = (f"accepted {pair[0]:.0f} MHz / {pair[1]:.0f} mV: "
+                       f"average {previous:.1f} -> {result.average_ghs:.1f} "
+                       f"GH/s over {result.samples} samples/"
+                       f"{result.duration_s:.1f}s ({result.source}); "
+                       f"range {result.minimum_ghs:.1f}-{result.maximum_ghs:.1f}")
+            return Decision(
+                message=message, result=result.to_dict(), confirm_pair=pair,
+                events=[Event("performance_accept", message, "INFO",
+                              result.to_dict())])
+        gain = ((result.average_ghs - previous) / previous
+                if previous and previous > 0 else 0.0)
+        reason = (f"average {result.average_ghs:.1f} GH/s vs best "
+                  f"{previous:.1f} GH/s ({gain * 100:.2f}%), required > "
+                  f"{required:.1f} GH/s; no voltage support")
+        return self._restore_or_hold(pair, reason, result, unstable=False)
+
+    def update(self, now: float, pair: Pair, hashrate: Optional[float],
+               source: Optional[str], *, expected_hashrate: Optional[float] = None,
+               pair_applied: bool = True, rejects_unstable: bool = False,
+               allow_probe: bool = False,
+               probe_pair: Optional[Pair] = None) -> Decision:
+        """Consume one telemetry sample and return an optional pair action."""
+        if self.hold:
+            return Decision()
+        pair = (float(pair[0]), float(pair[1]))
+        if self.state == "candidate_pending":
+            return Decision(message="waiting for candidate PATCH result")
+        if not pair_applied:
+            self.invalidate_window("actual frequency/voltage do not match target")
+            return Decision(message=self.window.last_invalid_reason)
+        if rejects_unstable:
+            # Share rejections are interval evidence, not a noisy instantaneous
+            # GH/s reading. Do not wait for a full window or add voltage.
+            result = WindowResult(
+                pair=pair, average_ghs=(float(hashrate)
+                                        if _finite_positive(hashrate) else 0.0),
+                minimum_ghs=(float(hashrate)
+                             if _finite_positive(hashrate) else 0.0),
+                maximum_ghs=(float(hashrate)
+                             if _finite_positive(hashrate) else 0.0),
+                expected_average_ghs=(float(expected_hashrate)
+                                      if _finite_positive(expected_hashrate)
+                                      else None),
+                samples=1, duration_s=0.0,
+                configured_window_s=self.window_s,
+                source=source or "unknown")
+            return self._restore_or_hold(
+                pair, "high share-rejection rate; point unstable", result,
+                unstable=True)
+        if not _finite_positive(hashrate) or not source:
+            self.invalidate_window("invalid or unsmoothed hashrate sample")
+            return Decision(message=self.window.last_invalid_reason)
+        if self.state == "ready":
+            probe = self._probe(pair, probe_pair, allow_probe)
+            if probe is not None:
+                return probe
+        result = self.window.add(now, pair, float(hashrate), source,
+                                 expected_hashrate)
+        if result is None:
+            return Decision()
+        self.last_result = result.to_dict()
+        self.window.reset()
+        if self.state == "baseline":
+            self.best_pair = pair
+            self.best_result = result
+            self.state = "ready"
+            self.last_decision = "baseline_measured"
+            message = (f"baseline {pair[0]:.0f} MHz / {pair[1]:.0f} mV: "
+                       f"average {result.average_ghs:.1f} GH/s over "
+                       f"{result.samples} samples/{result.duration_s:.1f}s "
+                       f"({result.source}); range "
+                       f"{result.minimum_ghs:.1f}-{result.maximum_ghs:.1f}")
+            decision = Decision(
+                message=message, result=result.to_dict(), confirm_pair=pair,
+                events=[Event("performance_baseline", message, "INFO",
+                              result.to_dict())])
+            probe = self._probe(pair, probe_pair, allow_probe)
+            if probe is not None:
+                probe.events = decision.events + probe.events
+                probe.result = decision.result
+                probe.confirm_pair = pair
+                probe.message = decision.message + "; " + probe.message
+                return probe
+            return decision
+        if self.state == "ready":
+            if pair != self.best_pair:
+                self.reset_measurement()
+                return Decision(message="external pair change; new baseline required")
+            if self._comparable(result) and result.average_ghs > self.best_average_ghs:
+                self.best_result = result
+            self.last_decision = "reference_window_measured"
+            return Decision(
+                message=(f"reference window {pair[0]:.0f} MHz / "
+                         f"{pair[1]:.0f} mV: {result.average_ghs:.1f} GH/s "
+                         f"average over {result.samples} samples"),
+                result=result.to_dict(), confirm_pair=pair)
+        if self.state == "candidate":
+            return self._finish_candidate(result)
+        if self.state == "restore":
+            self.state = "hold"
+            self.hold = True
+            self.hold_reason = self._restore_hold_reason or self._manual_reason(
+                "best pair restored; automatic tuning held")
+            self.evaluation_pair = None
+            self.last_decision = "restored_and_held"
+            message = (f"best pair {pair[0]:.0f} MHz / {pair[1]:.0f} mV "
+                       f"re-measured at {result.average_ghs:.1f} GH/s; "
+                       f"{self.hold_reason}")
+            return Decision(
+                message=message, result=result.to_dict(), confirm_pair=pair,
+                events=[Event("performance_restored_hold", message, "WARN",
+                              result.to_dict())])
+        self.protect(f"unexpected performance state {self.state}")
+        return Decision(message=self.hold_reason)
+
+    def status(self) -> Dict[str, Any]:
+        return {
+            "policy": "windowed",
+            "state": self.state,
+            "hold": self.hold,
+            "hold_reason": self.hold_reason,
+            "manual_restart_required": self.hold,
+            "window_s": self.window_s,
+            "min_samples": self.min_samples,
+            "min_gain_ratio": self.min_gain_ratio,
+            "sample_interval_s": self.sample_interval_s,
+            "require_smoothed": self.require_smoothed,
+            "best_pair": self.best_pair,
+            "best_average_ghs": self.best_average_ghs,
+            "best_window": (self.best_result.to_dict()
+                            if self.best_result else None),
+            "evaluation_pair": self.evaluation_pair,
+            "unstable_pair": self.unstable_pair,
+            "last_result": self.last_result,
+            "last_decision": self.last_decision,
+            "window": self.window.status(),
+        }

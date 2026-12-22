@@ -50,6 +50,13 @@
         "max_evaluations": 12,
         "max_j_per_th": null
       },
+      "performance": {
+        "policy": "windowed",
+        "window_s": 300,
+        "min_samples": 5,
+        "min_gain_ratio": 0.0,
+        "require_smoothed": true
+      },
       "limits": {
         "max_frequency": 900,
         "min_frequency": 400,
@@ -133,6 +140,13 @@
         "min_improvement_ratio": 0.02,
         "max_evaluations": 12,
         "max_j_per_th": null
+      },
+      "performance": {
+        "policy": "windowed",
+        "window_s": 300,
+        "min_samples": 5,
+        "min_gain_ratio": 0.0,
+        "require_smoothed": true
       },
       "limits": {
         "max_frequency": 900,

@@ -110,6 +110,18 @@ DEFAULT_TUNING = {
     "curve_divergence_gap_mv": 60,
 }
 
+DEFAULT_PERFORMANCE = {
+    # v1.6.4 default: compare complete, equivalent smoothed-hashrate windows.
+    # "legacy" retains the pre-1.6.4 single-sample/support algorithm explicitly.
+    "policy": "windowed",
+    "window_s": 300,
+    "min_samples": 5,
+    # Zero accepts any strictly higher comparable mean. A positive value can
+    # be used as a noise threshold, but is not a stability requirement.
+    "min_gain_ratio": 0.0,
+    "require_smoothed": True,
+}
+
 DEFAULT_THERMAL = {
     "target_temp": 60,
     "hysteresis_c": 2,
@@ -220,6 +232,11 @@ def load_config(path):
         if not isinstance(watchdog_override, dict):
             raise ValueError(
                 f"miners[{i}].hashrate_watchdog must be an object")
+        performance_override = miner.get("performance")
+        if performance_override is None:
+            performance_override = {}
+        if not isinstance(performance_override, dict):
+            raise ValueError(f"miners[{i}].performance must be an object")
         entry = {
             "name": miner.get("name") or f"bitaxe-{miner['ip']}",
             "ip": miner["ip"],
@@ -234,6 +251,8 @@ def load_config(path):
             "thermal": _deep_merge(DEFAULT_THERMAL, miner.get("thermal", {})),
             "efficiency": _deep_merge(DEFAULT_EFFICIENCY,
                                       efficiency_override),
+            "performance": _deep_merge(DEFAULT_PERFORMANCE,
+                                       performance_override),
             "hashrate_watchdog": _deep_merge(DEFAULT_HASHRATE_WATCHDOG,
                                                watchdog_override),
             "corewatch": _deep_merge(DEFAULT_COREWATCH, miner.get("corewatch", {})),
@@ -380,6 +399,35 @@ def load_config(path):
         if tun["freq_step"] <= 0 or tun["volt_step"] <= 0:
             raise ValueError(f"miners[{i}]: freq_step and volt_step must "
                              "be > 0")
+        perf = entry["performance"]
+        if perf["policy"] not in ("windowed", "legacy"):
+            raise ValueError(f"miners[{i}]: performance.policy must be "
+                             "'windowed' or 'legacy'")
+        perf_window = perf["window_s"]
+        if not _finite_number(perf_window) or perf_window <= 0:
+            raise ValueError(f"miners[{i}]: performance.window_s must be "
+                             "a finite number > 0")
+        perf_samples = perf["min_samples"]
+        if (not _finite_number(perf_samples)
+                or int(perf_samples) != perf_samples or perf_samples < 2):
+            raise ValueError(f"miners[{i}]: performance.min_samples must be "
+                             "a whole number >= 2")
+        perf["min_samples"] = int(perf_samples)
+        perf_gain = perf["min_gain_ratio"]
+        if not _finite_number(perf_gain) or not 0 <= perf_gain < 1:
+            raise ValueError(f"miners[{i}]: performance.min_gain_ratio must "
+                             "be in [0, 1[")
+        if not isinstance(perf["require_smoothed"], bool):
+            raise ValueError(f"miners[{i}]: performance.require_smoothed must "
+                             "be true or false")
+        settle_s = tun["settle_s"]
+        if not _finite_number(settle_s) or settle_s < 0:
+            raise ValueError(f"miners[{i}]: tuning.settle_s must be a "
+                             "finite number >= 0")
+        min_window = tun["sample_interval_s"] * (perf["min_samples"] - 1)
+        if perf_window + 1e-9 < min_window:
+            raise ValueError(f"miners[{i}]: performance.window_s is too short "
+                             "for sample_interval_s and min_samples")
         eff = entry["efficiency"]
         window_s = eff["window_s"]
         if not _finite_number(window_s) or window_s <= 0:

@@ -9,7 +9,7 @@ look at the web UI can miss: **silent cores**, **silent hash domains** and
 
 Inspired by [BitaxePID](https://github.com/kha1n3vol3/BitaxePID) (MIT) and
 [Bitaxe-Hashrate-Benchmark](https://github.com/mrv777/Bitaxe-Hashrate-Benchmark)
-by mrv777. No 15 W cap. Limits are configurable; v1.6.3 defaults to a
+by mrv777. No 15 W cap. Limits are configurable; v1.6.4 defaults to a
 generic BM1370 research envelope of **900 MHz / 1300 mV / 85 °C VR**.
 Each miner can narrow it; higher per-miner maxima are clamped with a
 warning. Raising the global envelope is deliberate.
@@ -38,9 +38,12 @@ cooldown to avoid reboot loops.
   core voltage changes apply at runtime, mining is never interrupted
 - **Four tuning modes**: `climb`, `thermal`, `hold`, `efficiency`
   (see [Tuning modes](#tuning-modes))
-- **Measured hashrate-gain probes**: every frequency step is compared
-  with the previous settled hashrate. An unproductive step restores the
-  best stable pair and latches a climb hold instead of adding voltage
+- **Windowed mean-hashrate probes (v1.6.4 default)**: every pair must hold
+  for a complete smoothed-hashrate window. Comparable windows are ranked by
+  mean GH/s, so a variable but higher average can win. A worse candidate
+  restores the best measured pair and latches; protective/unstable events
+  latch without automatic recovery. No voltage-support branch exists in this
+  policy. `performance.policy: "legacy"` explicitly retains the old algorithm
 - **Protective restart recovery**: restore the configured start pair,
   then wait for a fresh settle and healthy samples before tuning again
 - **Watchdogs** (always on, in every mode): chip/VR temperature ceilings,
@@ -73,7 +76,7 @@ cooldown to avoid reboot loops.
 - **Alerts**: log, per-miner status JSON, optional webhook (JSON POST)
   and/or shell command, throttled per event type
 - **Rehearsal mode `--no-apply`**: read the miners and log every decision
-  ("would set 550 MHz / 1180 mV") without sending anything — no PATCH, no
+  ("would set 550 MHz / 1180 mV") without sending anything - no PATCH, no
   restart, no webhook. Validate the tuning on your real hardware before
   going live
 - **Automatic core count**: `corewatch.num_cores` is derived from the
@@ -134,7 +137,7 @@ sudo systemctl restart bitaxe-autotune
 The daemon runs as the unprivileged `bitaxe` user and expects to write
 `bitaxe-autotune.log`, `status/`, `snapshots/`, `curves/` and `history/` in
 its working directory, hence the `chown` in step 3. Bitaxe must run ESP-Miner v2.15.x (re-test after
-any firmware update; the v2.16 pre-release adds optional HTTP Basic auth —
+any firmware update; the v2.16 pre-release adds optional HTTP Basic auth -
 set `miners[].password` then).
 
 ## Configuration wizard
@@ -174,64 +177,83 @@ VR temperature, power, 5V rail, frozen/low hashrate, silent domains and
 silent cores) are always active in every mode, including `hold`. Pick the mode per miner in the
 wizard or in `config.json` via `"mode"`.
 
-### `climb` — maximum hashrate
+### `climb` - maximum hashrate
 
 **Goal**: push the hashrate as high as the chip can sustain, without
 crossing any safety limit.
 
-**How it works**:
+**How it works (default `performance.policy: "windowed"`)**:
 
-1. The tuner raises the frequency by `tuning.freq_step` after both
-   `climb_interval_s` and the `settle_s` measurement dwell.
-2. It then compares the **actual settled hashrate with the previous pair**.
-   The step must remain stable and gain at least
-   `tuning.climb_min_gain_ratio` (default 1%). A productive step is kept and
-   becomes the next reference.
-3. A flat, regressing or unstable step is **not rescued with voltage**. The
-   tuner restores the best settled stable pair, raises `climb_no_progress`
-   and latches a climb hold. Only a protective restart or a new tuner process
-   clears that hold.
-4. Outside a frequency probe, the legacy support path can still raise voltage
-   by `tuning.volt_step` when an adopted pair is below `stability_ratio`.
-   This path is never used to rescue a just-tested unproductive frequency step.
-5. At the voltage ceiling, the legacy path backs frequency off up to
-   `tuning.max_ceiling_backoffs` times, then holds and alerts.
-6. Any watchdog (overtemp, VR overtemp, overpower, 5V rail, silent cores)
-   immediately backs the frequency off.
+1. “Really stable pair” means that the requested frequency/voltage is actually
+   reported by AxeOS and remains unchanged for the whole measurement window,
+   after `tuning.settle_s`. Safety telemetry and smoothed hashrate must be
+   valid, with no tuner adjustment, protective action, restart, API outage or
+   external change during that window. The instantaneous GH/s may fluctuate.
+2. The starting pair gets a full baseline window. A frequency candidate is
+   then tried with its current voltage or a voltage already proven by the
+   learned curve. The new policy has **no voltage-support branch**.
+3. Baseline and candidate windows use the same configured duration, minimum
+   sample count and smoothed source (`hashRate_1m`, then `hashRate_10m`).
+   Their arithmetic mean GH/s values are compared; actual durations may differ
+   by at most one sample interval. A higher but variable average can win.
+4. `performance.min_gain_ratio` defaults to `0.0`: any strictly higher
+   comparable mean is accepted. A positive value can optionally filter noise.
+5. A worse candidate restores the best measured pair, requires a fresh full
+   window at that pair, then latches. A protective backoff, confirmed
+   hashrate/domain fault, silent cores or rejected-share instability latches
+   immediately and never automatically restores the pair that raised the alert.
+6. A VR reading below 80 °C does **not** release the latch. After inspection,
+   a deliberate tuner process restart is required. Watchdogs stay active while
+   latched and may still back off or restart the miner. The best pair is kept
+   in memory for status/restore within that process; a deliberate restart
+   starts a fresh baseline instead of blindly restoring an old optimum.
 
-**When to use**: you want the highest stable hashrate and accept the
-corresponding power draw. This is the default hashrate-first mode; it does
-not optimise J/TH.
+**Legacy compatibility**: `"performance": {"policy": "legacy"}` retains the
+pre-1.6.4 single-sample probe and its outside-probe voltage-support path.
+It is not the default and does not provide the new protective latch.
+
+**When to use**: you want the highest measured **average** hashrate, not a
+flat instantaneous graph, and you accept the corresponding power draw. This
+does not optimise J/TH. The search is local: it does not discover new
+higher-voltage operating points unless they are already curve-proven, so it
+does not claim a global maximum.
 
 **Key parameters**:
 
 ```json
 {
   "mode": "climb",
+  "performance": {
+    "policy": "windowed",
+    "window_s": 300,
+    "min_samples": 5,
+    "min_gain_ratio": 0.0,
+    "require_smoothed": true
+  },
   "tuning": {
     "freq_step": 25,
-    "volt_step": 10,
     "gh_per_mhz": 2.06,
     "climb_interval_s": 300,
     "settle_s": 90,
-    "stability_ratio": 0.85,
-    "climb_progress_enabled": true,
-    "climb_min_gain_ratio": 0.01,
     "post_restart_settle_s": 300,
     "post_restart_healthy_samples": 2
   }
 }
 ```
 
+With the defaults, allow at least the 90 s settle plus the 300 s measurement
+window before judging a pair. Shorter windows are faster but noisier.
+
 **Typical log output**:
 
 ```
-bitaxe-old: 875 MHz / 1180 mV (stable at 1790 GH/s, climbing from 875 MHz)
-bitaxe-old: no hashrate gain (0.00% vs required 1.00%), restoring best stable pair
-bitaxe-old: climb_no_progress: probe 900 MHz gave 1790 GH/s vs 1790 GH/s; climbing held
+bitaxe-new: baseline 825 MHz / 1260 mV: average 1659.0 GH/s over 21 samples/300.0s (1m)
+bitaxe-new: accepted 850 MHz / 1260 mV: average 1659.0 -> 1680.0 GH/s
+bitaxe-new: average 1634.0 GH/s vs best 1659.0 GH/s; no voltage support
+bitaxe-new: restoring best measured pair 825 MHz / 1260 mV, then hold
 ```
 
-### `thermal` — regulate around a target temperature
+### `thermal` - regulate around a target temperature
 
 **Goal**: keep the chip at a configured temperature by adjusting the
 frequency up or down.
@@ -262,7 +284,7 @@ miner in a confined space) rather than the absolute maximum hashrate.
 
 `target_temp` must stay below `limits.max_temp`.
 
-### `hold` — fixed settings, watchdogs only
+### `hold` - fixed settings, watchdogs only
 
 **Goal**: keep the miner at a known-good frequency/voltage pair and never
 change it, while the watchdogs still protect the hardware.
@@ -291,7 +313,7 @@ or you want pure watchdog protection without any tuning.
 }
 ```
 
-### `efficiency` — minimise J/TH (v1.4.3)
+### `efficiency` - minimise J/TH (v1.4.3)
 
 **Goal**: minimise energy per terahash (J/TH) instead of maximising
 hashrate.
@@ -366,14 +388,16 @@ sample count and last decision. Alert codes include `efficiency_baseline`,
 | | `climb` | `thermal` | `hold` | `efficiency` |
 |---|---|---|---|---|
 | Adjusts frequency | up and down | up and down | never (watchdogs only) | bounded search |
-| Adjusts voltage | up (support outside probes) | up (support outside probes) | never | bounded search |
-| Optimises | hashrate | temperature | nothing (fixed) | J/TH |
-| Climbs back after a watchdog backoff | yes | only below target − hysteresis | no | resets search |
-| Typical use | max hashrate | stable temperature | locked pair, protection only | min energy per TH |
+| Adjusts voltage | current/curve-proven only (windowed); support in legacy | same as `climb` | never | bounded search |
+| Optimises | mean hashrate | temperature | nothing (fixed) | J/TH |
+| Climbs back after a watchdog backoff | no with windowed policy; manual restart | no with windowed policy | no | protective latch; otherwise resets search |
+| Typical use | max average hashrate | stable temperature | locked pair, protection only | min energy per TH |
 
 In every mode, the watchdogs (chip/VR temperature, power, 5V rail, frozen
 and low hashrate, silent domains and silent cores) run before any tuning
-decision. A safety action always wins over the mode's optimisation.
+decision. A safety action always wins over the mode's optimisation. The
+`efficiency` controller keeps its own J/TH windows; the v1.6.4 performance
+policy adds the protective latch but does not replace that J/TH objective.
 
 ## Configuration
 
@@ -389,6 +413,11 @@ See `config.example.json`. Key points:
 | `log_level` / `log_file` | log verbosity (`INFO`, `DEBUG`...) and file path (see [Logs](#logs)) |
 | `thermal.target_temp` | chip temperature the `thermal` mode regulates around (must stay below `limits.max_temp`) |
 | `thermal.hysteresis_c` | dead-band around the target (no flapping) |
+| `performance.policy` | `windowed` (default, v1.6.4 mean-GH/s windows and protective latch) or `legacy` (pre-1.6.4 algorithm) |
+| `performance.window_s` | complete measurement window per baseline/candidate/restore (default 300 s) |
+| `performance.min_samples` | minimum samples in each performance window (default 5, minimum 2) |
+| `performance.min_gain_ratio` | required relative mean-GH/s gain; `0.0` accepts any strictly higher comparable mean (default `0.0`) |
+| `performance.require_smoothed` | require `hashRate_1m`/`hashRate_10m`; instantaneous `hashRate` is not accepted when true (default `true`) |
 | `efficiency.window_s` | measurement window per baseline/candidate/restore (default 300 s) |
 | `efficiency.min_samples` | minimum samples in that window (default 3) |
 | `efficiency.min_improvement_ratio` | required relative J/TH improvement (default 0.02, meaning 2%) |
@@ -412,8 +441,8 @@ See `config.example.json`. Key points:
 | `safe.unreachable_after_s` | outage delay before the first safe attempt and between retries (default 300 s) |
 | `tuning.gh_per_mhz` | expected scaling (BM1370 ≈ 2.06 GH/s per MHz) |
 | `tuning.settle_s` | minimum dwell between voltage/frequency corrections and before judging a frequency probe (default 90 s) |
-| `tuning.climb_progress_enabled` | measure real gain after every tuner-initiated frequency step (default `true`) |
-| `tuning.climb_min_gain_ratio` | minimum relative hashrate gain required to keep a probe (default `0.01`, 1%) |
+| `tuning.climb_progress_enabled` | legacy single-sample probe gain measurement; not used by the windowed policy (default `true`) |
+| `tuning.climb_min_gain_ratio` | legacy minimum relative hashrate gain (default `0.01`, 1%); use `performance.min_gain_ratio` in windowed mode |
 | `tuning.post_restart_settle_s` / `post_restart_healthy_samples` | post-restart settle and consecutive healthy samples required before tuning (defaults 300 s / 2); AxeOS must also report the intended frequency/voltage pair |
 | `tuning.max_ceiling_backoffs` | frequency drops at the voltage ceiling before alerting and holding (default 3) |
 | `tuning.curve_enabled` | learn and reuse the per-chip voltage curve (default true) |
@@ -666,8 +695,10 @@ Where to read them:
 - `status/<miner>.json`: live snapshot (targets, measured hashrate/temps,
   instantaneous J/TH, efficiency search state, core health, backoff count),
   also shown by `--status`. v1.6.2 adds `effective_limits` and
-  `climb_progress` (current probe, best pair, hold reason and post-restart
-  recovery state).
+  `climb_progress` (legacy probe, best pair, hold reason and post-restart
+  recovery state). v1.6.4 adds `performance`: policy, current window sample
+  count/mean/source, last complete window, best pair and mean, candidate,
+  unstable pair, protective hold and its manual-restart reason.
 - `snapshots/<miner>.json`: last-known-good settings.
 - Alerts (throttled per event type): unreachable API (the status file then
   shows `"state": "unreachable"` instead of stale values), overtemp,
@@ -679,7 +710,11 @@ Where to read them:
   and recovery (`post_restart_restore`, `post_restart_restore_failed`,
   `post_restart_healthy`), tuner thread died (the other miners keep running). Efficiency
   mode adds baseline, acceptance, ceiling, hold, instability, sensor, range
-  and PATCH-failure events. Status and snapshot files are written atomically.
+  and PATCH-failure events. Windowed performance adds `performance_baseline`,
+  `performance_accept`, `performance_reject`, `performance_unstable`,
+  `performance_incomparable`, `performance_restored_hold`,
+  `performance_pair_mismatch` and `performance_apply_failed`. Status and
+  snapshot files are written atomically.
 
 ### Webhook formats (Discord, Telegram, generic)
 
@@ -687,9 +722,9 @@ One single `alert.webhook_url` setting; the payload format adapts to the
 target automatically:
 
 - **Discord**: paste your channel webhook URL
-  (`https://discord.com/api/webhooks/...` — created in *Channel Settings →
+  (`https://discord.com/api/webhooks/...` - created in *Channel Settings →
   Integrations → Webhooks*). Alerts arrive as readable messages with an
-  emoji per event type, e.g. `🔥 bitaxe-old — chip 70°C, backing off
+  emoji per event type, e.g. `🔥 bitaxe-old - chip 70°C, backing off
   frequency [overtemp]`.
 - **Telegram**: `https://api.telegram.org/bot<TOKEN>/sendMessage?chat_id=<CHAT_ID>`
   (token from @BotFather, chat id from `getUpdates`). The `chat_id` query
@@ -720,8 +755,8 @@ result exists or any observed ASIC is inconclusive.
 ## Tests
 
 ```bash
-python3 -m unittest discover -s tests -v     # 292 unit tests
-python3 tools/sim_e2e.py                    # 14 end-to-end phases
+python3 -m unittest discover -s tests -v     # 314 unit tests
+python3 tools/sim_e2e.py                    # 19 end-to-end phases
 ```
 
 Unit tests cover the core watcher (including a real-world 64-silent-core
@@ -738,7 +773,13 @@ continuation, post-restart restore/healthy holds and reported-pair mismatch
 recovery, generic envelope limits, and VR backoff at 80/85 °C. v1.6.3 tests
 prove clamping of all three outer maxima, nominative dry-run/log warnings,
 unchanged unrelated settings, custom global envelopes and post-clamp
-consistency checks. The efficiency suite covers the J/TH formula and units, averaged windows,
+consistency checks. The v1.6.4 suite covers full-window eligibility, explicit
+smoothed sources, invalid/pair-mismatched samples, comparable durations,
+higher-but-variable averages, lower-average restore/hold, the real New 81 °C
+VR sequence, Old 900/1190 rejected shares without 1210 mV support, protective
+latches surviving cool readings and restarts, failed restores, status fields,
+configuration validation and explicit legacy dispatch. The efficiency suite
+covers the J/TH formula and units, averaged windows,
 `expectedHashrate` priority and fallback, stable/unstable baselines,
 downward frequency and voltage candidates, acceptance, rejection and restore,
 optional ceilings, invalid measurements, bounds, evaluation limits, reset
@@ -762,9 +803,40 @@ shutdown whose last PATCH is the configured safe preset, rejection of
 900/1210 at startup and after an external change, a soft 5V-margin backoff,
 a synthetic J/TH reject/restore/accept run, secret-free history, the real
 `[288,0,313,289]` domain signature, and confirmed low-hashrate restarts in
-both `hold` and `efficiency` modes.
+both `hold` and `efficiency` modes. Phases 15-19 run the default windowed
+policy against pair-specific synthetic means: higher-average acceptance,
+lower-average restore/hold, New's 81 °C VR backoff remaining latched after
+cooldown, Old's rejected-share point producing no 1210 mV support PATCH, and
+a windowed `--no-apply` run producing zero PATCH/restart requests.
 
 ## Changelog
+
+### 1.6.4
+- **Default windowed mean-hashrate policy**: `climb` and `thermal` now compare
+  complete, equivalent `hashRate_1m`/`hashRate_10m` windows by arithmetic mean
+  GH/s. A pair must remain actually applied after settle, with valid safety
+  telemetry and no adjustment, outage, restart or protective action during
+  the window. Instantaneous hashrate may vary; a higher average can win
+- **No support spiral**: the new path has no voltage-support branch. Frequency
+  candidates use the current voltage or a curve-proven voltage. A worse mean
+  restores the best measured pair, re-measures it, then latches
+- **Protective latch**: thermal/VR/power/rail backoffs, silent cores, confirmed
+  low-hashrate/domain faults, rejected-share instability and protective
+  restarts block automatic climb/support. Cool readings do not release the
+  latch; manual tuner restart after inspection is required. Watchdogs remain
+  active. The alerting pair is never automatically restored
+- **Explicit compatibility**: `performance.policy: "legacy"` preserves the
+  pre-1.6.4 algorithm. Windowed is the default when the section is omitted.
+  The configuration wizard and example now write the section explicitly
+- **Observable measurements**: logs and status expose window source, duration,
+  sample count, mean/min/max, best pair/mean, candidate, unstable pair, hold
+  and reason. Best measurements are process-local, not blindly persisted
+- **Verification**: 314 unit tests and 19 offline E2E phases pass, including
+  the real New 81 °C sequence, Old 900/1190 without 1210 mV support, failed
+  restore, incompatible sources, invalid telemetry and zero-I/O `--no-apply`.
+  These are offline results, not BM1370 hardware validation or a guarantee of
+  bug-free operation. Rehearse with `--no-apply`, then use a supervised active
+  test before leaving the daemon unattended
 
 ### 1.6.3
 - **Automatic outer-maximum clamping**: per-miner `max_frequency`,

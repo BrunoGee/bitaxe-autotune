@@ -1,15 +1,13 @@
 #!/usr/bin/env python3
 """End-to-end simulation: fake AxeOS server + real MinerTuner thread.
 
-The fourteen phases cover overtemp backoff, four measured-gain climbs after
-cooldown, frozen-hashrate restart with 525/1150 restoration and recovery hold,
-status output and secret-free history, invalid-sensor
-fail-safe, --no-apply, soft temperature and input-rail margins, safe preset
-on clean shutdown, a validated envelope rejecting 900/1210 both at startup
-and after an external change, measured J/TH optimization with restore after
-rejection, a real silent-domain pattern, and low hashrate in hold/efficiency.
-The fake server tracks PATCHes so the envelope test models a real external
-tool reapplying the forbidden pair.
+The nineteen phases cover the fourteen legacy compatibility scenarios plus
+five v1.6.4 windowed-policy scenarios: higher-average acceptance, lower-average
+restore/hold, the New 81 °C VR latch after cooldown, Old rejected shares with
+no 1210 mV support, and windowed --no-apply. The earlier phases cover overtemp,
+measured-gain climbs, protective restart recovery, status/history, invalid
+sensors, soft margins, safe presets, validated envelopes, J/TH optimization,
+silent domains and low hashrate. The fake server tracks every PATCH/restart.
 
 Run: python3 tools/sim_e2e.py
 """
@@ -32,9 +30,11 @@ STATE = {"temp": 70.0, "hashRate": 1200.0, "patches": [], "restarts": 0,
          "gets": 0, "vary": True, "frequency": 600, "coreVoltage": 1160,
          "voltage": 5020, "track_patches": False,
          "efficiency_model": False, "climb_model": False,
+         "performance_model": None, "vrTemp": 55,
          "expected_hashrate": None,
          "domains": [300, 300, 300, 300], "monitor": True,
-         "domain_errors": 0, "miningPaused": False, "uptimeSeconds": 1000}
+         "domain_errors": 0, "miningPaused": False, "uptimeSeconds": 1000,
+         "sharesAccepted": 100, "sharesRejected": 0}
 
 
 class FakeAxeOS(BaseHTTPRequestHandler):
@@ -55,7 +55,14 @@ class FakeAxeOS(BaseHTTPRequestHandler):
             # Real miners fluctuate; only freeze the hashrate on demand.
             # The efficiency phase uses a deterministic synthetic model so
             # the expected local-search transitions are reproducible.
-            if STATE["climb_model"]:
+            if STATE["performance_model"] is not None:
+                # Deterministic pair-specific means for the v1.6.4 windows.
+                model = STATE["performance_model"]
+                pair = (STATE["frequency"], STATE["coreVoltage"])
+                hr = float(model.get(pair, model.get("default",
+                                                     STATE["hashRate"])))
+                power = 15.0
+            elif STATE["climb_model"]:
                 # Productive climb model: every real frequency step raises
                 # measured hashrate by more than the 1% probe threshold.
                 hr = (STATE["frequency"] * 2.06 * 1.05
@@ -89,9 +96,11 @@ class FakeAxeOS(BaseHTTPRequestHandler):
                 "hashRate": hr, "hashRate_1m": hr, "hashRate_10m": hr,
                 "expectedHashrate": expected,
                 "temp": STATE["temp"],
-                "vrTemp": 55, "power": power, "voltage": STATE["voltage"],
-                "bestDiff": "1.2T", "sharesAccepted": 100,
-                "sharesRejected": 0,
+                "vrTemp": STATE["vrTemp"], "power": power,
+                "voltage": STATE["voltage"],
+                "bestDiff": "1.2T",
+                "sharesAccepted": STATE["sharesAccepted"],
+                "sharesRejected": STATE["sharesRejected"],
                 "miningPaused": STATE["miningPaused"],
                 "uptimeSeconds": STATE["uptimeSeconds"],
                 # Deliberately present in API responses: history must never
@@ -138,6 +147,8 @@ def main():
         "history_dir": tempfile.mkdtemp(),
         "miners": [{
             "name": "sim", "ip": "127.0.0.1:18499", "mode": "climb",
+            # Phases 1-14 are the pre-1.6.4 compatibility regression suite.
+            "performance": {"policy": "legacy"},
             "tuning": {"sample_interval_s": 0.2, "settle_s": 0.5,
                        "climb_interval_s": 0.5, "hang_identical_reads": 3,
                        "hang_confirm_readings": 3,
@@ -607,6 +618,157 @@ def main():
         assert efficiency_status["efficiency"]["best_frequency_mhz"] is None
         print("phase 14 OK: low hashrate blocked efficiency search and "
               "restarted once")
+
+        # ---------------------------------------------------- v1.6.4 policy
+        def wait_for(predicate, message, timeout=8):
+            deadline = time.monotonic() + timeout
+            while time.monotonic() < deadline:
+                if predicate():
+                    return
+                time.sleep(0.05)
+            assert predicate(), message
+
+        def start_performance(name, start, model, expected=None,
+                              no_apply=False):
+            raw = json.loads(json.dumps(cfg_raw))
+            raw["log_level"] = "WARNING"
+            for key in ("status_dir", "snapshot_dir", "curve_dir",
+                        "history_dir"):
+                raw[key] = tempfile.mkdtemp()
+            miner = raw["miners"][0]
+            miner.update({
+                "name": name, "mode": "climb", "start": {
+                    "frequency": start[0], "coreVoltage": start[1]},
+                "performance": {
+                    "policy": "windowed", "window_s": 0.3,
+                    "min_samples": 4, "min_gain_ratio": 0.0,
+                    "require_smoothed": True,
+                },
+                "corewatch": {"enabled": False},
+                "hashrate_watchdog": {
+                    "enabled": False, "domains_enabled": False},
+                "safe": {"on_exit": False, "on_unreachable": False},
+            })
+            miner["limits"].update({
+                "min_frequency": 400, "max_frequency": 900,
+                "min_core_voltage": 1000, "max_core_voltage": 1300,
+            })
+            miner["tuning"].update({
+                "sample_interval_s": 0.1, "settle_s": 0.2,
+                "climb_interval_s": 0.2, "hang_identical_reads": 1000,
+                "hang_restart_enabled": False, "hang_confirm_readings": 1,
+            })
+            with tempfile.NamedTemporaryFile(
+                    "w", suffix=".json", delete=False) as fh:
+                json.dump(raw, fh)
+                path = fh.name
+            try:
+                config = load_config(path)
+            finally:
+                os.unlink(path)
+            STATE.update({
+                "temp": 50.0, "vrTemp": 55, "hashRate": 1600.0,
+                "vary": False, "frequency": start[0],
+                "coreVoltage": start[1], "voltage": 5020,
+                "track_patches": True, "performance_model": model,
+                "climb_model": False, "efficiency_model": False,
+                "expected_hashrate": expected, "domains": [300, 300, 300, 300],
+                "monitor": True, "domain_errors": 0,
+                "miningPaused": False, "uptimeSeconds": 1000,
+                "sharesAccepted": 100, "sharesRejected": 0,
+            })
+            before = (len(STATE["patches"]), STATE["restarts"])
+            tuner = MinerTuner(
+                config["miners"][0], config["global"],
+                Alerter(config["global"]["status_dir"], dry_run=no_apply),
+                no_apply=no_apply)
+            running_tuners.append(tuner)
+            tuner.start()
+            return tuner, config, before
+
+        def stop_performance(tuner):
+            tuner.stop()
+            tuner.join(timeout=5)
+            assert not tuner.is_alive(), "performance tuner did not stop"
+
+        # Phase 15: a complete higher-average candidate window is accepted.
+        perf, perf_cfg, before = start_performance(
+            "perf-accept", (825, 1260),
+            {(825, 1260): 1600, (850, 1260): 1650, "default": 1600})
+        wait_for(lambda: perf.performance.best_pair == (850.0, 1260.0),
+                 "higher-average candidate was not accepted")
+        assert not perf.performance.hold
+        assert perf.performance.best_average_ghs == 1650.0
+        patches = STATE["patches"][before[0]:]
+        assert patches and patches[0] == {"frequency": 850, "coreVoltage": 1260}
+        assert all(p["coreVoltage"] == 1260 for p in patches)
+        stop_performance(perf)
+        print("phase 15 OK: comparable higher-average window accepted")
+
+        # Phase 16: a lower average restores the best pair, then latches.
+        perf, perf_cfg, before = start_performance(
+            "perf-restore", (825, 1260),
+            {(825, 1260): 1659, (850, 1260): 1634, "default": 1659})
+        wait_for(lambda: perf.performance.last_decision == "restored_and_held",
+                 "lower-average candidate did not restore and hold")
+        patches = STATE["patches"][before[0]:]
+        assert [(p["frequency"], p["coreVoltage"]) for p in patches] == [
+            (850, 1260), (825, 1260)], patches
+        assert perf.performance.best_pair == (825.0, 1260.0)
+        assert perf.performance.best_average_ghs == 1659.0
+        assert "manual tuner restart" in perf.performance.hold_reason
+        stop_performance(perf)
+        print("phase 16 OK: lower average restored best without support, then held")
+
+        # Phase 17: the real New 81 C pattern cannot cycle after VR cools.
+        perf, perf_cfg, before = start_performance(
+            "perf-vr", (825, 1260),
+            {(825, 1260): 1659, (850, 1260): 1700, "default": 1659})
+        wait_for(lambda: any(p["frequency"] == 850
+                             for p in STATE["patches"][before[0]:]),
+                 "VR phase never probed 850 MHz")
+        STATE["vrTemp"] = 81
+        wait_for(lambda: perf.performance.hold and any(
+            p["frequency"] == 825 for p in STATE["patches"][before[0]:]),
+            "VR margin did not back off and latch")
+        patch_count = len(STATE["patches"])
+        STATE["vrTemp"] = 55
+        STATE["performance_model"] = {"default": 1900}
+        time.sleep(0.8)
+        assert len(STATE["patches"]) == patch_count, (
+            "cool VR reading released the protective latch")
+        assert perf.performance.hold
+        assert all(p["coreVoltage"] <= 1260
+                   for p in STATE["patches"][before[0]:])
+        stop_performance(perf)
+        print("phase 17 OK: New 81 C backoff stayed latched after VR cooled")
+
+        # Phase 18: Old 900/1190 with rejected shares gets no 1210 support.
+        perf, perf_cfg, before = start_performance(
+            "perf-old", (900, 1190), {"default": 1684}, expected=1836)
+        wait_for(lambda: len(perf.performance.window.samples) >= 1,
+                 "Old baseline never sampled")
+        STATE["sharesAccepted"] = 100
+        STATE["sharesRejected"] = 10
+        wait_for(lambda: perf.performance.hold,
+                 "Old rejected-share point did not latch")
+        time.sleep(0.3)
+        patches = STATE["patches"][before[0]:]
+        assert not patches, f"Old unstable point triggered PATCHes: {patches}"
+        assert perf.performance.unstable_pair == (900.0, 1190.0)
+        stop_performance(perf)
+        print("phase 18 OK: Old 900/1190 rejection caused no 1210 mV support")
+
+        # Phase 19: the new policy also sends nothing in --no-apply mode.
+        perf, perf_cfg, before = start_performance(
+            "perf-no-apply", (825, 1260), {"default": 1600}, no_apply=True)
+        wait_for(lambda: perf.performance.hold,
+                 "no-apply windowed rehearsal did not finish its scenario")
+        assert len(STATE["patches"]) == before[0]
+        assert STATE["restarts"] == before[1]
+        assert perf.no_apply
+        stop_performance(perf)
+        print("phase 19 OK: windowed --no-apply sent zero PATCH/restart")
     finally:
         for item in running_tuners:
             item.stop()

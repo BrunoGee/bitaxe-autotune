@@ -24,8 +24,9 @@ import sys
 import urllib.request
 
 from .config import (DEFAULT_COREWATCH, DEFAULT_EFFICIENCY, DEFAULT_GLOBAL,
-                     DEFAULT_HASHRATE_WATCHDOG, DEFAULT_LIMITS, DEFAULT_SAFE,
-                     DEFAULT_THERMAL, DEFAULT_TUNING, _deep_merge)
+                     DEFAULT_HASHRATE_WATCHDOG, DEFAULT_LIMITS,
+                     DEFAULT_PERFORMANCE, DEFAULT_SAFE, DEFAULT_THERMAL,
+                     DEFAULT_TUNING, _deep_merge)
 from .corewatcher import cores_for_model
 
 PROBE_PATH = "/api/system/info"
@@ -176,6 +177,7 @@ def build_entry(ip, info, answers):
     tuning = _deep_merge(DEFAULT_TUNING, {})
     thermal = _deep_merge(DEFAULT_THERMAL, {})
     efficiency = _deep_merge(DEFAULT_EFFICIENCY, {})
+    performance = _deep_merge(DEFAULT_PERFORMANCE, {})
     hashrate_watchdog = _deep_merge(DEFAULT_HASHRATE_WATCHDOG, {})
     corewatch = _deep_merge(DEFAULT_COREWATCH, {})
     safe = _deep_merge(DEFAULT_SAFE, {})
@@ -228,6 +230,7 @@ def build_entry(ip, info, answers):
         "start": start,
         "thermal": thermal,
         "efficiency": efficiency,
+        "performance": performance,
         "hashrate_watchdog": hashrate_watchdog,
         "limits": limits,
         "tuning": tuning,

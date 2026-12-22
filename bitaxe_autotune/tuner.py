@@ -1,8 +1,10 @@
 """Per-miner tuning thread.
 
 Four modes:
-  climb      - probe frequency steps by measured hashrate gain, restore the
-               best stable pair on no progress, back off on any safety limit.
+  climb      - default v1.6.4 policy compares complete smoothed-hashrate
+               windows by mean GH/s, restores the best measured pair after a
+               worse candidate and latches after protective/unstable events.
+               performance.policy="legacy" keeps the pre-1.6.4 algorithm.
   thermal    - regulate frequency around a target chip temperature.
   hold       - keep fixed settings, watchdogs only.
   efficiency - minimise measured J/TH with reversible frequency/voltage steps
@@ -32,6 +34,7 @@ from .efficiency import EfficiencyController, j_per_th
 from .envelope import pair_violation
 from .history import HistoryWriter
 from .logstream import LogStream
+from .performance import HashrateController, pick_hashrate_sample
 from .vcurve import VoltageCurve
 from .watchdogs import HashrateWatchdog
 
@@ -97,6 +100,18 @@ class MinerTuner(threading.Thread):
             miner_cfg.get("hashrate_watchdog"))
         self.history = HistoryWriter(global_cfg, miner_cfg["name"])
         self.efficiency = None
+        self.performance_cfg = miner_cfg.get("performance", {})
+        self.performance = None
+        if self.performance_cfg.get("policy", "windowed") == "windowed":
+            self.performance = HashrateController(
+                window_s=float(self.performance_cfg.get("window_s", 300)),
+                min_samples=int(self.performance_cfg.get("min_samples", 5)),
+                min_gain_ratio=float(
+                    self.performance_cfg.get("min_gain_ratio", 0.0)),
+                sample_interval_s=float(
+                    self.tuning.get("sample_interval_s", 15)),
+                require_smoothed=bool(
+                    self.performance_cfg.get("require_smoothed", True)))
         # (attempted pair, previous pair) after a failed efficiency PATCH.
         # It prevents a lost/uncertain PATCH from being mistaken for an
         # external adjustment on the next telemetry read.
@@ -250,6 +265,23 @@ class MinerTuner(threading.Thread):
         self._climb_hold = False
         self._climb_hold_reason = ""
 
+    def _performance_protect(self, reason):
+        """Latch the v1.6.4 policy without disabling any watchdog."""
+        if self.performance is not None:
+            if self.performance.hold:
+                # Keep the first cause visible; later watchdogs still act.
+                self.performance.invalidate_window(reason)
+            else:
+                self.performance.protect(reason)
+
+    def _performance_invalidate(self, reason):
+        if self.performance is not None:
+            self.performance.invalidate_window(reason)
+
+    def _performance_reset(self):
+        if self.performance is not None:
+            self.performance.reset_measurement()
+
     def _remember_best_climb(self, hashrate):
         """Remember the highest-hashrate settled, stable pair this run."""
         if not self.tuning.get("climb_progress_enabled", True):
@@ -262,9 +294,10 @@ class MinerTuner(threading.Thread):
 
     def _apply(self, reason, from_efficiency=False):
         """Apply current freq/volt targets (live, no reboot)."""
-        # Any non-climb adjustment invalidates a probe in flight. A successful
-        # frequency climb installs its new probe immediately after this call.
+        # Every adjustment invalidates partial legacy and windowed measurements.
+        # The controller records the new candidate/restore state after the PATCH.
         self._climb_probe = None
+        self._performance_invalidate("frequency/voltage adjustment")
         if self.efficiency is not None and not from_efficiency:
             # Safety actions, safe presets and legacy tuning invalidate the
             # current efficiency baseline and all of its measurement windows.
@@ -364,6 +397,7 @@ class MinerTuner(threading.Thread):
         if frequency is None and voltage is None:
             return False  # no pair to evaluate yet (for example at boot)
         if not _finite_number(frequency) or not _finite_number(voltage):
+            self._performance_invalidate("invalid actual frequency/voltage")
             self.alerter.alert(
                 self.cfg["name"], "sensor_fault",
                 f"invalid frequency/coreVoltage reading: {frequency!r}/"
@@ -405,6 +439,7 @@ class MinerTuner(threading.Thread):
         self._base_volt = self.volt
         self._last_climb = now
         self._climb_probe = None
+        self._performance_reset()
         if self.efficiency is not None:
             self._reset_efficiency()
         logger.info("%s: adopted external settings inside validated "
@@ -467,6 +502,7 @@ class MinerTuner(threading.Thread):
         self._base_volt = self.volt
         self._last_climb = now
         self._reset_efficiency()
+        self._performance_reset()
         logger.info("%s: adopted external settings for efficiency mode: "
                     "%.0f MHz / %.0f mV",
                     self.cfg["name"], self.freq, self.volt)
@@ -498,6 +534,8 @@ class MinerTuner(threading.Thread):
         """Restart the miner, unless rehearsing; share restart suppression."""
         if self.efficiency is not None:
             self._reset_efficiency()
+        # A protective restart is not a release condition for the v1.6.4 latch.
+        self._performance_protect("protective miner restart requested")
         if self.no_apply:
             logger.info("%s: [no-apply] would restart miner",
                         self.cfg["name"])
@@ -647,6 +685,9 @@ class MinerTuner(threading.Thread):
             self.watcher.reset()
 
     def _backoff_freq(self, reason):
+        # Any protective backoff latches the new policy before changing pair.
+        # The best historical pair is retained for status, never auto-restored.
+        self._performance_protect(f"protective backoff: {reason}")
         step = float(self.cw_cfg.get("backoff_freq_step",
                                      self.tuning["freq_step"]))
         new_freq = max(self._limit("min_frequency"), self.freq - step)
@@ -676,6 +717,8 @@ class MinerTuner(threading.Thread):
         watchdogs still run.
         """
         self._margin_hold = True
+        # Latch on detection, not only when the dwell later permits the PATCH.
+        self._performance_protect(reason)
         if self.efficiency is not None:
             # Do not combine samples from before and after a thermal/rail/
             # power margin, even when the actual backoff is still dwelling.
@@ -698,6 +741,7 @@ class MinerTuner(threading.Thread):
         # alert, instead of letting the frequency rise with no thermal
         # protection (a missing sensor used to read as 0 °C = "all fine")
         if not _finite_number(temp) or temp <= 0:
+            self._performance_invalidate("invalid chip temperature reading")
             self.alerter.alert(self.cfg["name"], "sensor_fault",
                                f"invalid chip temperature reading: {temp!r}; "
                                "tuning frozen until the sensor reads again",
@@ -713,6 +757,12 @@ class MinerTuner(threading.Thread):
             self.alerter.alert(self.cfg["name"], "sensor_fault",
                                f"invalid reading(s): {', '.join(missing)}; "
                                "related watchdog(s) inactive", level="WARN")
+            if self.performance is not None:
+                # Do not certify a window while a safety input is invalid.
+                # The historical return value remains unchanged for compatibility;
+                # _performance_tuning independently refuses the measurement.
+                self._performance_invalidate(
+                    "invalid safety telemetry: " + ", ".join(missing))
         temp = float(temp)
         vr_temp = float(vr_temp) if _finite_number(vr_temp) else 0.0
         power = float(power) if _finite_number(power) else 0.0
@@ -864,6 +914,16 @@ class MinerTuner(threading.Thread):
             info, time.monotonic(), info.get("expectedHashrate"))
         if decision is None:
             return False
+        if self.performance is not None:
+            if decision.get("confirmed"):
+                self._performance_protect(
+                    f"confirmed hashrate/domain fault: {decision['code']}: "
+                    f"{decision['message']}")
+            else:
+                # Candidate, pause, near-zero and cooldown samples cannot be
+                # part of a certified window; only confirmed faults latch.
+                self._performance_invalidate(
+                    f"hashrate watchdog: {decision['code']}")
         if not decision["alert"]:
             logger.debug("%s: hashrate watchdog: %s",
                          self.cfg["name"], decision["message"])
@@ -950,6 +1010,11 @@ class MinerTuner(threading.Thread):
         if rate <= threshold:
             return False
         self._rejects_unstable = True
+        if (self.performance is not None
+                and self.cfg["mode"] not in ("climb", "thermal")):
+            self._performance_protect(
+                f"high share-rejection rate at {self.freq:.0f} MHz / "
+                f"{self.volt:.0f} mV")
         self.alerter.alert(
             self.cfg["name"], "reject_rate",
             f"{rate:.1f}% of shares rejected in the last interval "
@@ -1305,9 +1370,130 @@ class MinerTuner(threading.Thread):
                                       else float(hashrate)),
                 }
 
+    def _performance_tuning(self, info):
+        """Run the v1.6.4 comparable-window, mean-hashrate policy.
+
+        There is deliberately no voltage-support branch here. Candidates use
+        the current voltage or a voltage already proven by the learned curve.
+        """
+        if self.performance is None:
+            self._climb(info)
+            return
+        if (self.cfg["mode"] not in ("climb", "thermal")
+                or self._margin_hold or self._post_restart_hold
+                or self.performance.hold):
+            return
+        missing_safety = [key for key in ("temp", "vrTemp", "power", "voltage")
+                          if not _finite_number(info.get(key))]
+        if missing_safety:
+            self._performance_invalidate(
+                "invalid safety telemetry: " + ", ".join(missing_safety))
+            return
+        now = time.monotonic()
+        settle_s = float(self.tuning.get("settle_s", 90))
+        if now - self._last_climb < settle_s:
+            self._performance_invalidate("waiting for pair to settle")
+            return
+        pair = (float(self.freq), float(self.volt))
+        pair_applied = self.no_apply
+        if not pair_applied:
+            reported_freq = info.get("frequency")
+            reported_volt = info.get("coreVoltage")
+            pair_applied = (
+                _finite_number(reported_freq)
+                and _finite_number(reported_volt)
+                and abs(float(reported_freq) - pair[0]) <= 0.5
+                and abs(float(reported_volt) - pair[1]) <= 0.5)
+        if not pair_applied:
+            self._performance_invalidate(
+                "actual frequency/voltage do not match target")
+            self.alerter.alert(
+                self.cfg["name"], "performance_pair_mismatch",
+                f"AxeOS reports {info.get('frequency')!r} MHz / "
+                f"{info.get('coreVoltage')!r} mV instead of target "
+                f"{pair[0]:.0f} / {pair[1]:.0f}; measurement window "
+                "invalidated and automatic tuning paused",
+                level="WARN")
+            return
+        hashrate, source = pick_hashrate_sample(
+            info, require_smoothed=self.performance.require_smoothed)
+        expected = self._expected_hashrate(info)
+        allow_probe = False
+        probe_pair = None
+        climb_delay = float(self.tuning.get("climb_interval_s", 300))
+        if (now - self._last_climb >= climb_delay
+                and self.freq < self._limit("max_frequency")):
+            allow_probe = True
+            if self.cfg["mode"] == "thermal":
+                temp = info.get("temp")
+                allow_probe = (
+                    _finite_number(temp) and float(temp) <=
+                    float(self.thermal["target_temp"])
+                    - float(self.thermal["hysteresis_c"]))
+            if allow_probe:
+                new_freq = min(
+                    self.freq + int(self.tuning["freq_step"]),
+                    self._limit("max_frequency"))
+                new_volt = self.volt
+                if self.curve is not None:
+                    # Only a curve-proven voltage may accompany a frequency
+                    # probe. No speculative support bump is permitted.
+                    target = self.curve.volt_for(new_freq)
+                    if target is not None and target > new_volt:
+                        new_volt = min(
+                            float(target), self._limit("max_core_voltage"))
+                probe_pair = (float(new_freq), float(new_volt))
+        decision = self.performance.update(
+            now, pair, hashrate, source,
+            expected_hashrate=expected,
+            pair_applied=True,
+            rejects_unstable=self._rejects_unstable,
+            allow_probe=allow_probe,
+            probe_pair=probe_pair)
+        if decision.message:
+            logger.info("%s: %s", self.cfg["name"], decision.message)
+        for event in decision.events:
+            self.alerter.alert(self.cfg["name"], event.code, event.message,
+                               data=event.data, level=event.level)
+        if decision.unstable_pair is not None and self.curve is not None:
+            self.curve.mark_unstable(*decision.unstable_pair)
+        if decision.confirm_pair is not None and self.curve is not None:
+            self.curve.confirm(*decision.confirm_pair)
+        if decision.apply is None:
+            return
+        previous_pair = pair
+        requested_pair = (float(decision.apply[0]), float(decision.apply[1]))
+        self.freq, self.volt = requested_pair
+        applied = self._apply(decision.reason)
+        if applied:
+            self.performance.note_apply(
+                requested_pair, decision.action, True)
+            if decision.action == "candidate":
+                self._ceiling_backoffs = 0
+            return
+        self.freq, self.volt = previous_pair
+        self.performance.note_apply(
+            requested_pair, decision.action, False)
+        self.alerter.alert(
+            self.cfg["name"], "performance_apply_failed",
+            f"could not apply {requested_pair[0]:.0f} MHz / "
+            f"{requested_pair[1]:.0f} mV during {decision.action}; "
+            "automatic tuning held", level="ERROR")
+
+    def _tuning_step(self, info):
+        """Dispatch to the explicit legacy or default windowed policy."""
+        if self.cfg["mode"] == "efficiency":
+            self._efficiency(info)
+        elif self.performance is not None and self.cfg["mode"] in (
+                "climb", "thermal"):
+            self._performance_tuning(info)
+        else:
+            self._climb(info)
+
     def _efficiency(self, info):
         """Run one efficiency controller step after all watchdogs passed."""
-        if self._margin_hold or self.efficiency is None:
+        if (self._margin_hold or self.efficiency is None
+                or (self.performance is not None and self.performance.hold)):
             return
         now = time.monotonic()
         decision = self.efficiency.update(
@@ -1421,6 +1607,8 @@ class MinerTuner(threading.Thread):
             },
             "efficiency": (None if self.efficiency is None
                            else self.efficiency.status()),
+            "performance": (None if self.performance is None
+                            else self.performance.status()),
             "hashrate_watchdog": self.hashrate_watchdog.status(),
             "vcurve": (None if self.curve is None
                        else self.curve.summary()),
@@ -1511,6 +1699,7 @@ class MinerTuner(threading.Thread):
                 if self.efficiency is not None:
                     # Never average samples across an API outage.
                     self._reset_efficiency()
+                self._performance_reset()
                 if self._unreachable_since is None:
                     self._unreachable_since = now
                 # every 10 consecutive failures (the alerter throttles the
@@ -1535,6 +1724,9 @@ class MinerTuner(threading.Thread):
                         # window before considering another candidate.
                         self._last_climb = time.monotonic()
                         self._reset_efficiency()
+                    if self.performance is not None:
+                        self._last_climb = time.monotonic()
+                        self._performance_reset()
                 self._unreachable_since = None
                 self._last_safe_attempt = None
                 self._safe_mode_active = False
@@ -1584,10 +1776,7 @@ class MinerTuner(threading.Thread):
                     acted = self._protective_checks(info)
                 if (not acted and not post_restart_blocked
                         and not efficiency_blocked):
-                    if self.cfg["mode"] == "efficiency":
-                        self._efficiency(info)
-                    else:
-                        self._climb(info)
+                    self._tuning_step(info)
                 elif acted and self.efficiency is not None:
                     # Any watchdog action, including a sensor freeze or a
                     # failed backoff/restart, invalidates the current search.
