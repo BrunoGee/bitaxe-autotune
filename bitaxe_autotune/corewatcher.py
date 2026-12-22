@@ -66,7 +66,10 @@ class CoreWatcher:
         self.min_results = min_results
         self.min_silent_run = min_silent_run
         self._events = deque()  # (timestamp, asic_id, core_id)
-        self._last_degraded = set()
+        # ASICs that were degraded and are still awaiting a conclusive clean
+        # window.  An inconclusive or missing-traffic window must not erase
+        # this evidence, otherwise a later real recovery is never reported.
+        self._pending_degraded = set()
 
     def add(self, core_id, timestamp=None, asic_id=0):
         """Record one asic_result hit for `core_id` on `asic_id`.
@@ -86,7 +89,7 @@ class CoreWatcher:
     def reset(self):
         """Clear the window (used right after a corrective action)."""
         self._events.clear()
-        self._last_degraded = set()
+        self._pending_degraded = set()
 
     def _longest_silent_run(self, counts):
         best_run, best_start, run, run_start = 0, -1, 0, -1
@@ -164,16 +167,20 @@ class CoreWatcher:
                     -health.active_cores, -health.asic_id)
 
         selected = max(candidates, key=rank)
+        previous_pending = set(self._pending_degraded)
         current_degraded = {health.asic_id for health in candidates
                             if health.degraded}
-        recovered = self._last_degraded - current_degraded
-        # Disappearing traffic is not proof of recovery. In particular, an
-        # expired or low-traffic window must not reset the backoff budget and
-        # emit "all cores active again" while the selected ASIC is
-        # inconclusive. Recovery requires a conclusive clean result on the
-        # ASIC that was previously degraded.
+        clean_conclusive = {health.asic_id for health in candidates
+                            if health.ok and health.conclusive}
+        # Only a conclusive clean window clears a pending degradation.
+        # Inconclusive windows and disappeared traffic keep it pending.
+        self._pending_degraded.difference_update(clean_conclusive)
+        self._pending_degraded.update(current_degraded)
+        # "All cores active again" is only truthful once every previously
+        # degraded ASIC has produced a conclusive clean window. A clean ASIC
+        # must not mask another ASIC that is merely inconclusive or absent.
         selected.recovered = bool(
-            recovered and not current_degraded and selected.ok
-            and selected.conclusive and selected.asic_id in recovered)
-        self._last_degraded = current_degraded
+            selected.ok and selected.conclusive
+            and selected.asic_id in previous_pending
+            and not self._pending_degraded)
         return selected

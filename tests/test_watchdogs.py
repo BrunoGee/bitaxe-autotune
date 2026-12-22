@@ -223,10 +223,11 @@ class TestWatchdogConfig(unittest.TestCase):
 
 class TestTunerWatchdogIntegration(unittest.TestCase):
 
-    def make_tuner(self, mode="hold", watchdog=None, no_apply=False):
+    def make_tuner(self, mode="hold", watchdog=None, no_apply=False,
+                   corewatch=None):
         miner = {
             "name": "t1", "ip": "10.0.0.1", "mode": mode,
-            "corewatch": {"enabled": False},
+            "corewatch": corewatch or {"enabled": False},
             "hashrate_watchdog": watchdog or config(confirm_checks=1),
         }
         global_cfg = {
@@ -357,6 +358,87 @@ class TestTunerWatchdogIntegration(unittest.TestCase):
         self.assertEqual(tuner.api.restart.call_count, 1)
         tuner._check_hashrate_watchdog(sample)
         self.assertEqual(tuner.api.restart.call_count, 2)
+
+
+class TestProtectiveCheckOrder(unittest.TestCase):
+    """A hashrate suspicion must never starve a targeted backoff.
+
+    Silent cores and overheating are frequent CAUSES of a low hashrate, so
+    the cheap corrective action has to run before the low-hashrate watchdog
+    merely pauses tuning. Regression for the previous order, where a
+    candidate decision returned True and skipped the core and thermal
+    backoffs for as long as the hashrate stayed suspect.
+    """
+
+    def make_tuner(self, mode="hold", corewatch=None, thermal=None,
+                   watchdog=None):
+        miner = {
+            "name": "t1", "ip": "10.0.0.1", "mode": mode,
+            "corewatch": corewatch or {"enabled": False},
+            "hashrate_watchdog": watchdog or config(confirm_checks=5),
+        }
+        if thermal:
+            miner["thermal"] = thermal
+        raw = {
+            "status_dir": tempfile.mkdtemp(),
+            "snapshot_dir": tempfile.mkdtemp(),
+            "curve_dir": tempfile.mkdtemp(),
+            "history_dir": tempfile.mkdtemp(),
+            "miners": [miner],
+        }
+        with tempfile.NamedTemporaryFile("w", suffix=".json",
+                                         delete=False) as fh:
+            json.dump(raw, fh)
+            path = fh.name
+        try:
+            cfg = load_config(path)
+        finally:
+            os.unlink(path)
+        tuner = MinerTuner(cfg["miners"][0], cfg["global"],
+                           Alerter(cfg["global"]["status_dir"]))
+        tuner.api = mock.Mock()
+        tuner.api.restart.return_value = True
+        return tuner
+
+    def test_core_backoff_beats_low_hashrate_suspicion(self):
+        tuner = self.make_tuner(corewatch={
+            "enabled": True, "num_cores": 8, "window_s": 60.0,
+            "min_results": 8, "min_silent_run": 3})
+        tuner.freq = 600
+        for _ in range(2):
+            for core in range(5):  # cores 5..7 never report
+                tuner.watcher.add(core, asic_id=0)
+        self.assertTrue(tuner.watcher.health().degraded)
+        sample = info(hash_1m=700, hash_10m=700, expected=1000)
+        self.assertTrue(tuner._protective_checks(sample))
+        self.assertLess(tuner.freq, 600)  # the targeted backoff did run
+        tuner.api.restart.assert_not_called()
+
+    def test_thermal_backoff_beats_low_hashrate_suspicion(self):
+        tuner = self.make_tuner(
+            mode="thermal",
+            thermal={"target_temp": 60, "hysteresis_c": 2})
+        tuner.freq = 600
+        tuner._last_climb = 0.0  # bypass the settle dwell
+        sample = info(hash_1m=700, hash_10m=700, expected=1000)
+        sample["temp"] = 66
+        self.assertTrue(tuner._protective_checks(sample))
+        self.assertLess(tuner.freq, 600)
+        tuner.api.restart.assert_not_called()
+
+    def test_hashrate_watchdog_still_runs_last_and_restarts(self):
+        tuner = self.make_tuner(watchdog=config(confirm_checks=1))
+        sample = info(hash_1m=700, hash_10m=700, expected=1000)
+        self.assertTrue(tuner._protective_checks(sample))
+        tuner.api.restart.assert_called_once_with()
+
+    def test_candidate_still_pauses_tuning_without_other_fault(self):
+        tuner = self.make_tuner()
+        sample = info(hash_1m=700, hash_10m=700, expected=1000)
+        self.assertTrue(tuner._protective_checks(sample))
+        tuner.api.restart.assert_not_called()
+        self.assertEqual(tuner.hashrate_watchdog.status()["low_hashrate_checks"],
+                         1)
 
 
 if __name__ == "__main__":

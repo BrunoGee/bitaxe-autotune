@@ -532,6 +532,12 @@ restart: unlike tuning/efficiency, these protective checks never substitute
 the configurable `gh_per_mhz` model, so a calibration error cannot reboot a
 healthy miner. Without that field, their state is `expected_unavailable`.
 
+Each cycle runs the protective checks in a fixed order: safety, hang,
+thermal-mode band, silent cores, then the low-hashrate/domain watchdog. The
+targeted backoffs therefore still run while the hashrate is merely suspect
+(silent cores and heat are frequent causes of a low hashrate), and the
+watchdog pauses tuning on the same sample instead of masking a cheaper fix.
+
 - A sample below `low_ratio` (default 80% of expected) pauses tuning
   immediately, but does not restart on its own. `confirm_checks` consecutive
   low samples (default 5) are required before `low_hashrate_restart`.
@@ -655,7 +661,7 @@ result exists or any observed ASIC is inconclusive.
 ## Tests
 
 ```bash
-python3 -m unittest discover -s tests -v     # 260 unit tests
+python3 -m unittest discover -s tests -v     # 266 unit tests
 python3 tools/sim_e2e.py                    # 14 end-to-end phases
 ```
 
@@ -693,6 +699,23 @@ a synthetic J/TH reject/restore/accept run, secret-free history, the real
 both `hold` and `efficiency` modes.
 
 ## Changelog
+
+### 1.6.1
+- **CoreWatcher recovery evidence preserved across a quiet window**: a
+  degraded ASIC is now kept pending until it produces a conclusive clean
+  window. An expired, low-traffic or missing-traffic interval no longer
+  erases the incident, so a later real recovery is still reported and the
+  silent-core backoff budget can be reset. A clean ASIC cannot mask another
+  ASIC that remains pending, inconclusive or absent
+- **Protective checks no longer starved by a hashrate suspicion**: a
+  silent-core or thermal-mode backoff is evaluated **before** the
+  low-hashrate watchdog. The suspicion used to return early and skip both,
+  so the cheap targeted fix was blocked for as long as the hashrate stayed
+  low, even though silent cores or heat are often its cause. The hashrate
+  watchdog still runs on the same sample, still pauses tuning and still
+  restarts on confirmed faults; only the ordering changed
+- **Validation**: 266 unit tests and 14 offline end-to-end phases; the
+  example configuration and dry-run remain unchanged
 
 ### 1.6.0
 - **Real ESP-Miner core-log format fixed**: `Core: X/Y` means
@@ -900,6 +923,21 @@ both `hold` and `efficiency` modes.
 ### 1.1.0
 - Initial public release: multi-miner daemon, climb/thermal/hold modes,
   silent-core detection over the WebSocket log stream
+
+## Known limitations
+
+- Every automated result in this repository comes from offline unit tests and
+  the simulated end-to-end harness. The real WebSocket line format, the
+  firmware `expectedHashrate`, `hashrateMonitor` domains and the restart
+  behaviour still have to be confirmed on a real BM1370 before running in
+  active mode. Use `--dry-run` or `--no-apply` first.
+- A degraded ASIC that disappears completely from a CoreWatcher window stays
+  **pending**: the incident is never silently closed and no false "all cores
+  active again" is announced, but its recovery cannot be reported either. This
+  only matters on multi-ASIC cards; a BM1370 Gamma is single-ASIC.
+- Core IDs are read from the ESP-Miner log stream. If the log level or format
+  changes in a future firmware, core detection becomes inconclusive (it fails
+  safe by pausing) until the parser is updated.
 
 ## Credits & license
 

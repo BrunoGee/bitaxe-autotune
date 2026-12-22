@@ -667,6 +667,24 @@ class MinerTuner(threading.Thread):
             return True
         return False
 
+    def _protective_checks(self, info):
+        """Run the protective checks in priority order.
+
+        A silent core block or an overheating chip is often the CAUSE of a
+        low hashrate, so the targeted backoff (cheap, no reboot) must be
+        tried before the hashrate watchdog, whose sample-level suspicion
+        merely pauses tuning. Evaluating the hashrate watchdog last also
+        keeps its consecutive counters fed by the sample already collected
+        this cycle instead of a later, fresher one.
+
+        Returns True when an action was taken or tuning must be paused.
+        """
+        if self._check_thermal(info):
+            return True
+        if self._check_cores():
+            return True
+        return self._check_hashrate_watchdog(info)
+
     def _check_hashrate_watchdog(self, info):
         """Block tuning on suspect hashrate; restart only confirmed faults."""
         # A protective restart requires the firmware's own expectation.
@@ -1253,11 +1271,7 @@ class MinerTuner(threading.Thread):
                 # share-rejection watchdog: pure signal, feeds _climb
                 self._check_rejects(info)
                 if not acted:
-                    acted = self._check_hashrate_watchdog(info)
-                if not acted:
-                    acted = self._check_thermal(info)
-                if not acted:
-                    acted = self._check_cores()
+                    acted = self._protective_checks(info)
                 if not acted and not efficiency_blocked:
                     if self.cfg["mode"] == "efficiency":
                         self._efficiency(info)

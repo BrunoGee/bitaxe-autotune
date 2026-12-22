@@ -139,6 +139,43 @@ class TestCoreWatcher(unittest.TestCase):
         self.assertTrue(healed.conclusive)
         self.assertTrue(healed.recovered)
 
+    def test_inconclusive_gap_keeps_recovery_pending(self):
+        w = CoreWatcher(num_cores=8, window_s=10.0, min_results=8,
+                        min_silent_run=3)
+        feed(w, [core for _ in range(2) for core in range(5)], ts=1000.0)
+        self.assertTrue(w.health(now=1001.0).degraded)
+        # The old events expire: no traffic is not proof of recovery.
+        gap = w.health(now=1200.0)
+        self.assertFalse(gap.conclusive)
+        self.assertFalse(gap.recovered)
+        # A later conclusive clean window must still report the recovery.
+        feed(w, [core for _ in range(2) for core in range(8)], ts=1210.0)
+        healed = w.health(now=1211.0)
+        self.assertTrue(healed.ok)
+        self.assertTrue(healed.conclusive)
+        self.assertTrue(healed.recovered)
+
+    def test_clean_asic_does_not_mask_pending_degraded_asic(self):
+        w = CoreWatcher(num_cores=8, window_s=10.0, min_results=8,
+                        min_silent_run=3)
+        feed(w, [core for _ in range(2) for core in range(5)],
+             ts=1000.0)
+        self.assertTrue(w.health(now=1001.0).degraded)
+        # ASIC 0 disappears; ASIC 1 is healthy and conclusive. That is not
+        # an all-clear for the card.
+        w.add(1, timestamp=1012.0, asic_id=1)
+        for core in range(8):
+            w.add(core, timestamp=1012.0, asic_id=1)
+        partial = w.health(now=1013.0)
+        self.assertFalse(partial.degraded)
+        self.assertTrue(partial.conclusive)
+        self.assertFalse(partial.recovered)
+        # Only a conclusive clean window from ASIC 0 closes the incident.
+        for core in range(8):
+            w.add(core, timestamp=1014.0, asic_id=0)
+        healed = w.health(now=1015.0)
+        self.assertTrue(healed.recovered)
+
     def test_window_expiry_prunes_old_events(self):
         w = CoreWatcher(num_cores=128, window_s=10.0, min_results=150,
                         min_silent_run=16)
