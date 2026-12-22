@@ -9,7 +9,7 @@ look at the web UI can miss: **silent cores**, **silent hash domains** and
 
 Inspired by [BitaxePID](https://github.com/kha1n3vol3/BitaxePID) (MIT) and
 [Bitaxe-Hashrate-Benchmark](https://github.com/mrv777/Bitaxe-Hashrate-Benchmark)
-by mrv777. No 15 W cap. Limits are configurable; v1.6.4 defaults to a
+by mrv777. No 15 W cap. Limits are configurable; v1.7.0 defaults to a
 generic BM1370 research envelope of **900 MHz / 1300 mV / 85 °C VR**.
 Each miner can narrow it; higher per-miner maxima are clamped with a
 warning. Raising the global envelope is deliberate.
@@ -38,12 +38,18 @@ cooldown to avoid reboot loops.
   core voltage changes apply at runtime, mining is never interrupted
 - **Four tuning modes**: `climb`, `thermal`, `hold`, `efficiency`
   (see [Tuning modes](#tuning-modes))
-- **Windowed mean-hashrate probes (v1.6.4 default)**: every pair must hold
+- **Windowed mean-hashrate probes**: every pair must hold
   for a complete smoothed-hashrate window. Comparable windows are ranked by
   mean GH/s, so a variable but higher average can win. A worse candidate
-  restores the best measured pair and latches; protective/unstable events
-  latch without automatic recovery. No voltage-support branch exists in this
-  policy. `performance.policy: "legacy"` explicitly retains the old algorithm
+  restores the best measured pair and holds. No voltage-support branch exists
+  in this policy. `performance.policy: "legacy"` explicitly retains the old
+  algorithm
+- **Bounded autonomous recovery (v1.7.0)**: with an explicit per-miner safe
+  pair, an incident returns to that pair, requires continuous valid telemetry
+  for 30 minutes, then resumes from a fresh baseline. Three incidents in one
+  hour, an alert at the safe pair itself, or persistent instability requires
+  human intervention instead of a retry loop. Without a safe pair, the v1.6.4
+  manual latch is preserved
 - **Protective restart recovery**: restore the configured start pair,
   then wait for a fresh settle and healthy samples before tuning again
 - **Watchdogs** (always on, in every mode): chip/VR temperature ceilings,
@@ -85,6 +91,24 @@ cooldown to avoid reboot loops.
 - Pure Python stdlib core; single optional dependency
   (`websocket-client`) for core watching
 
+## Everyday use
+
+After the one-time installation below, normal use does not require any core
+test or manual tuning command:
+
+```bash
+cd /opt/bitaxe-autotune
+./status.sh    # short French status: OK, recovery or intervention needed
+./start.sh     # start the installed systemd service
+./stop.sh      # stop it; current Bitaxe settings are left unchanged
+```
+
+`start.sh` refuses to launch a second daemon if a manual tuner is already
+running. `status.sh` only reads the last status files; it does not contact or
+change the miners. The optional `--core-test IP` command is a diagnostic for
+a specific suspicion, not a routine step and not proof that an overclocked
+pair is stable.
+
 ## Install (Ubuntu server)
 
 One-shot install from the public repository. Requires Python 3.9+, `git`, and
@@ -116,10 +140,6 @@ sudo -u bitaxe HOME=/opt/bitaxe-autotune venv/bin/python -m bitaxe_autotune.main
 #    (logs every decision, changes nothing; Ctrl+C when satisfied)
 sudo -u bitaxe HOME=/opt/bitaxe-autotune venv/bin/python -m bitaxe_autotune.main -c config.json --no-apply
 
-# one-shot per-core health test on any miner of the LAN, no config needed
-#    (exit 0 = healthy, 1 = suspicious block, 2 = insufficient usable results)
-sudo -u bitaxe HOME=/opt/bitaxe-autotune venv/bin/python -m bitaxe_autotune.main --core-test 192.168.1.21 --test-duration 300
-
 # 7. install + start the systemd service (the unit already points to /opt/bitaxe-autotune)
 sudo cp systemd/bitaxe-autotune.service /etc/systemd/system/
 sudo systemctl daemon-reload
@@ -145,13 +165,15 @@ set `miners[].password` then).
 The fastest way to a working `config.json`: the wizard scans your network
 for Bitaxes, lets you pick which ones to monitor, asks the few settings
 that matter (mode, target temperature, optional target hashrate, power
-cap, optional J/TH ceiling, and an optional per-miner safe preset), then
-writes `config.json` and
-automatically runs the daemon's offline `--dry-run` check in the same process.
+cap, optional J/TH ceiling, and a per-miner safe preset), then writes
+`config.json` and automatically runs the daemon's offline `--dry-run` check in
+the same process. When a safe pair is configured, the wizard also asks whether
+automatic recovery should resume after 30 minutes of continuous stability.
 The check prints the config summary and returns a non-zero status on failure;
 it does not contact miners or start tuner threads. After any manual edit,
 rerun `python -m bitaxe_autotune.main -c config.json --dry-run`.
-The non-interactive `--yes` mode leaves the safe preset disabled:
+The non-interactive `--yes` mode leaves the safe preset and autonomous
+recovery disabled because it cannot know which pair is safe on each card:
 
 ```bash
 python -m bitaxe_autotune.wizard                 # scan the local /24
@@ -199,14 +221,16 @@ crossing any safety limit.
 4. `performance.min_gain_ratio` defaults to `0.0`: any strictly higher
    comparable mean is accepted. A positive value can optionally filter noise.
 5. A worse candidate restores the best measured pair, requires a fresh full
-   window at that pair, then latches. A protective backoff, confirmed
-   hashrate/domain fault, silent cores or rejected-share instability latches
+   window at that pair, then holds. A protective backoff, confirmed
+   hashrate/domain fault, silent cores or rejected-share instability holds
    immediately and never automatically restores the pair that raised the alert.
-6. A VR reading below 80 °C does **not** release the latch. After inspection,
-   a deliberate tuner process restart is required. Watchdogs stay active while
-   latched and may still back off or restart the miner. The best pair is kept
-   in memory for status/restore within that process; a deliberate restart
-   starts a fresh baseline instead of blindly restoring an old optimum.
+6. With v1.7.0 autonomy and an explicit safe pair, the tuner returns to that
+   safe pair and requires `autonomy.recovery_s` of continuous valid telemetry
+   before resuming from a fresh baseline. A cool VR reading alone is not
+   enough. Three incidents inside `autonomy.incident_window_s`, any new alert
+   at the safe pair, or persistent instability switches to **intervention
+   required** instead of retrying forever. Without a safe pair, the v1.6.4
+   manual-restart latch remains. Watchdogs stay active in every state.
 
 **Legacy compatibility**: `"performance": {"policy": "legacy"}` retains the
 pre-1.6.4 single-sample probe and its outside-probe voltage-support path.
@@ -230,6 +254,14 @@ does not claim a global maximum.
     "min_gain_ratio": 0.0,
     "require_smoothed": true
   },
+  "safe": {"frequency": 525, "coreVoltage": 1150},
+  "autonomy": {
+    "enabled": true,
+    "recovery_s": 1800,
+    "max_incidents": 3,
+    "incident_window_s": 3600,
+    "retry_s": 60
+  },
   "tuning": {
     "freq_step": 25,
     "gh_per_mhz": 2.06,
@@ -242,7 +274,9 @@ does not claim a global maximum.
 ```
 
 With the defaults, allow at least the 90 s settle plus the 300 s measurement
-window before judging a pair. Shorter windows are faster but noisier.
+window before judging a pair. Shorter windows are faster but noisier. The
+525/1150 safe pair above is only an example: validate the safe pair separately
+on each card and never copy an overclocked optimum from another Bitaxe.
 
 **Typical log output**:
 
@@ -390,7 +424,7 @@ sample count and last decision. Alert codes include `efficiency_baseline`,
 | Adjusts frequency | up and down | up and down | never (watchdogs only) | bounded search |
 | Adjusts voltage | current/curve-proven only (windowed); support in legacy | same as `climb` | never | bounded search |
 | Optimises | mean hashrate | temperature | nothing (fixed) | J/TH |
-| Climbs back after a watchdog backoff | no with windowed policy; manual restart | no with windowed policy | no | protective latch; otherwise resets search |
+| Climbs back after a watchdog backoff | only after bounded safe-pair recovery, otherwise manual | same as `climb` | no | protective latch; otherwise resets search |
 | Typical use | max average hashrate | stable temperature | locked pair, protection only | min energy per TH |
 
 In every mode, the watchdogs (chip/VR temperature, power, 5V rail, frozen
@@ -418,6 +452,10 @@ See `config.example.json`. Key points:
 | `performance.min_samples` | minimum samples in each performance window (default 5, minimum 2) |
 | `performance.min_gain_ratio` | required relative mean-GH/s gain; `0.0` accepts any strictly higher comparable mean (default `0.0`) |
 | `performance.require_smoothed` | require `hashRate_1m`/`hashRate_10m`; instantaneous `hashRate` is not accepted when true (default `true`) |
+| `autonomy.enabled` | allow bounded recovery using the explicit per-miner `safe` pair; requires `performance.policy: "windowed"` (default: on only when a safe pair exists) |
+| `autonomy.recovery_s` | continuous valid, stable telemetry required at the safe pair before resume (default 1800 s) |
+| `autonomy.max_incidents` / `incident_window_s` | incident count that requires intervention inside the sliding window (defaults 3 / 3600 s) |
+| `autonomy.retry_s` | delay between failed safe-pair PATCH attempts; alerts never trigger a retry loop (default 60 s) |
 | `efficiency.window_s` | measurement window per baseline/candidate/restore (default 300 s) |
 | `efficiency.min_samples` | minimum samples in that window (default 3) |
 | `efficiency.min_improvement_ratio` | required relative J/TH improvement (default 0.02, meaning 2%) |
@@ -457,6 +495,25 @@ See `config.example.json`. Key points:
 | `corewatch.max_backoffs` | backoffs before alerting and holding (default 3) |
 | `corewatch.core_restart_cooldown_s` | minimum delay between two silent-core restarts (default 1800 s) |
 | `alert.webhook_url` | optional POST target (JSON payload) for alerts |
+
+### Autonomous recovery (v1.7.0)
+
+Autonomy never chooses a frequency or voltage. It can only apply the `safe`
+pair explicitly configured and validated for that miner. On a new protective
+hold it returns to that pair, then requires all of the following on every
+sample for `recovery_s`: the reported pair still matches `safe`, temperature,
+VR, power and rail telemetry are finite, smoothed hashrate is positive, and no
+watchdog action, rejected-share instability, adjustment or API outage occurs.
+Any interruption restarts the stable period.
+
+After the stable period, the old best pair and partial windows are forgotten;
+the tuner resumes from a fresh baseline. The third incident inside the sliding
+window, an alert while already at the safe pair, repeated failure to apply the
+safe pair, or continuous instability for `recovery_s` enters `intervention`.
+This state does not keep patching or restarting automatically. Inspect the
+miner before deliberately restarting the tuner. Configurations without a safe
+pair keep the v1.6.4 manual latch, and `autonomy.enabled: true` is rejected
+with the legacy performance policy.
 
 ### Automatic clamping of outer maxima (v1.6.3)
 
@@ -687,18 +744,19 @@ Where to read them:
   config root; rotated automatically (5 MB × 3 backups)
 - **Under systemd** (stderr is captured by journald):
   `journalctl -u bitaxe-autotune -f`
-- **Live state per miner**: `status/<miner>.json` or
-  `python -m bitaxe_autotune.main --status`
+- **Live state per miner**: `./status.sh` for a short French summary,
+  `python -m bitaxe_autotune.main --status-json` for full JSON, or the raw
+  `status/<miner>.json` files
 
 ## Status & alerts
 
 - `status/<miner>.json`: live snapshot (targets, measured hashrate/temps,
-  instantaneous J/TH, efficiency search state, core health, backoff count),
-  also shown by `--status`. v1.6.2 adds `effective_limits` and
-  `climb_progress` (legacy probe, best pair, hold reason and post-restart
-  recovery state). v1.6.4 adds `performance`: policy, current window sample
-  count/mean/source, last complete window, best pair and mean, candidate,
-  unstable pair, protective hold and its manual-restart reason.
+  instantaneous J/TH, efficiency search state, core health, backoff count).
+  `--status` renders a short French summary; `--status-json` retains the full
+  JSON. v1.6.2 adds `effective_limits` and `climb_progress`. v1.6.4 adds
+  `performance` windows, best pair and protective hold. v1.7.0 adds
+  `autonomy`: `normal`, `recovery`, `intervention` or `disabled`, incident
+  count, safe-pair state and approximate recovery time remaining.
 - `snapshots/<miner>.json`: last-known-good settings.
 - Alerts (throttled per event type): unreachable API (the status file then
   shows `"state": "unreachable"` instead of stale values), overtemp,
@@ -713,8 +771,10 @@ Where to read them:
   and PATCH-failure events. Windowed performance adds `performance_baseline`,
   `performance_accept`, `performance_reject`, `performance_unstable`,
   `performance_incomparable`, `performance_restored_hold`,
-  `performance_pair_mismatch` and `performance_apply_failed`. Status and
-  snapshot files are written atomically.
+  `performance_pair_mismatch` and `performance_apply_failed`. Autonomous
+  recovery adds `autonomy_safe`, `autonomy_safe_failed`, `autonomy_resumed`
+  and `autonomy_intervention`. Status and snapshot files are written
+  atomically.
 
 ### Webhook formats (Discord, Telegram, generic)
 
@@ -752,11 +812,21 @@ on another. Low-traffic captures stay inconclusive. Exit codes are 0 when
 all observed ASICs are OK, 1 for a degraded ASIC, and 2 when no usable
 result exists or any observed ASIC is inconclusive.
 
+For a one-shot live diagnostic only when a core problem is suspected:
+
+```bash
+python3 -m bitaxe_autotune.main --core-test 192.168.1.21 --test-duration 300
+```
+
+This listens for 300 s and reports active/silent core IDs. It is optional, is
+not part of normal startup, and a HEALTHY result does not validate an
+overclocked frequency/voltage pair for continuous use.
+
 ## Tests
 
 ```bash
-python3 -m unittest discover -s tests -v     # 314 unit tests
-python3 tools/sim_e2e.py                    # 19 end-to-end phases
+python3 -m unittest discover -s tests -v     # 335 unit tests
+python3 tools/sim_e2e.py                    # 20 end-to-end phases
 ```
 
 Unit tests cover the core watcher (including a real-world 64-silent-core
@@ -778,8 +848,11 @@ smoothed sources, invalid/pair-mismatched samples, comparable durations,
 higher-but-variable averages, lower-average restore/hold, the real New 81 °C
 VR sequence, Old 900/1190 rejected shares without 1210 mV support, protective
 latches surviving cool readings and restarts, failed restores, status fields,
-configuration validation and explicit legacy dispatch. The efficiency suite
-covers the J/TH formula and units, averaged windows,
+configuration validation and explicit legacy dispatch. The v1.7.0 suite covers
+safe-pair opt-in, legacy incompatibility, continuous-stability reset, bounded
+PATCH retries, third-incident intervention, alerts at the safe pair, persistent
+invalid telemetry, fresh-baseline resume, French/JSON status and zero-I/O
+`--no-apply`. The efficiency suite covers the J/TH formula and units, averaged windows,
 `expectedHashrate` priority and fallback, stable/unstable baselines,
 downward frequency and voltage candidates, acceptance, rejection and restore,
 optional ceilings, invalid measurements, bounds, evaluation limits, reset
@@ -807,9 +880,29 @@ both `hold` and `efficiency` modes. Phases 15-19 run the default windowed
 policy against pair-specific synthetic means: higher-average acceptance,
 lower-average restore/hold, New's 81 °C VR backoff remaining latched after
 cooldown, Old's rejected-share point producing no 1210 mV support PATCH, and
-a windowed `--no-apply` run producing zero PATCH/restart requests.
+a windowed `--no-apply` run producing zero PATCH/restart requests. Phase 20
+runs a real tuner thread through a VR incident, explicit 525/1150 safe-pair
+recovery, continuous valid telemetry and automatic resume from a fresh
+baseline.
 
 ## Changelog
+
+### 1.7.0
+- **Simple autonomous recovery**: an explicit per-miner `safe` pair enables a
+  bounded return to safety after a protective hold. Continuous valid telemetry
+  for 1800 s is required before automatic resume; any interruption restarts
+  that period
+- **No retry loop**: the third incident in 3600 s, an alert at the safe pair,
+  repeated safe-PATCH failure or persistent instability enters `intervention`.
+  The old best pair is forgotten on resume, so the incident point is never
+  blindly restored. Without a safe pair, the v1.6.4 manual latch remains;
+  legacy performance policy cannot enable autonomy
+- **Everyday commands**: `start.sh`, `stop.sh` and `status.sh` cover normal
+  use. `--status` now prints a short French summary and `--status-json`
+  preserves the full JSON. Core tests remain optional diagnostics
+- **Verification**: 335 unit tests and 20 offline E2E phases pass, including
+  safe-pair recovery and fresh-baseline resume. These are simulated results,
+  not validation on physical BM1370 hardware
 
 ### 1.6.4
 - **Default windowed mean-hashrate policy**: `climb` and `thermal` now compare
@@ -1123,6 +1216,10 @@ a windowed `--no-apply` run producing zero PATCH/restart requests.
   firmware `expectedHashrate`, `hashrateMonitor` domains and the restart
   behaviour still have to be confirmed on a real BM1370 before running in
   active mode. Use `--dry-run` or `--no-apply` first.
+- Autonomous recovery is only as safe as the explicitly configured `safe`
+  pair. The software cannot prove that a pair is stable on a particular card;
+  validate it separately and recheck after firmware, cooling or hardware
+  changes. Recovery from an incident is not a guarantee against a later one.
 - A degraded ASIC that disappears completely from a CoreWatcher window stays
   **pending**: the incident is never silently closed and no false "all cores
   active again" is announced, but its recovery cannot be reported either. This

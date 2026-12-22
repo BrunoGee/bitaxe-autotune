@@ -57,6 +57,13 @@
         "min_gain_ratio": 0.0,
         "require_smoothed": true
       },
+      "autonomy": {
+        "enabled": true,
+        "recovery_s": 1800,
+        "max_incidents": 3,
+        "incident_window_s": 3600,
+        "retry_s": 60
+      },
       "limits": {
         "max_frequency": 900,
         "min_frequency": 400,
@@ -147,6 +154,13 @@
         "min_samples": 5,
         "min_gain_ratio": 0.0,
         "require_smoothed": true
+      },
+      "autonomy": {
+        "enabled": true,
+        "recovery_s": 1800,
+        "max_incidents": 3,
+        "incident_window_s": 3600,
+        "retry_s": 60
       },
       "limits": {
         "max_frequency": 900,

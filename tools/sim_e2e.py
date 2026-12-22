@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """End-to-end simulation: fake AxeOS server + real MinerTuner thread.
 
-The nineteen phases cover the fourteen legacy compatibility scenarios plus
-five v1.6.4 windowed-policy scenarios: higher-average acceptance, lower-average
-restore/hold, the New 81 °C VR latch after cooldown, Old rejected shares with
-no 1210 mV support, and windowed --no-apply. The earlier phases cover overtemp,
+The twenty phases cover the fourteen legacy compatibility scenarios, five
+v1.6.4 windowed-policy scenarios and one v1.7.0 autonomous-recovery scenario:
+higher-average acceptance, lower-average restore/hold, the New 81 °C VR latch
+after cooldown, Old rejected shares with no 1210 mV support, windowed
+--no-apply, and safe-pair recovery followed by a stable automatic resume.
+The earlier phases cover overtemp,
 measured-gain climbs, protective restart recovery, status/history, invalid
 sensors, soft margins, safe presets, validated envelopes, J/TH optimization,
 silent domains and low hashrate. The fake server tracks every PATCH/restart.
@@ -629,7 +631,7 @@ def main():
             assert predicate(), message
 
         def start_performance(name, start, model, expected=None,
-                              no_apply=False):
+                              no_apply=False, safe_pair=None, autonomy=None):
             raw = json.loads(json.dumps(cfg_raw))
             raw["log_level"] = "WARNING"
             for key in ("status_dir", "snapshot_dir", "curve_dir",
@@ -647,8 +649,14 @@ def main():
                 "corewatch": {"enabled": False},
                 "hashrate_watchdog": {
                     "enabled": False, "domains_enabled": False},
-                "safe": {"on_exit": False, "on_unreachable": False},
+                "safe": ({"frequency": safe_pair[0],
+                          "coreVoltage": safe_pair[1],
+                          "on_exit": False, "on_unreachable": False}
+                         if safe_pair is not None else
+                         {"on_exit": False, "on_unreachable": False}),
             })
+            if autonomy is not None:
+                miner["autonomy"] = autonomy
             miner["limits"].update({
                 "min_frequency": 400, "max_frequency": 900,
                 "min_core_voltage": 1000, "max_core_voltage": 1300,
@@ -769,6 +777,39 @@ def main():
         assert perf.no_apply
         stop_performance(perf)
         print("phase 19 OK: windowed --no-apply sent zero PATCH/restart")
+
+        # Phase 20: a VR incident returns to the explicit safe pair, waits for
+        # continuous valid telemetry, then resumes from a fresh baseline.
+        perf, perf_cfg, before = start_performance(
+            "perf-autonomy", (825, 1260), {"default": 1600},
+            safe_pair=(525, 1150),
+            autonomy={"enabled": True, "recovery_s": 0.6,
+                      "max_incidents": 3, "incident_window_s": 3600,
+                      "retry_s": 0.2})
+        wait_for(lambda: any(p["frequency"] == 850
+                             for p in STATE["patches"][before[0]:]),
+                 "autonomy phase never probed 850 MHz")
+        STATE["vrTemp"] = 81
+        wait_for(lambda: perf.autonomy.state == "recovery"
+                 and (perf.freq, perf.volt) == (525.0, 1150.0),
+                 "VR incident did not return to the validated safe pair")
+        # Keep the resumed baseline fixed so this phase tests recovery only.
+        perf.tuning["climb_interval_s"] = 3600
+        safe_patches = [p for p in STATE["patches"][before[0]:]
+                        if p == {"frequency": 525, "coreVoltage": 1150}]
+        assert safe_patches, "safe pair was never applied during recovery"
+        STATE["vrTemp"] = 55
+        wait_for(lambda: perf.autonomy.state == "normal"
+                 and not perf.performance.hold,
+                 "stable safe pair did not resume automatically", timeout=8)
+        assert perf.performance.best_pair is None, (
+            "resume retained the old incident baseline")
+        patch_count = len(STATE["patches"])
+        time.sleep(0.4)
+        assert len(STATE["patches"]) == patch_count, (
+            "resumed baseline unexpectedly started another probe")
+        stop_performance(perf)
+        print("phase 20 OK: safe-pair recovery resumed after stable telemetry")
     finally:
         for item in running_tuners:
             item.stop()

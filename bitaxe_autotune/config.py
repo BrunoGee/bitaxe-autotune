@@ -122,6 +122,17 @@ DEFAULT_PERFORMANCE = {
     "require_smoothed": True,
 }
 
+DEFAULT_AUTONOMY = {
+    # Without an explicit section, autonomy is enabled only when a per-miner
+    # safe pair is configured. Existing configs without one keep the v1.6.4
+    # manual protective latch instead of guessing a universal safe pair.
+    "enabled": True,
+    "recovery_s": 1800.0,
+    "max_incidents": 3,
+    "incident_window_s": 3600.0,
+    "retry_s": 60.0,
+}
+
 DEFAULT_THERMAL = {
     "target_temp": 60,
     "hysteresis_c": 2,
@@ -237,6 +248,12 @@ def load_config(path):
             performance_override = {}
         if not isinstance(performance_override, dict):
             raise ValueError(f"miners[{i}].performance must be an object")
+        autonomy_explicit = "autonomy" in miner
+        autonomy_override = miner.get("autonomy")
+        if autonomy_override is None:
+            autonomy_override = {}
+        if not isinstance(autonomy_override, dict):
+            raise ValueError(f"miners[{i}].autonomy must be an object")
         entry = {
             "name": miner.get("name") or f"bitaxe-{miner['ip']}",
             "ip": miner["ip"],
@@ -253,6 +270,7 @@ def load_config(path):
                                       efficiency_override),
             "performance": _deep_merge(DEFAULT_PERFORMANCE,
                                        performance_override),
+            "autonomy": _deep_merge(DEFAULT_AUTONOMY, autonomy_override),
             "hashrate_watchdog": _deep_merge(DEFAULT_HASHRATE_WATCHDOG,
                                                watchdog_override),
             "corewatch": _deep_merge(DEFAULT_COREWATCH, miner.get("corewatch", {})),
@@ -570,6 +588,37 @@ def load_config(path):
         if (safe["on_exit"] or safe["on_unreachable"]) and safe_freq is None:
             raise ValueError(f"miners[{i}]: safe.on_exit/on_unreachable "
                              "require safe.frequency and safe.coreVoltage")
+
+        autonomy = entry["autonomy"]
+        if not autonomy_explicit:
+            autonomy["enabled"] = (
+                safe_freq is not None and perf["policy"] == "windowed")
+        if not isinstance(autonomy["enabled"], bool):
+            raise ValueError(f"miners[{i}]: autonomy.enabled must be true or false")
+        for key in ("recovery_s", "incident_window_s"):
+            value = autonomy[key]
+            if (isinstance(value, bool)
+                    or not isinstance(value, (int, float))
+                    or not math.isfinite(value) or value <= 0):
+                raise ValueError(f"miners[{i}]: autonomy.{key} must be > 0")
+        retry_s = autonomy["retry_s"]
+        if (isinstance(retry_s, bool)
+                or not isinstance(retry_s, (int, float))
+                or not math.isfinite(retry_s) or retry_s < 0):
+            raise ValueError(f"miners[{i}]: autonomy.retry_s must be >= 0")
+        max_incidents = autonomy["max_incidents"]
+        if (isinstance(max_incidents, bool)
+                or not isinstance(max_incidents, int) or max_incidents < 1):
+            raise ValueError(
+                f"miners[{i}]: autonomy.max_incidents must be an integer >= 1")
+        if autonomy["enabled"] and safe_freq is None:
+            raise ValueError(
+                f"miners[{i}]: autonomy.enabled requires a validated "
+                "safe.frequency and safe.coreVoltage pair")
+        if autonomy["enabled"] and perf["policy"] != "windowed":
+            raise ValueError(
+                f"miners[{i}]: autonomy.enabled requires "
+                "performance.policy='windowed'; legacy keeps the manual latch")
         cfg["miners"].append(entry)
 
     history_enabled = cfg["global"].get("history_enabled", True)

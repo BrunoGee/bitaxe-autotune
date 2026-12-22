@@ -3,8 +3,9 @@
 A pair is eligible only after its frequency and voltage have remained applied
 for a complete measurement window. The objective is the highest arithmetic
 mean of smoothed GH/s over comparable windows, not a flat instantaneous
-hashrate. Protective actions latch tuning until a deliberate tuner restart;
-watchdogs remain independent and continue to run in the tuner thread.
+hashrate. Protective actions latch tuning until a deliberate tuner restart or
+bounded autonomous recovery; watchdogs remain independent and continue to run
+in the tuner thread.
 """
 
 import math
@@ -179,6 +180,9 @@ class HashrateController:
         self.last_decision = "init"
         self.hold = False
         self.hold_reason = ""
+        # The tuner enables this only when a validated safe pair and the
+        # v1.7.0 autonomy controller are configured.
+        self.automatic_recovery = False
         self.unstable_pair: Optional[Pair] = None
         self._restore_hold_reason = ""
 
@@ -186,11 +190,16 @@ class HashrateController:
     def best_average_ghs(self) -> Optional[float]:
         return self.best_result.average_ghs if self.best_result else None
 
-    @staticmethod
-    def _manual_reason(reason: str) -> str:
-        suffix = ("automatic climb/support locked; manual tuner restart "
-                  "required after inspection")
-        return reason if "manual tuner restart" in reason else f"{reason}; {suffix}"
+    def _manual_reason(self, reason: str) -> str:
+        if self.automatic_recovery:
+            suffix = ("automatic climb/support locked; autonomous recovery "
+                      "pending")
+        else:
+            suffix = ("automatic climb/support locked; manual tuner restart "
+                      "required after inspection")
+        if "manual tuner restart" in reason or "autonomous recovery" in reason:
+            return reason
+        return f"{reason}; {suffix}"
 
     def invalidate_window(self, reason: str = "measurement interrupted") -> None:
         """Invalidate partial samples without clearing a protective latch."""
@@ -209,6 +218,18 @@ class HashrateController:
         if not self.hold:
             self.state = "baseline"
         self.last_decision = "measurement_reset"
+
+    def resume(self) -> None:
+        """Release an autonomous hold and start a fresh baseline.
+
+        The previous best pair is deliberately forgotten: it may be the point
+        that caused the incident and must never be restored blindly.
+        """
+        self.hold = False
+        self.hold_reason = ""
+        self.reset_measurement()
+        self.state = "baseline"
+        self.last_decision = "autonomous_resume"
 
     def protect(self, reason: str) -> None:
         """Latch all automatic tuning; never auto-restore the alerting pair."""
@@ -437,7 +458,13 @@ class HashrateController:
             "state": self.state,
             "hold": self.hold,
             "hold_reason": self.hold_reason,
-            "manual_restart_required": self.hold,
+            "manual_restart_required": (
+                self.hold and (not self.automatic_recovery
+                               or self.hold_reason.startswith(
+                                   "intervention required"))),
+            "automatic_recovery_pending": (
+                self.hold and self.automatic_recovery
+                and not self.hold_reason.startswith("intervention required")),
             "window_s": self.window_s,
             "min_samples": self.min_samples,
             "min_gain_ratio": self.min_gain_ratio,

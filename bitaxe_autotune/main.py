@@ -1,6 +1,7 @@
 """Entry point: python -m bitaxe_autotune.main -c config.json"""
 
 import argparse
+import json
 import logging
 import os
 import signal
@@ -12,6 +13,7 @@ from logging.handlers import RotatingFileHandler
 from . import __version__
 from .alerts import Alerter
 from .config import load_config
+from .status import format_simple_status
 from .tuner import MinerTuner
 
 
@@ -50,8 +52,10 @@ def main(argv=None):
                              "decision, but send nothing (no PATCH, no "
                              "restart, no webhook)")
     parser.add_argument("--status", action="store_true",
-                        help="print the last known status of each miner "
+                        help="print a short French status for each miner "
                              "and exit")
+    parser.add_argument("--status-json", action="store_true",
+                        help="print the full status JSON and exit")
     parser.add_argument("--core-test", metavar="IP",
                         help="run a one-shot per-core health test against "
                              "the Bitaxe at IP (no config needed) and exit")
@@ -67,6 +71,8 @@ def main(argv=None):
     parser.add_argument("--version", action="version",
                         version=f"bitaxe-autotune {__version__}")
     args = parser.parse_args(argv)
+    if args.status and args.status_json:
+        parser.error("--status and --status-json are mutually exclusive")
 
     if args.core_test:
         from .coretest import run as run_core_test
@@ -81,7 +87,7 @@ def main(argv=None):
         print(f"config error: {err}", file=sys.stderr)
         return 2
 
-    if args.dry_run or args.status:
+    if args.dry_run or args.status or args.status_json:
         for warning in cfg["warnings"]:
             print(f"config warning: {warning}", file=sys.stderr)
 
@@ -99,15 +105,28 @@ def main(argv=None):
                   f"(soft {m['limits']['max_vr_temp'] - m['limits']['vr_temp_margin_c']:g}°C), "
                   f"max {m['limits']['max_power_w']} W")
             perf = m["performance"]
+            autonomy = m["autonomy"]
             if perf["policy"] == "windowed":
+                latch = ("autonomous safe-pair recovery"
+                         if autonomy["enabled"] else "manual restart")
                 print(f"    performance: windowed mean GH/s, "
                       f"window {perf['window_s']:g}s, "
                       f"min samples {perf['min_samples']}, "
                       f"minimum gain {perf['min_gain_ratio'] * 100:g}%, "
                       f"smoothed source required={perf['require_smoothed']}, "
-                      "protective latch=manual restart")
+                      f"protective latch={latch}")
             else:
-                print("    performance: LEGACY single-sample/support policy")
+                print("    performance: LEGACY single-sample/support policy, "
+                      "manual protective latch")
+            if autonomy["enabled"]:
+                print(f"    autonomy: ON, validated safe "
+                      f"{m['safe']['frequency']} MHz / "
+                      f"{m['safe']['coreVoltage']} mV, stable for "
+                      f"{autonomy['recovery_s']:g}s before resume, "
+                      f"intervention after {autonomy['max_incidents']} "
+                      f"incidents/{autonomy['incident_window_s']:g}s")
+            else:
+                print("    autonomy: OFF, manual restart after a protective hold")
             print(f"    legacy hashrate-gain control: "
                   f"{'on' if m['tuning']['climb_progress_enabled'] else 'off'}, "
                   f"minimum gain {m['tuning']['climb_min_gain_ratio'] * 100:g}%, "
@@ -133,20 +152,24 @@ def main(argv=None):
                       f"{m['safe']['coreVoltage']} mV")
         return 0
 
-    if args.status:
+    if args.status or args.status_json:
         status_dir = cfg["global"]["status_dir"]
-        import json
         for m in cfg["miners"]:
             path = os.path.join(status_dir, f"{m['name']}.json")
+            payload = None
             if os.path.exists(path):
                 try:
                     with open(path, encoding="utf-8") as fh:
-                        print(json.dumps(json.load(fh), indent=2,
-                                         ensure_ascii=False))
+                        payload = json.load(fh)
                 except (OSError, ValueError) as err:
-                    print(f"{m['name']}: unreadable status file ({err})")
+                    print(f"{m['name']}: unreadable status file ({err})",
+                          file=sys.stderr)
+            if payload is None:
+                print(f"{m['name']} : AUCUN STATUT DISPONIBLE")
+            elif args.status_json:
+                print(json.dumps(payload, indent=2, ensure_ascii=False))
             else:
-                print(f"{m['name']}: no status yet")
+                print(format_simple_status(payload))
         return 0
 
     _setup_logging(cfg["global"])

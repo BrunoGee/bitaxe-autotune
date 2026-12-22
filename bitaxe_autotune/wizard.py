@@ -23,8 +23,8 @@ import socket
 import sys
 import urllib.request
 
-from .config import (DEFAULT_COREWATCH, DEFAULT_EFFICIENCY, DEFAULT_GLOBAL,
-                     DEFAULT_HASHRATE_WATCHDOG, DEFAULT_LIMITS,
+from .config import (DEFAULT_AUTONOMY, DEFAULT_COREWATCH, DEFAULT_EFFICIENCY,
+                     DEFAULT_GLOBAL, DEFAULT_HASHRATE_WATCHDOG, DEFAULT_LIMITS,
                      DEFAULT_PERFORMANCE, DEFAULT_SAFE, DEFAULT_THERMAL,
                      DEFAULT_TUNING, _deep_merge)
 from .corewatcher import cores_for_model
@@ -178,6 +178,7 @@ def build_entry(ip, info, answers):
     thermal = _deep_merge(DEFAULT_THERMAL, {})
     efficiency = _deep_merge(DEFAULT_EFFICIENCY, {})
     performance = _deep_merge(DEFAULT_PERFORMANCE, {})
+    autonomy = _deep_merge(DEFAULT_AUTONOMY, {})
     hashrate_watchdog = _deep_merge(DEFAULT_HASHRATE_WATCHDOG, {})
     corewatch = _deep_merge(DEFAULT_COREWATCH, {})
     safe = _deep_merge(DEFAULT_SAFE, {})
@@ -194,6 +195,11 @@ def build_entry(ip, info, answers):
             "unreachable_after_s": answers.get(
                 "safe_unreachable_after_s", 300),
         })
+    autonomy.update({
+        "enabled": bool(safe_frequency is not None
+                        and answers.get("autonomy_enabled", True)),
+        "recovery_s": answers.get("autonomy_recovery_s", 1800),
+    })
     # fill the core count from the detected ASIC model when known, so the
     # user never has to look it up (BM1370 -> 128, BM1366 -> 112, ...)
     detected_cores = cores_for_model(
@@ -231,6 +237,7 @@ def build_entry(ip, info, answers):
         "thermal": thermal,
         "efficiency": efficiency,
         "performance": performance,
+        "autonomy": autonomy,
         "hashrate_watchdog": hashrate_watchdog,
         "limits": limits,
         "tuning": tuning,
@@ -299,6 +306,10 @@ def prompt_entry(ip, info):
         answers["safe_unreachable_after_s"] = ask_int(
             "API outage delay before safe preset (seconds)", 300,
             lo=10, hi=86400)
+        answers["autonomy_enabled"] = ask_choice(
+            "resume automatically after 30 minutes fully stable? (y/n)",
+            ("y", "n"), "y") == "y"
+        answers["autonomy_recovery_s"] = 1800
     answers["password"] = ask("AxeOS web password (empty = none)", "")
     return answers
 
@@ -317,6 +328,8 @@ def default_entry_answers(ip, info):
         "safe_on_exit": False,
         "safe_on_unreachable": False,
         "safe_unreachable_after_s": 300,
+        "autonomy_enabled": True,
+        "autonomy_recovery_s": 1800,
         "password": "",
     }
 

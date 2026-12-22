@@ -1,10 +1,12 @@
 """Per-miner tuning thread.
 
 Four modes:
-  climb      - default v1.6.4 policy compares complete smoothed-hashrate
-               windows by mean GH/s, restores the best measured pair after a
-               worse candidate and latches after protective/unstable events.
-               performance.policy="legacy" keeps the pre-1.6.4 algorithm.
+  climb      - default windowed policy compares complete smoothed-hashrate
+               windows by mean GH/s and restores the best measured pair after
+               a worse candidate. v1.7.0 autonomy can recover through an
+               explicit safe pair; otherwise protective events keep the
+               v1.6.4 manual latch. performance.policy="legacy" keeps the
+               pre-1.6.4 algorithm.
   thermal    - regulate frequency around a target chip temperature.
   hold       - keep fixed settings, watchdogs only.
   efficiency - minimise measured J/TH with reversible frequency/voltage steps
@@ -29,6 +31,7 @@ import time
 from collections import deque
 
 from .api import AxeOSClient
+from .autonomy import AutonomyController
 from .corewatcher import CoreWatcher, cores_for_model
 from .efficiency import EfficiencyController, j_per_th
 from .envelope import pair_violation
@@ -112,6 +115,9 @@ class MinerTuner(threading.Thread):
                     self.tuning.get("sample_interval_s", 15)),
                 require_smoothed=bool(
                     self.performance_cfg.get("require_smoothed", True)))
+        self.autonomy = AutonomyController(miner_cfg.get("autonomy", {}))
+        if self.performance is not None:
+            self.performance.automatic_recovery = self.autonomy.enabled
         # (attempted pair, previous pair) after a failed efficiency PATCH.
         # It prevents a lost/uncertain PATCH from being mistaken for an
         # external adjustment on the next telemetry read.
@@ -204,6 +210,10 @@ class MinerTuner(threading.Thread):
         self._post_restart_restored_at = None
         self._post_restart_healthy = 0
         self._post_restart_target = None
+        # v1.7.0 autonomous recovery: only a configured, per-miner safe pair
+        # can be applied. No frequency/voltage is invented by this controller.
+        self._autonomy_was_holding = False
+        self._autonomy_unstable_since = None
 
     # ------------------------------------------------------------- helpers
 
@@ -264,6 +274,191 @@ class MinerTuner(threading.Thread):
         self._best_climb_hashrate = None
         self._climb_hold = False
         self._climb_hold_reason = ""
+
+    def _autonomy_safe_pair(self):
+        safe = self.cfg.get("safe", {})
+        frequency = safe.get("frequency")
+        voltage = safe.get("coreVoltage")
+        if frequency is None or voltage is None:
+            return None
+        return float(frequency), float(voltage)
+
+    @staticmethod
+    def _autonomy_actual_pair(info):
+        frequency = info.get("frequency")
+        voltage = info.get("coreVoltage")
+        if not _finite_number(frequency) or not _finite_number(voltage):
+            return None
+        return float(frequency), float(voltage)
+
+    @staticmethod
+    def _autonomy_pair_matches(actual, expected):
+        return (actual is not None and expected is not None
+                and abs(actual[0] - expected[0]) <= 0.5
+                and abs(actual[1] - expected[1]) <= 0.5)
+
+    def _autonomy_apply_safe(self, now):
+        """Apply only the explicitly validated pair; never invent a setting."""
+        safe = self._autonomy_safe_pair()
+        if safe is None:
+            return False
+        previous = (self.freq, self.volt)
+        self.freq, self.volt = safe
+        self._base_volt = safe[1]
+        self._reset_climb_tracking()
+        self._performance_reset()
+        reason = (f"autonomous recovery: return to validated safe pair "
+                  f"{safe[0]:.0f} MHz / {safe[1]:.0f} mV")
+        if self._apply(reason):
+            self.autonomy.mark_safe_applied(now)
+            self.alerter.alert(self.cfg["name"], "autonomy_safe", reason,
+                               level="WARN")
+            return True
+        self.freq, self.volt = previous
+        self.autonomy.mark_safe_attempt(now)
+        self.alerter.alert(
+            self.cfg["name"], "autonomy_safe_failed",
+            f"could not apply the validated safe pair {safe[0]:.0f} MHz / "
+            f"{safe[1]:.0f} mV", level="ERROR")
+        return False
+
+    def _autonomy_stable(self, info, acted):
+        """Continuous recovery evidence, all required on every sample."""
+        if acted or self._rejects_unstable:
+            return False
+        if not self._autonomy_pair_matches(
+                self._autonomy_actual_pair(info), self._autonomy_safe_pair()):
+            return False
+        if any(not _finite_number(info.get(key))
+               for key in ("temp", "vrTemp", "power", "voltage")):
+            return False
+        hashrate, _source = pick_hashrate_sample(
+            info, require_smoothed=self.performance.require_smoothed)
+        return hashrate is not None and hashrate > 0
+
+    def _autonomy_intervene(self, reason):
+        self.autonomy.require_intervention(reason)
+        if self.performance.hold:
+            self.performance.hold_reason = f"intervention required: {reason}"
+            self._performance_invalidate(reason)
+        else:
+            self.performance.protect(f"intervention required: {reason}")
+            self.performance.hold_reason = f"intervention required: {reason}"
+        logger.error("%s: INTERVENTION REQUIRED: %s", self.cfg["name"], reason)
+        self.alerter.alert(self.cfg["name"], "autonomy_intervention", reason,
+                           level="ERROR")
+
+    def _autonomy_update(self, info, acted, now):
+        """Recover from a protective hold, or stop after repeated incidents."""
+        if self.performance is None or not self.autonomy.enabled:
+            return acted
+        holding = bool(self.performance.hold)
+        new_hold = holding and not self._autonomy_was_holding
+        safe_applied_now = False
+        safe = self._autonomy_safe_pair()
+        actual = self._autonomy_actual_pair(info)
+
+        if new_hold:
+            reason = self.performance.hold_reason or "protective hold"
+            state = self.autonomy.begin_incident(reason, now)
+            logger.warning("%s: autonomy incident %d/%d: %s",
+                           self.cfg["name"],
+                           len(self.autonomy.incidents),
+                           self.autonomy.max_incidents, reason)
+            if (state == "recovery"
+                    and self._autonomy_pair_matches(actual, safe)):
+                if acted or self._rejects_unstable:
+                    # A protection triggered while already at the validated
+                    # safe pair is not something to retry automatically.
+                    self._autonomy_intervene(
+                        "the validated safe pair itself triggered a protection")
+                else:
+                    # A worse candidate may have been restored to the safe
+                    # pair before its confirmation hold. That is recovery, not
+                    # a new alert at the safe pair, and needs no extra PATCH.
+                    self.freq, self.volt = safe
+                    self._base_volt = safe[1]
+                    self._reset_climb_tracking()
+                    self.autonomy.mark_safe_applied(now)
+                    safe_applied_now = True
+            elif safe is not None and not self._autonomy_pair_matches(
+                    actual, safe):
+                # One deliberate return to safety, including on the final
+                # incident. Later alerts at this pair never cause a PATCH loop.
+                safe_applied_now = self._autonomy_apply_safe(now)
+                acted = acted or safe_applied_now
+                if (not safe_applied_now
+                        and self.autonomy.safe_attempts
+                        >= self.autonomy.max_incidents):
+                    self._autonomy_intervene(
+                        "the validated safe pair could not be applied")
+
+        self._autonomy_was_holding = holding
+        if self.autonomy.state == "intervention":
+            if not holding:
+                self.performance.protect(
+                    "intervention required: " + self.autonomy.reason)
+                self.performance.hold_reason = (
+                    "intervention required: " + self.autonomy.reason)
+            self._autonomy_unstable_since = None
+            return acted
+        if self.autonomy.state != "recovery":
+            self._autonomy_unstable_since = None
+            return acted
+
+        # A hold must remain in force throughout recovery. This also protects
+        # against an accidental external release of the performance controller.
+        if not holding:
+            self.performance.protect("autonomous recovery in progress")
+            self._autonomy_was_holding = True
+
+        if not new_hold and not safe_applied_now and (acted or self._rejects_unstable):
+            self._autonomy_intervene(
+                "a protection or unstable shares occurred at the safe pair")
+            return acted
+
+        stable = (self._autonomy_stable(info, acted)
+                  if not safe_applied_now else False)
+        if safe_applied_now or stable:
+            # The sample that requested the PATCH predates that PATCH. It must
+            # not count as either stable evidence or persistent instability.
+            self._autonomy_unstable_since = None
+        elif self._autonomy_unstable_since is None:
+            self._autonomy_unstable_since = now
+
+        if (self.autonomy.safe_applied and not stable
+                and self._autonomy_unstable_since is not None
+                and now - self._autonomy_unstable_since
+                >= self.autonomy.recovery_s):
+            self._autonomy_intervene(
+                "continuous stability could not be confirmed at the safe pair")
+            return acted
+
+        action = self.autonomy.update(now, stable)
+        if action == "retry" and not safe_applied_now:
+            # Retry only a failed safe PATCH, never an alerting safe pair.
+            safe_applied_now = self._autonomy_apply_safe(now)
+            acted = acted or safe_applied_now
+            if (not safe_applied_now
+                    and self.autonomy.safe_attempts
+                    >= self.autonomy.max_incidents):
+                self._autonomy_intervene(
+                    "the validated safe pair could not be applied")
+        elif action == "resume":
+            self.performance.resume()
+            self._reset_climb_tracking()
+            self._post_restart_hold = False
+            self._post_restart_target = None
+            self._post_restart_healthy = 0
+            self._last_climb = now
+            self._autonomy_was_holding = False
+            self._autonomy_unstable_since = None
+            message = ("stable recovery complete; automatic tuning resumes "
+                       "from a fresh baseline")
+            logger.info("%s: %s", self.cfg["name"], message)
+            self.alerter.alert(self.cfg["name"], "autonomy_resumed", message,
+                               level="INFO")
+        return acted
 
     def _performance_protect(self, reason):
         """Latch the v1.6.4 policy without disabling any watchdog."""
@@ -1609,6 +1804,7 @@ class MinerTuner(threading.Thread):
                            else self.efficiency.status()),
             "performance": (None if self.performance is None
                             else self.performance.status()),
+            "autonomy": self.autonomy.status(time.monotonic()),
             "hashrate_watchdog": self.hashrate_watchdog.status(),
             "vcurve": (None if self.curve is None
                        else self.curve.summary()),
@@ -1700,6 +1896,11 @@ class MinerTuner(threading.Thread):
                     # Never average samples across an API outage.
                     self._reset_efficiency()
                 self._performance_reset()
+                if (self.autonomy.enabled
+                        and self.autonomy.state == "recovery"):
+                    # An outage breaks the required continuous stable period.
+                    self.autonomy.update(now, False)
+                    self._autonomy_unstable_since = now
                 if self._unreachable_since is None:
                     self._unreachable_since = now
                 # every 10 consecutive failures (the alerter throttles the
@@ -1783,6 +1984,7 @@ class MinerTuner(threading.Thread):
                     # An efficiency_blocked pause has already been handled by
                     # _sync_efficiency_pair and must retain its PATCH marker.
                     self._reset_efficiency()
+                acted = self._autonomy_update(info, acted, time.monotonic())
                 health = self.watcher.health() if self.watcher else None
                 self._write_status(info, health)
             self._halt.wait(sample_s)
