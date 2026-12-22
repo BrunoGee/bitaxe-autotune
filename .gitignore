@@ -1,0 +1,13 @@
+config.json
+*.log
+status/
+snapshots/
+curves/
+history/
+*.jsonl
+__pycache__/
+*.py[cod]
+venv/
+.venv/
+*.tmp
+.DS_Store
