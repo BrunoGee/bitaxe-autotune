@@ -37,6 +37,13 @@ from .watchdogs import HashrateWatchdog
 
 logger = logging.getLogger(__name__)
 
+# A `time.monotonic()` timestamp that is always in the past. Never 0.0:
+# monotonic() counts from boot, so on a freshly booted host an initial 0.0
+# looks like "just happened" and delays the first climb (climb_interval_s)
+# or a silent-core restart (core_restart_cooldown_s) for no reason.
+# Kept finite so it stays valid JSON if it ever reaches a status payload.
+_NEVER = -1e9
+
 
 def pick_hashrate(info):
     """Best available hashrate estimate (GH/s).
@@ -133,11 +140,11 @@ class MinerTuner(threading.Thread):
         self._last_safe_attempt = None
         self._hashrate_hist = deque(maxlen=int(self.tuning["hang_identical_reads"]))
         self._ever_positive_hashrate = False
-        self._last_climb = 0.0
+        self._last_climb = _NEVER
         self._backoffs = 0
         self._ceiling_backoffs = 0
         self._clean_cycles = 0
-        self._last_core_restart = 0.0
+        self._last_core_restart = _NEVER
         self._last_shares = None
         self._rejects_unstable = False
         # Learned voltage curve: records confirmed-stable (freq, volt)

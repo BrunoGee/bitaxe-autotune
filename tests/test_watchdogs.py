@@ -3,6 +3,7 @@
 import json
 import os
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -419,7 +420,7 @@ class TestProtectiveCheckOrder(unittest.TestCase):
             mode="thermal",
             thermal={"target_temp": 60, "hysteresis_c": 2})
         tuner.freq = 600
-        tuner._last_climb = 0.0  # bypass the settle dwell
+        tuner._last_climb = time.monotonic() - 10**6  # bypass the settle dwell
         sample = info(hash_1m=700, hash_10m=700, expected=1000)
         sample["temp"] = 66
         self.assertTrue(tuner._protective_checks(sample))

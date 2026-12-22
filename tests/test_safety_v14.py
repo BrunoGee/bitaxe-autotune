@@ -58,7 +58,7 @@ class TestSoftMargins(unittest.TestCase):
         t = make_tuner()
         t.alerter = mock.Mock()
         t.freq = 800
-        t._last_climb = 0
+        t._last_climb = time.monotonic() - 10**6
         self.assertTrue(t._check_safety(readings(temp=64)))
         self.assertEqual(t.freq, 775)
         self.assertEqual(t.alerter.alert.call_args.args[1],
@@ -100,14 +100,14 @@ class TestSoftMargins(unittest.TestCase):
     def test_vr_margin_backs_off(self):
         t = make_tuner()
         t.freq = 800
-        t._last_climb = 0
+        t._last_climb = time.monotonic() - 10**6
         self.assertTrue(t._check_safety(readings(vrTemp=82)))
         self.assertEqual(t.freq, 775)
 
     def test_power_margin_backs_off(self):
         t = make_tuner()
         t.freq = 800
-        t._last_climb = 0
+        t._last_climb = time.monotonic() - 10**6
         self.assertTrue(t._check_safety(readings(power=39)))
         self.assertEqual(t.freq, 775)
 

@@ -661,7 +661,7 @@ result exists or any observed ASIC is inconclusive.
 ## Tests
 
 ```bash
-python3 -m unittest discover -s tests -v     # 266 unit tests
+python3 -m unittest discover -s tests -v     # 268 unit tests
 python3 tools/sim_e2e.py                    # 14 end-to-end phases
 ```
 
@@ -714,7 +714,14 @@ both `hold` and `efficiency` modes.
   low, even though silent cores or heat are often its cause. The hashrate
   watchdog still runs on the same sample, still pauses tuning and still
   restarts on confirmed faults; only the ordering changed
-- **Validation**: 266 unit tests and 14 offline end-to-end phases; the
+- **Monotonic timers no longer start at 0.0**: `time.monotonic()` counts
+  from boot, so a freshly booted host looked like it had just climbed and
+  just restarted. The first climb (up to `climb_interval_s`) and a
+  silent-core restart (up to `core_restart_cooldown_s`) were suppressed for
+  no reason after a reboot. Initialised to a sentinel that is always in the
+  past, and the tests no longer rely on `_last_climb = 0`, which passed only
+  when the host uptime was already above the interval
+- **Validation**: 268 unit tests and 14 offline end-to-end phases; the
   example configuration and dry-run remain unchanged
 
 ### 1.6.0

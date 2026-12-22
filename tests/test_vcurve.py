@@ -152,10 +152,30 @@ class TestCurveIntegration(unittest.TestCase):
         t = make_tuner()
         t.freq, t.volt = 600, 1160
         t.curve.confirm(625, 1190)
-        t._last_climb = 0
-        t._climb(readings(hashRate_2000=None) if False else
-                 readings(hashRate_1m=2000, expectedHashrate=1236))
+        t._last_climb = time.monotonic() - 10**6
+        t._climb(readings(hashRate_1m=2000, expectedHashrate=1236))
         # climbed 600 -> 625 and jumped straight to the proven 1190 mV
+        self.assertEqual((t.freq, t.volt), (625, 1190))
+
+    def test_fresh_tuner_timers_are_in_the_past(self):
+        # time.monotonic() counts from boot: initialising these timers to
+        # 0.0 made a freshly booted host look like it had just climbed and
+        # just restarted, delaying the first climb (climb_interval_s) and a
+        # silent-core restart (core_restart_cooldown_s) for no reason.
+        t = make_tuner()
+        now = time.monotonic()
+        self.assertLess(t._last_climb, now - 86400)
+        self.assertLess(t._last_core_restart, now - 86400)
+
+    def test_climb_is_allowed_on_a_freshly_booted_host(self):
+        # Host uptime below climb_interval_s: the very first climb must not
+        # be suppressed by the settle/interval gates.
+        t = make_tuner()
+        t.freq, t.volt = 600, 1160
+        t.curve.confirm(625, 1190)
+        with mock.patch("bitaxe_autotune.tuner.time.monotonic",
+                        return_value=50.0):
+            t._climb(readings(hashRate_1m=2000, expectedHashrate=1236))
         self.assertEqual((t.freq, t.volt), (625, 1190))
 
     def test_backoff_drops_to_proven_voltage(self):
@@ -175,7 +195,7 @@ class TestCurveIntegration(unittest.TestCase):
         t = make_tuner()
         t.freq, t.volt = 600, 1300
         t.curve.confirm(600, 1160)  # proven stable far lower
-        t._last_climb = 0
+        t._last_climb = time.monotonic() - 10**6
         t._climb(readings(hashRate_1m=2000, expectedHashrate=1236))
         self.assertEqual((t.freq, t.volt), (600, 1160))
 
@@ -185,7 +205,7 @@ class TestCurveIntegration(unittest.TestCase):
         # start voltage is 1150: even a curve point below it is floored
         t.curve.points[600] = {"volt": 1000, "hits": 1,
                                 "confirmed_at": time.time()}
-        t._last_climb = 0
+        t._last_climb = time.monotonic() - 10**6
         t._climb(readings(hashRate_1m=2000, expectedHashrate=1236))
         self.assertEqual(t.volt, 1150)
 
@@ -236,7 +256,7 @@ class TestCurveIntegration(unittest.TestCase):
         t = make_tuner()
         t.freq, t.volt = 600, 1160
         t.curve.confirm(600, 1160)
-        t._last_climb = 0
+        t._last_climb = time.monotonic() - 10**6
         # hashrate 900 << 0.92 * 1236 expected -> unstable
         t._climb(readings(hashRate_1m=900, expectedHashrate=1236))
         self.assertIsNone(t.curve.volt_for(600))
@@ -245,7 +265,7 @@ class TestCurveIntegration(unittest.TestCase):
         t = make_tuner()
         t.freq, t.volt = 600, 1200  # below the 1300 mV ceiling
         t.curve.confirm(600, 1160)
-        t._last_climb = 0
+        t._last_climb = time.monotonic() - 10**6
         # unstable: support raises voltage, divergence must NOT fire
         t._climb(readings(hashRate_1m=900, expectedHashrate=1236))
         self.assertEqual(t.volt, 1220)  # support bump, not a curve drop
@@ -309,7 +329,7 @@ class TestRejectRate(unittest.TestCase):
         self.assertTrue(t._rejects_unstable)
         # _climb must treat it as instability even with a good hashrate
         t.freq, t.volt = 600, 1160
-        t._last_climb = 0
+        t._last_climb = time.monotonic() - 10**6
         t._climb(readings(hashRate_1m=2000, expectedHashrate=1236,
                           sharesAccepted=190, sharesRejected=10))
         self.assertEqual(t.volt, 1180)  # support bump

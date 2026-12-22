@@ -84,7 +84,7 @@ class TestClimbFloor(unittest.TestCase):
         tuner, _ = make_tuner()
         tuner.freq = 525.0
         tuner.volt = 1300.0  # at voltage ceiling
-        tuner._last_climb = 0  # dwell elapsed
+        tuner._last_climb = time.monotonic() - 10**6  # dwell elapsed
         # unstable: expected = 525*2.06 = 1081.5, threshold = 919.3
         info = _info(525, 1300, 800)
         tuner._climb(info)
@@ -97,7 +97,7 @@ class TestClimbFloor(unittest.TestCase):
         tuner.freq = 525.0
         tuner.volt = 1300.0
         for _ in range(20):
-            tuner._last_climb = 0  # skip dwell
+            tuner._last_climb = time.monotonic() - 10**6  # skip dwell
             info = _info(525, tuner.volt, 800)
             tuner._climb(info)
         self.assertEqual(tuner.freq, 525.0)
@@ -108,7 +108,7 @@ class TestClimbFloor(unittest.TestCase):
         tuner, alerter = make_tuner()
         tuner.freq = 525.0
         tuner.volt = 1150.0
-        tuner._last_climb = 0
+        tuner._last_climb = time.monotonic() - 10**6
         info = _info(525, 1150, 800)
         tuner._climb(info)
         self.assertEqual(tuner.freq, 525.0)
@@ -121,7 +121,7 @@ class TestClimbFloor(unittest.TestCase):
         tuner, _ = make_tuner()
         tuner.freq = 700.0
         tuner.volt = 1300.0
-        tuner._last_climb = 0
+        tuner._last_climb = time.monotonic() - 10**6
         info = _info(700, 1300, 800)
         tuner._climb(info)
         self.assertEqual(tuner.freq, 675.0)

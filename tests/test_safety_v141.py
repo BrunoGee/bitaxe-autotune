@@ -158,7 +158,7 @@ class TestValidatedBehaviour(unittest.TestCase):
     def test_external_pair_inside_envelope_becomes_baseline_after_dwell(self):
         t = make_tuner(old_validated())
         t.freq, t.volt = 800, 1150
-        t._last_climb = 0
+        t._last_climb = time.monotonic() - 10**6
         t._sync_validated_pair({"frequency": 875, "coreVoltage": 1210})
         self.assertEqual((t.freq, t.volt), (875, 1210))
         self.assertEqual(t._base_volt, 1210)
@@ -193,7 +193,7 @@ class TestValidatedBehaviour(unittest.TestCase):
     def test_climb_stops_at_validated_frequency(self):
         t = make_tuner(old_validated())
         t.freq, t.volt = 875, 1210
-        t._last_climb = 0
+        t._last_climb = time.monotonic() - 10**6
         t._climb(readings(frequency=875, coreVoltage=1210, hashRate=5000))
         self.assertEqual(t.freq, 875)
         t.api.patch_settings.assert_not_called()
@@ -201,7 +201,7 @@ class TestValidatedBehaviour(unittest.TestCase):
     def test_voltage_support_stops_at_validated_ceiling(self):
         t = make_tuner(old_validated())
         t.freq, t.volt = 850, 1210
-        t._last_climb = 0
+        t._last_climb = time.monotonic() - 10**6
         t._climb(readings(frequency=850, coreVoltage=1210, hashRate=100))
         # backoff reduces frequency and brings the voltage down with it
         # (start coreVoltage 1150, volt_step 20: 1210 -> 1190)
@@ -241,7 +241,7 @@ class TestInputVoltageSafety(unittest.TestCase):
         t = make_tuner({"limits": {"input_margin_v": 0.1}})
         t.alerter = mock.Mock()
         t.freq = 800
-        t._last_climb = 0
+        t._last_climb = time.monotonic() - 10**6
         self.assertTrue(t._check_safety(readings(voltage=4850)))
         self.assertEqual(t.freq, 775)
         self.assertEqual(t.alerter.alert.call_args.args[1],
