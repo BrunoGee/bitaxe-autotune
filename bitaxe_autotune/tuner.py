@@ -1379,10 +1379,11 @@ class MinerTuner(threading.Thread):
 
         A high rejection rate means the chip computes invalid hashes at
         the current frequency/voltage (typically undervolted for that
-        clock): shares are submitted but refused by the pool. The flag
-        feeds _climb's voltage-support logic alongside the hashrate
-        check; a `reject_rate` alert is emitted (deduplicated by the
-        alerter). Returns False: this is a signal, not an action.
+        clock): shares are submitted but refused by the pool. The flag is
+        a protective signal only: it makes candidate windows untrusted
+        (rejects_unstable) and can latch the performance controller in
+        non-climb modes; a `reject_rate` alert is emitted (deduplicated
+        by the alerter). Returns False: this is a signal, not an action.
         """
         self._rejects_unstable = False
         threshold = float(self.tuning.get("reject_rate_warn_pct", 1.5))
@@ -1561,8 +1562,10 @@ class MinerTuner(threading.Thread):
     def _performance_tuning(self, info):
         """Run the v1.6.4 comparable-window, mean-hashrate policy.
 
-        There is deliberately no voltage-support branch here. Candidates use
-        the current voltage or a voltage already proven by the learned curve.
+        There is deliberately no speculative voltage-support branch here.
+        Candidates use the current voltage or a voltage already proven by
+        the learned curve; the only upward voltage move is the v2.2.0
+        staircase, applied by _next_probe_pair AFTER a measured rejection.
         """
         if (self.cfg["mode"] not in ("climb", "thermal")
                 or self._margin_hold or self._post_restart_hold
@@ -1710,14 +1713,19 @@ class MinerTuner(threading.Thread):
         instead of a frequency probe; near the frequency ceiling the
         refinement step (10 MHz) replaces the exploration step.
 
-        Quietly rejected pairs (v2.1.2) wait out probe_retry_s before
-        they may be probed again; while the natural next candidate is on
-        cooldown the point simply holds and reference windows continue.
+        Quietly rejected pairs wait out probe_retry_s before they may be
+        probed again at the SAME voltage; in climb mode a rejected
+        frequency probe instead steps the voltage up (v2.2.0 staircase),
+        and only when no voltage is left does the point hold while
+        reference windows continue.
 
         Returns (pair, kind) with kind in ("coarse", "fine", "refine"),
         or (None, None) when no probe should run this cycle. Voltage is
-        never raised except to a curve-proven value for a higher
-        frequency (unchanged v1.7 behaviour); refinement only goes down.
+        never raised speculatively: a frequency probe keeps the current
+        voltage (or a curve-proven value for that frequency), and the
+        ONLY upward voltage move is the v2.2.0 mrv777 staircase - a
+        retry at +climb_volt_step after a measured collapse. Refinement
+        only goes down.
         """
         max_freq = self._limit("max_frequency")
         explore_step = int(self.tuning["freq_step"])
@@ -1805,9 +1813,55 @@ class MinerTuner(threading.Thread):
                     float(target), self._limit("max_core_voltage"))
         candidate = (float(new_freq), float(new_volt))
         if self.performance.is_on_cooldown(candidate, now):
-            return None, None
+            # v2.2.0 mrv777 staircase: a frequency probe rejected for a
+            # hashrate collapse / non-conformity (under-voltage) is
+            # retried at the SAME frequency with the voltage raised by
+            # climb_volt_step, instead of idling out probe_retry_s.
+            # Already rejected (freq, volt) pairs are skipped so each
+            # retry steps one stair higher (1150 -> 1170 -> 1190...).
+            # Gain-only and refinement rejections do not arm the stairs:
+            # more voltage would not make a stable-but-slower point any
+            # faster, so they keep the plain cooldown.
+            if self._stair_armed(candidate, now):
+                candidate = self._staircase_candidate(new_freq, new_volt,
+                                                       now)
+                if candidate is None:
+                    return None, None
+            else:
+                return None, None
         kind = "coarse" if step >= explore_step else "fine"
         return candidate, kind
+
+    def _stair_armed(self, pair, now):
+        """v2.2.0: true while a quietly rejected pair was rejected for
+        under-voltage (collapse / non-conformity) and its cooldown still
+        runs - i.e. the voltage staircase may step over it."""
+        t = self.performance.stair_pairs.get(
+            (float(pair[0]), float(pair[1])))
+        return (t is not None
+                and (now - t) < self.performance.probe_retry_s)
+
+    def _staircase_candidate(self, freq, volt, now):
+        """v2.2.0: walk the voltage up past quietly rejected attempts.
+
+        Mirrors the mrv777 benchmark staircase: a frequency that collapsed
+        at the current voltage is retried at volt + climb_volt_step. The
+        walk skips (freq, volt) pairs still on their rejection cooldown
+        and stops at max_core_voltage; when no voltage is left the caller
+        simply holds the conform point (the cooldown then paces the rare
+        retries at the ceiling).
+        """
+        step_v = float(self.regulation.get("climb_volt_step", 20))
+        if step_v < 1:
+            return None
+        max_volt = float(self._limit("max_core_voltage"))
+        v = float(volt)
+        while v < max_volt - 1e-9:
+            v = min(v + step_v, max_volt)
+            candidate = (float(freq), float(v))
+            if not self.performance.is_on_cooldown(candidate, now):
+                return candidate
+        return None
 
     def _tuning_step(self, info):
         """Dispatch to the only supported tuning policy (windowed)."""

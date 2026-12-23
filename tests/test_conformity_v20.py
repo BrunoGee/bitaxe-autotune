@@ -89,10 +89,14 @@ class TestCollapse(unittest.TestCase):
                                [1450, 1455, 1448],
                                expected_hashrate=1785)
         self.assertEqual(controller.last_verdict, "collapse")
-        self.assertEqual(decision.action, "restore")
+        # v2.2.0: a CANDIDATE collapse is the mrv777 staircase trigger:
+        # quiet rejection (restore_continue + cooldown), never a hold.
+        self.assertEqual(decision.action, "restore_continue")
         self.assertEqual(decision.apply, conform)
+        self.assertFalse(controller.hold)
         self.assertIn("performance_collapse", codes(decision))
         self.assertEqual(decision.unstable_pair, suspect)
+        self.assertTrue(controller.is_on_cooldown(suspect, 400))
 
     def test_collapse_with_no_conform_point_protects(self):
         controller = make_controller()

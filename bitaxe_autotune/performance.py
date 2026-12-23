@@ -211,6 +211,10 @@ class HashrateController:
         # before they may be probed again.
         self.probe_retry_s = float(probe_retry_s)
         self.rejected_pairs: Dict[Pair, float] = {}
+        # v2.2.0: pairs rejected for under-voltage (collapse or
+        # non-conformity) arm the mrv777 voltage staircase; gain-only
+        # and refinement rejections do not.
+        self.stair_pairs: Dict[Pair, float] = {}
         self.evaluation_kind: Optional[str] = None
         self.conform_pair: Optional[Pair] = None
         self.conform_result: Optional[WindowResult] = None
@@ -372,7 +376,8 @@ class HashrateController:
                          unstable: bool, event_code: Optional[str] = None,
                          event_level: Optional[str] = None,
                          quiet: bool = False,
-                         now: Optional[float] = None) -> Decision:
+                         now: Optional[float] = None,
+                         stair: bool = False) -> Decision:
         pair = (float(pair[0]), float(pair[1]))
         if unstable:
             self.unstable_pair = pair
@@ -383,6 +388,8 @@ class HashrateController:
         if quiet:
             if now is not None:
                 self.rejected_pairs[pair] = float(now)
+                if stair:
+                    self.stair_pairs[pair] = float(now)
             self.evaluation_kind = None
             event = Event(
                 event_code or "performance_reject",
@@ -405,14 +412,16 @@ class HashrateController:
                     apply=target, action="restore_continue",
                     reason=f"restore last conform pair after {reason}",
                     message=message, events=[event],
-                    result=result.to_dict())
+                    result=result.to_dict(),
+                    unstable_pair=pair if unstable else None)
             # Nothing better to restore to: stay on the measured pair and
             # keep tuning from it.
             self.state = "ready"
             self.evaluation_pair = None
             return Decision(message=f"{pair[0]:.0f} MHz / {pair[1]:.0f} mV: "
                                      f"{reason}; continuing at measured pair",
-                            events=[event], result=result.to_dict())
+                            events=[event], result=result.to_dict(),
+                            unstable_pair=pair if unstable else None)
         full_reason = self._manual_reason(
             f"{pair[0]:.0f} MHz / {pair[1]:.0f} mV: {reason}")
         event = Event(
@@ -471,7 +480,7 @@ class HashrateController:
             return self._restore_or_hold(
                 pair, reason, result, unstable=False,
                 event_code="performance_non_conform", event_level="WARN",
-                quiet=True, now=now)
+                quiet=True, now=now, stair=True)
         previous = self.best_average_ghs
         kind = self.evaluation_kind or "coarse"
         # v2.1.2 verdicts by probe kind:
@@ -605,6 +614,16 @@ class HashrateController:
                 f"of expected {result.expected_average_ghs:.1f} GH/s without "
                 "share rejects: silent cores or undervolt suspected, pair "
                 "unreliable")
+            # v2.2.0: a CANDIDATE window that collapses is the mrv777
+            # staircase trigger - the probed frequency is undervolted.
+            # It is a quiet probe rejection (pair on cooldown, voltage
+            # stair on the next probe), never a hold. Reference and
+            # baseline window collapses keep the protective path.
+            if self.state == "candidate" and self.evaluation_pair == pair:
+                return self._restore_or_hold(
+                    pair, reason, result, unstable=True,
+                    event_code="performance_collapse", event_level="INFO",
+                    quiet=True, now=now, stair=True)
             return self._restore_or_hold(
                 pair, reason, result, unstable=True,
                 event_code="performance_collapse", event_level="WARN")
@@ -712,6 +731,7 @@ class HashrateController:
             "evaluation_pair": self.evaluation_pair,
             "evaluation_kind": self.evaluation_kind,
             "rejected_pairs": sorted(self.rejected_pairs),
+            "stair_pairs": sorted(self.stair_pairs),
             "probe_retry_s": self.probe_retry_s,
             "refine_tolerance": self.refine_tolerance,
             "unstable_pair": self.unstable_pair,

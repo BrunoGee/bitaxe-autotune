@@ -208,6 +208,11 @@ DEFAULT_REGULATION = {
     # Quiet rejections: a rejected probe pair goes on cooldown for this
     # long before it may be probed again.
     "probe_retry_s": 1800,
+    # v2.2.0 mrv777 staircase: a frequency probe rejected for a hashrate
+    # collapse/non-conformity is retried at the SAME frequency with the
+    # voltage raised by climb_volt_step (no probe_retry_s wait), capped
+    # by max_core_voltage. 20 mV mirrors the mrv777 benchmark loop.
+    "climb_volt_step": 20,
     # Resume climbing only back in the green zone, after this much
     # uninterrupted stability (any violation resets the timer).
     # v2.1.1: resume after a red/protection needs only the settle dwell
@@ -452,6 +457,9 @@ def build_config(raw):
         if reg["probe_retry_s"] < 0:
             raise ValueError(
                 f"miners[{i}]: regulation.probe_retry_s must be >= 0")
+        if reg["climb_volt_step"] < 1:
+            raise ValueError(
+                f"miners[{i}]: regulation.climb_volt_step must be >= 1")
         vr_target = entry["thermal"].get("vr_target_temp")
         if vr_target is not None and (not _finite_number(vr_target)
                                       or vr_target <= 0):

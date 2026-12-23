@@ -121,7 +121,13 @@ class FakeAxeOS(BaseHTTPRequestHandler):
         if self.path == "/api/system":
             length = int(self.headers.get("Content-Length", 0))
             body = json.loads(self.rfile.read(length) or b"{}")
-            STATE["patches"].append(body)
+            # v2.2.0: timestamp every PATCH so phases can prove the
+            # windowed cadence (settle + full window between probes)
+            # instead of relying on wall-clock deadlines, which made
+            # the check flaky across machines of different speed.
+            record = dict(body)
+            record["t"] = time.monotonic()
+            STATE["patches"].append(record)
             if STATE["track_patches"]:
                 STATE["frequency"] = body["frequency"]
                 STATE["coreVoltage"] = body["coreVoltage"]
@@ -206,13 +212,19 @@ def main():
                 break
             time.sleep(0.1)
         freqs2 = [p["frequency"] for p in STATE["patches"][before:]]
-        # 2.0.1: the legacy support/climb path is gone. After a protective
-        # backoff the windowed policy must not run a monotonic legacy climb.
-        assert not (len(freqs2) >= 4
-                    and all(b > a for a, b in zip(freqs2, freqs2[1:]))), \
-            f"legacy climb still produced: {freqs2}"
+        # 2.0.1: the legacy support/climb path is gone. The windowed
+        # policy spaces probes by settle_s (0.5) + a full window
+        # (>= 0.6 s here); a legacy climb would PATCH every cycle
+        # (~0.2 s). v2.2.0: prove the cadence from PATCH timestamps
+        # instead of a wall-clock deadline (machine-speed dependent).
+        climb_records = STATE["patches"][before:]
+        gaps = [b["t"] - a["t"]
+                for a, b in zip(climb_records, climb_records[1:])]
+        min_windowed_gap = 0.5 + 0.6 - 0.2   # settle + window - tolerance
+        assert all(gap >= min_windowed_gap for gap in gaps), \
+            f"legacy climb cadence: {freqs2} gaps={[round(g, 2) for g in gaps]}"
         print(f"phase 2 OK: windowed policy does not legacy-climb after backoff "
-              f"{freqs2}")
+              f"{freqs2} gaps={[round(g, 2) for g in gaps]}")
 
         # phase 3: frozen hashrate -> one restart, then explicit restoration
         # of the configured 525/1150 start pair and a post-restart tuning hold.
@@ -298,8 +310,11 @@ def main():
             "no-apply tuner sent PATCH requests to the miner"
         print("phase 6 OK: no-apply rehearsal sent zero PATCH")
 
-        # phase 7: 64 C is below the 66 C hard ceiling but inside the
-        # default 3 C soft margin -> gradual backoff, not a hard overtemp.
+        # phase 7: v2.1.2 zones. 64 C sits in the ASIC freeze band
+        # (asic_zone_high 62 .. max_temp 66): NO soft-margin backoff
+        # anymore, ascent frozen, point held. The only permitted action
+        # is the in-zone voltage refinement (-10 mV), never a frequency
+        # move in either direction.
         STATE.update({"temp": 64.0, "hashRate": 2000.0, "vary": True,
                       "frequency": 600, "coreVoltage": 1160,
                       "track_patches": True, "climb_model": False,
@@ -310,16 +325,19 @@ def main():
             Alerter(cfg["global"]["status_dir"]))
         running_tuners.append(margin)
         margin.start()
-        time.sleep(1.4)
+        time.sleep(2.0)
         margin.stop()
         margin.join(timeout=5)
         assert not margin.is_alive(), "margin tuner did not stop"
-        margin_freqs = [p["frequency"] for p in STATE["patches"][before:]]
-        assert margin_freqs, "soft margin produced no PATCH"
-        assert margin_freqs[0] == 575, \
-            f"expected soft backoff from adopted 600 MHz: {margin_freqs}"
-        assert all(f < 600 for f in margin_freqs), margin_freqs
-        print(f"phase 7 OK: soft margin at 64 C backoff {margin_freqs}")
+        margin_patches = STATE["patches"][before:]
+        margin_freqs = [p["frequency"] for p in margin_patches]
+        assert all(f == 600 for f in margin_freqs), \
+            f"freeze zone must not move frequency: {margin_freqs}"
+        for p in margin_patches:
+            assert p["coreVoltage"] < 1160, \
+                f"only the -10 mV refinement may PATCH: {margin_patches}"
+        print(f"phase 7 OK: ASIC freeze zone at 64 C holds 600 MHz, "
+              f"refinement-only PATCHes {margin_patches}")
 
         # phase 8: clean stop applies the explicit safe preset last.  The
         # fake miner reports 600 MHz, capped here so no climb adds noise.
@@ -716,7 +734,8 @@ def main():
         assert perf.performance.best_average_ghs == 1720.0
         assert perf.performance.conform_pair == (850.0, 1260.0)
         patches = STATE["patches"][before[0]:]
-        assert patches and patches[0] == {"frequency": 850, "coreVoltage": 1260}
+        assert patches and (patches[0]["frequency"],
+                        patches[0]["coreVoltage"]) == (850, 1260)
         assert all(p["coreVoltage"] == 1260 for p in patches)
         stop_performance(perf)
         print("phase 15 OK: comparable higher-average window accepted")
@@ -725,20 +744,45 @@ def main():
         perf, perf_cfg, before = start_performance(
             "perf-restore", (825, 1260),
             {(825, 1260): 1659, (850, 1260): 1634, "default": 1659})
-        wait_for(lambda: perf.performance.last_decision == "restored_and_held",
-                 "lower-average candidate did not restore and hold")
+        # Phase 16: v2.2.0 a lower-average/non-conform candidate is a
+        # QUIET rejection: restore to the best pair, no hold - and the
+        # mrv777 staircase retries the same frequency at +20 mV until
+        # the voltage ceiling, then holds the conform point.
+        wait_for(lambda: any(
+            (p["frequency"], p["coreVoltage"]) == (850, 1280)
+            for p in STATE["patches"][before[0]:]),
+            "staircase did not retry the rejected frequency at +20 mV")
+        wait_for(lambda: any(
+            (p["frequency"], p["coreVoltage"]) == (850, 1300)
+            for p in STATE["patches"][before[0]:]),
+            "staircase did not reach the 1300 mV ceiling")
         patches = STATE["patches"][before[0]:]
-        assert [(p["frequency"], p["coreVoltage"]) for p in patches] == [
+        assert [(p["frequency"], p["coreVoltage"]) for p in patches[:2]] == [
             (850, 1260), (825, 1260)], patches
         assert perf.performance.best_pair == (825.0, 1260.0)
         assert perf.performance.best_average_ghs == 1659.0
-        assert "manual tuner restart" in perf.performance.hold_reason
+        assert not perf.performance.hold
+        # every PATCH after the first restore is a stair or a restore
+        for p in patches[1:]:
+            assert (p["frequency"], p["coreVoltage"]) in (
+                (825, 1260), (850, 1280), (850, 1300)), patches
+        # the last stair's rejection restores the conform pair one more
+        # time; wait for that final restore before checking stability
+        wait_for(lambda: STATE["patches"][-1]["frequency"] == 825,
+                 "final restore after the ceiling stair never landed")
+        count = len(STATE["patches"])
+        time.sleep(1.5)
+        assert len(STATE["patches"]) == count, (
+            f"staircase kept probing after the voltage ceiling: "
+            f"{STATE['patches'][count:]}")
         stop_performance(perf)
-        print("phase 16 OK: lower average restored best without support, then held")
+        print("phase 16 OK: quiet rejection + staircase 1260->1280->1300, "
+              "conform point held, no hold latch")
 
-        # Phase 17: v2.0 three-zone VR regulation. Orange (82-84 C)
-        # freezes ascent without backing off; red (>= 85 C) backs off and
-        # latches; a cool VR reading never releases the protective latch.
+        # Phase 17: v2.1.2/v2.2.0 three-zone VR regulation. Orange
+        # (82-84 C) freezes ascent without backing off; red (>= 85 C)
+        # backs off immediately in a spaced cascade with NO hold latch
+        # (fresh baseline at the new pair, resume only back in green).
         perf, perf_cfg, before = start_performance(
             "perf-vr", (825, 1260),
             {(825, 1260): 1690, (850, 1260): 1740, "default": 1690})
@@ -751,23 +795,19 @@ def main():
         assert all(p["frequency"] == 850
                    for p in STATE["patches"][probe_count:]), (
             "orange zone must not back off or probe further")
-        STATE["vrTemp"] = 86  # red zone: immediate backoff + latch
-        wait_for(lambda: perf.performance.hold and any(
+        STATE["vrTemp"] = 86  # red zone: immediate backoff, no latch
+        wait_for(lambda: any(
             p["frequency"] == 825 for p in STATE["patches"][before[0]:]),
-            "red VR zone did not back off and latch")
-        patch_count = len(STATE["patches"])
-        STATE["vrTemp"] = 55
-        STATE["performance_model"] = {"default": 1900}
-        time.sleep(0.8)
-        assert len(STATE["patches"]) == patch_count, (
-            "cool VR reading released the protective latch")
-        assert perf.performance.hold
+            "red VR zone did not back off")
+        time.sleep(0.6)
+        assert not perf.performance.hold, \
+            "protective VR backoff must not hold (v2.1.2)"
         assert perf._vr_resume_pending
         assert all(p["coreVoltage"] <= 1260
                    for p in STATE["patches"][before[0]:])
         stop_performance(perf)
-        print("phase 17 OK: orange froze, red backed off and latched, "
-              "cooling kept the latch")
+        print("phase 17 OK: orange froze, red backed off without latch, "
+              "resume pending")
 
         # Phase 18: Old 900/1190 with rejected shares gets no 1210 support.
         perf, perf_cfg, before = start_performance(
@@ -796,10 +836,13 @@ def main():
         stop_performance(perf)
         print("phase 19 OK: windowed --no-apply sent zero PATCH/restart")
 
-        # Phase 20: a VR incident returns to the explicit safe pair, waits for
+        # Phase 20: v2.1.2 reserves autonomy incidents for true
+        # protections; a reference-window collapse (silent cores at the
+        # trusted point) returns to the explicit safe pair, waits for
         # continuous valid telemetry, then resumes from a fresh baseline.
         perf, perf_cfg, before = start_performance(
-            "perf-autonomy", (825, 1260), {"default": 1600},
+            "perf-autonomy", (825, 1260),
+            {(825, 1260): 1690, (850, 1260): 1740, "default": 1690},
             safe_pair=(525, 1150),
             autonomy={"enabled": True, "recovery_s": 0.6,
                       "max_incidents": 3, "incident_window_s": 3600,
@@ -807,16 +850,19 @@ def main():
         wait_for(lambda: any(p["frequency"] == 850
                              for p in STATE["patches"][before[0]:]),
                  "autonomy phase never probed 850 MHz")
-        STATE["vrTemp"] = 81
+        # the trusted point itself collapses (68% of expected, no
+        # rejects): a true protection, unlike a quiet probe rejection
+        STATE["performance_model"] = {"default": 1200}
         wait_for(lambda: perf.autonomy.state == "recovery"
                  and (perf.freq, perf.volt) == (525.0, 1150.0),
-                 "VR incident did not return to the validated safe pair")
+                 "reference collapse did not return to the safe pair")
         # Keep the resumed baseline fixed so this phase tests recovery only.
         perf.tuning["climb_interval_s"] = 3600
         safe_patches = [p for p in STATE["patches"][before[0]:]
-                        if p == {"frequency": 525, "coreVoltage": 1150}]
+                        if (p["frequency"], p["coreVoltage"]) == (525, 1150)]
         assert safe_patches, "safe pair was never applied during recovery"
-        STATE["vrTemp"] = 55
+        # healthy telemetry again at the safe pair: 525 MHz ~ 1081 GH/s
+        STATE["performance_model"] = {(525, 1150): 1080, "default": 1600}
         wait_for(lambda: perf.autonomy.state == "normal"
                  and not perf.performance.hold,
                  "stable safe pair did not resume automatically", timeout=8)

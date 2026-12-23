@@ -242,7 +242,7 @@ class TestQuietRejections(unittest.TestCase):
         self.assertEqual(decision.action, "restore_continue")
         self.assertFalse(self.controller.hold)
 
-    def test_tuner_skips_candidate_on_cooldown(self):
+    def test_tuner_staircases_rejected_frequency_probe(self):
         t = make_tuner()
         t.freq, t.volt = 700.0, 1200.0
         t.performance.state = "ready"
@@ -250,15 +250,29 @@ class TestQuietRejections(unittest.TestCase):
         t.performance.conform_pair = (700.0, 1200.0)
         t.performance.last_verdict = "conform"
         now = 100000.0
-        # (725, 1200) was rejected 60 s ago: on cooldown.
+        # (725, 1200) was rejected 60 s ago for under-voltage: on
+        # cooldown with the stairs armed. v2.2.0: the same frequency
+        # is retried at +climb_volt_step, no 30 min wait.
         t.performance.rejected_pairs[(725.0, 1200.0)] = now - 60.0
+        t.performance.stair_pairs[(725.0, 1200.0)] = now - 60.0
         pair, kind = t._next_probe_pair(
             now, {"vrTemp": 50, "temp": 50})
-        self.assertIsNone(pair)
-        self.assertIsNone(kind)
-        # After probe_retry_s the same pair may be probed again.
+        self.assertEqual(pair, (725.0, 1220.0))
+        self.assertEqual(kind, "coarse")
+        # Every already rejected stair is skipped: 1200 and 1220 on
+        # cooldown -> the walk lands on 1240.
+        t.performance.rejected_pairs[(725.0, 1220.0)] = now - 30.0
+        t.performance.stair_pairs[(725.0, 1220.0)] = now - 30.0
+        pair, kind = t._next_probe_pair(
+            now, {"vrTemp": 50, "temp": 50})
+        self.assertEqual(pair, (725.0, 1240.0))
+        # After probe_retry_s the original pair may be probed again.
         t.performance.rejected_pairs[(725.0, 1200.0)] = (
             now - 1800.0 - 1.0)
+        t.performance.rejected_pairs.pop((725.0, 1220.0), None)
+        t.performance.rejected_pairs.pop((725.0, 1240.0), None)
+        t.performance.stair_pairs.pop((725.0, 1220.0), None)
+        t.performance.stair_pairs.pop((725.0, 1240.0), None)
         pair, kind = t._next_probe_pair(
             now, {"vrTemp": 50, "temp": 50})
         self.assertEqual(pair, (725.0, 1200.0))

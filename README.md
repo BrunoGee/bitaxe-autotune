@@ -41,9 +41,20 @@ margin, v2.0 regulates around three zones, all configurable:
 | Red | ≥ 85 °C (`max_vr_temp`) | immediate -25 MHz backoff, cascade |
 
 Backoffs never raise the voltage. Climbing resumes only after
-`resume_stability_s` (30 min) of uninterrupted green, from a fresh baseline.
+`resume_stability_s` of uninterrupted green, from a fresh baseline.
 Three backoffs from the same pair within one hour trigger a 6 h
 anti-oscillation cooldown at the lower step.
+
+### mrv777 voltage staircase (v2.2.0)
+
+A frequency probe rejected for a hashrate collapse or non-conformity
+(under-volted chip) is retried at the SAME frequency with the voltage
+raised by `climb_volt_step` (20 mV), without waiting out the probe
+cooldown: 800/1150 collapses -> 800/1170 -> 800/1190... capped by
+`max_core_voltage`. Already rejected stairs are skipped, and when the
+ceiling is reached the conform point simply holds. Rejections that are
+NOT under-voltage signatures (stable but not faster, failed refinement)
+keep the plain cooldown: more voltage would not help them.
 
 ### Conformity verdict
 
@@ -84,7 +95,8 @@ loads.
 
 ### Safety rules
 
-- The voltage is **never raised** on a backoff or a rejection.
+- The voltage is **never raised speculatively**: only the staircase
+  reacts a measured collapse, by bounded steps, under every ceiling.
 - Exploration starts from a configured known-healthy pair.
 - No invented "safe pair": a safe preset is opt-in per miner.
 - Watchdogs (hang, silent cores, hashrate, sensors) keep running during
@@ -205,9 +217,21 @@ marge douce, la 2.0 régule autour de trois zones, toutes configurables :
 | Rouge | ≥ 85 °C (`max_vr_temp`) | recul immédiat de -25 MHz, en cascade |
 
 Les reculs n'augmentent jamais la tension. La montée ne reprend qu'après
-`resume_stability_s` (30 min) de zone verte ininterrompue, depuis une
+`resume_stability_s` de zone verte ininterrompue, depuis une
 baseline fraîche. Trois reculs du même couple en une heure déclenchent un
 cooldown anti-oscillation de 6 h au cran inférieur.
+
+### Escalier de tension mrv777 (v2.2.0)
+
+Une sonde de fréquence rejetée pour effondrement ou non-conformité du
+hashrate (puce sous-voltée) est réessayée à la MÊME fréquence avec la
+tension majorée de `climb_volt_step` (20 mV), sans attendre le cooldown
+de sonde : 800/1150 effondre -> 800/1170 -> 800/1190... plafonné par
+`max_core_voltage`. Les marches déjà rejetées sont sautées, et quand le
+plafond est atteint le point conforme se tient simplement. Les rejets qui
+ne sont PAS des signatures de sous-tension (stable mais pas plus rapide,
+affinage échoué) gardent le cooldown simple : plus de tension n'y
+changerait rien.
 
 ### Verdict de conformité
 
@@ -248,7 +272,9 @@ des versions précédentes se charge toujours.
 
 ### Règles de sécurité
 
-- La tension n'est **jamais augmentée** lors d'un recul ou d'un rejet.
+- La tension n'est **jamais** augmentée spéculativement : seul
+  l'escalier réagit à un effondrement mesuré, par pas bornés,
+  sous tous les plafonds.
 - L'exploration part d'un couple sain connu configuré.
 - Aucun couple « sûr » inventé : le preset de sécurité est opt-in par
   mineur.

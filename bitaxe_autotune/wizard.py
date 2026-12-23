@@ -19,6 +19,7 @@ import concurrent.futures
 import ipaddress
 import json
 import math
+import os
 import socket
 import sys
 import urllib.request
@@ -316,6 +317,23 @@ def default_entry_answers(ip, info):
 
 # ------------------------------------------------------------------ main
 
+def _write_config(path, config):
+    """Write the generated config owner-only (v2.2.0).
+
+    The config may embed an AxeOS password (Basic auth needs it in clear
+    text), so the file is created with 0600 permissions; an existing file
+    with wider permissions is also tightened.
+    """
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        json.dump(config, fh, indent=2, ensure_ascii=False)
+        fh.write("\n")
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
+
+
 def run_dry_run(path):
     """Execute the daemon's offline config check in the current process."""
     # Lazy import keeps --scan-only independent from the daemon stack.
@@ -382,10 +400,8 @@ def main(argv=None):
     config.pop("miners", None)
     config["miners"] = miners
 
-    with open(args.out, "w", encoding="utf-8") as fh:
-        json.dump(config, fh, indent=2, ensure_ascii=False)
-        fh.write("\n")
-    print(f"\nwrote {args.out} ({len(miners)} miner(s))")
+    _write_config(args.out, config)
+    print(f"\nwrote {args.out} ({len(miners)} miner(s), permissions 0600)")
 
     # Run the same offline check as `python -m bitaxe_autotune.main ...`.
     # --dry-run returns before any API client or tuner thread is created.
