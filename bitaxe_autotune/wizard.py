@@ -289,10 +289,7 @@ def prompt_entry(ip, info):
     # v2.1: no safe pair is asked anymore.  The fallback pair is learned
     # from the tested curve at runtime (see MinerTuner._autonomy_safe_pair),
     # so it always follows the proven settings instead of a static value.
-    answers["autonomy_enabled"] = ask_choice(
-        "resume automatically after 30 minutes fully stable? (y/n)",
-        ("y", "n"), "y") == "y"
-    answers["autonomy_recovery_s"] = 90
+
     answers["password"] = ask("AxeOS web password (empty = none)", "")
     return answers
 
