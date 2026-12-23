@@ -108,18 +108,14 @@ def main(argv=None):
                   f"max {m['limits']['max_power_w']} W")
             perf = m["performance"]
             autonomy = m["autonomy"]
-            if perf["policy"] == "windowed":
-                latch = ("autonomous safe-pair recovery"
-                         if autonomy["enabled"] else "manual restart")
-                print(f"    performance: windowed mean GH/s, "
-                      f"window {perf['window_s']:g}s, "
-                      f"min samples {perf['min_samples']}, "
-                      f"minimum gain {perf['min_gain_ratio'] * 100:g}%, "
-                      f"smoothed source required={perf['require_smoothed']}, "
-                      f"protective latch={latch}")
-            else:
-                print("    performance: LEGACY single-sample/support policy, "
-                      "manual protective latch")
+            latch = ("autonomous safe-pair recovery"
+                     if autonomy["enabled"] else "manual restart")
+            print(f"    performance: windowed mean GH/s, "
+                  f"window {perf['window_s']:g}s, "
+                  f"min samples {perf['min_samples']}, "
+                  f"minimum gain {perf['min_gain_ratio'] * 100:g}%, "
+                  f"smoothed source required={perf['require_smoothed']}, "
+                  f"protective latch={latch}")
             if autonomy["enabled"]:
                 print(f"    autonomy: ON, validated safe "
                       f"{m['safe']['frequency']} MHz / "
@@ -129,7 +125,7 @@ def main(argv=None):
                       f"incidents/{autonomy['incident_window_s']:g}s")
             else:
                 print("    autonomy: OFF, manual restart after a protective hold")
-            print(f"    legacy hashrate-gain control: "
+            print(f"    hashrate-gain control: "
                   f"{'on' if m['tuning']['climb_progress_enabled'] else 'off'}, "
                   f"minimum gain {m['tuning']['climb_min_gain_ratio'] * 100:g}%, "
                   f"post-restart settle {m['tuning']['post_restart_settle_s']:g}s + "

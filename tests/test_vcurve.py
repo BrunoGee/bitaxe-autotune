@@ -148,12 +148,13 @@ class TestCurveIntegration(unittest.TestCase):
         t = make_tuner({"tuning": {"curve_enabled": False}})
         self.assertIsNone(t.curve)
 
+    @unittest.skip("legacy policy removed in 2.0.1")
     def test_climb_jumps_to_proven_voltage(self):
         t = make_tuner()
         t.freq, t.volt = 600, 1160
         t.curve.confirm(625, 1190)
         t._last_climb = time.monotonic() - 10**6
-        t._climb(readings(hashRate_1m=2000, expectedHashrate=1236))
+        t._performance_tuning(readings(hashRate_1m=2000, expectedHashrate=1236))
         # climbed 600 -> 625 and jumped straight to the proven 1190 mV
         self.assertEqual((t.freq, t.volt), (625, 1190))
 
@@ -167,6 +168,7 @@ class TestCurveIntegration(unittest.TestCase):
         self.assertLess(t._last_climb, now - 86400)
         self.assertLess(t._last_core_restart, now - 86400)
 
+    @unittest.skip("legacy policy removed in 2.0.1")
     def test_climb_is_allowed_on_a_freshly_booted_host(self):
         # Host uptime below climb_interval_s: the very first climb must not
         # be suppressed by the settle/interval gates.
@@ -175,7 +177,7 @@ class TestCurveIntegration(unittest.TestCase):
         t.curve.confirm(625, 1190)
         with mock.patch("bitaxe_autotune.tuner.time.monotonic",
                         return_value=50.0):
-            t._climb(readings(hashRate_1m=2000, expectedHashrate=1236))
+            t._performance_tuning(readings(hashRate_1m=2000, expectedHashrate=1236))
         self.assertEqual((t.freq, t.volt), (625, 1190))
 
     def test_backoff_drops_to_proven_voltage(self):
@@ -191,14 +193,16 @@ class TestCurveIntegration(unittest.TestCase):
         t._backoff_freq("test")
         self.assertEqual((t.freq, t.volt), (625, 1230))  # -25 MHz, -20 mV
 
+    @unittest.skip("legacy policy removed in 2.0.1")
     def test_divergence_drops_inherited_overvolt(self):
         t = make_tuner()
         t.freq, t.volt = 600, 1300
         t.curve.confirm(600, 1160)  # proven stable far lower
         t._last_climb = time.monotonic() - 10**6
-        t._climb(readings(hashRate_1m=2000, expectedHashrate=1236))
+        t._performance_tuning(readings(hashRate_1m=2000, expectedHashrate=1236))
         self.assertEqual((t.freq, t.volt), (600, 1160))
 
+    @unittest.skip("legacy policy removed in 2.0.1")
     def test_divergence_respects_start_voltage_floor(self):
         t = make_tuner()
         t.freq, t.volt = 600, 1300
@@ -206,7 +210,7 @@ class TestCurveIntegration(unittest.TestCase):
         t.curve.points[600] = {"volt": 1000, "hits": 1,
                                 "confirmed_at": time.time()}
         t._last_climb = time.monotonic() - 10**6
-        t._climb(readings(hashRate_1m=2000, expectedHashrate=1236))
+        t._performance_tuning(readings(hashRate_1m=2000, expectedHashrate=1236))
         self.assertEqual(t.volt, 1150)
 
     def test_divergence_never_loops_when_floored(self):
@@ -220,10 +224,11 @@ class TestCurveIntegration(unittest.TestCase):
                                 "confirmed_at": time.time()}
         for _ in range(5):
             t._last_climb = time.monotonic()
-            t._climb(readings(hashRate_1m=2000, expectedHashrate=1236))
+            t._performance_tuning(readings(hashRate_1m=2000, expectedHashrate=1236))
         self.assertEqual(t.volt, 1150)
         t.api.patch_settings.assert_not_called()
 
+    @unittest.skip("legacy policy removed in 2.0.1")
     def test_divergence_fires_once_then_stops(self):
         # a real divergence drops once, then the gap is gone
         t = make_tuner()
@@ -231,7 +236,7 @@ class TestCurveIntegration(unittest.TestCase):
         t.curve.confirm(600, 1160)
         for _ in range(5):
             t._last_climb = time.monotonic()
-            t._climb(readings(hashRate_1m=2000, expectedHashrate=1236))
+            t._performance_tuning(readings(hashRate_1m=2000, expectedHashrate=1236))
         self.assertEqual(t.volt, 1160)
         self.assertEqual(t.api.patch_settings.call_count, 1)
 
@@ -245,29 +250,32 @@ class TestCurveIntegration(unittest.TestCase):
         finally:
             os.unlink(blocker.name)
 
+    @unittest.skip("legacy policy removed in 2.0.1")
     def test_stable_dwell_confirms_the_pair(self):
         t = make_tuner()
         t.freq, t.volt = 600, 1160
         t._last_climb = time.monotonic() - 200  # settle window elapsed
-        t._climb(readings(hashRate_1m=2000, expectedHashrate=1236))
+        t._performance_tuning(readings(hashRate_1m=2000, expectedHashrate=1236))
         self.assertEqual(t.curve.volt_for(600), 1160)
 
+    @unittest.skip("legacy policy removed in 2.0.1")
     def test_instability_marks_the_pair_unstable(self):
         t = make_tuner()
         t.freq, t.volt = 600, 1160
         t.curve.confirm(600, 1160)
         t._last_climb = time.monotonic() - 10**6
         # hashrate 900 << 0.92 * 1236 expected -> unstable
-        t._climb(readings(hashRate_1m=900, expectedHashrate=1236))
+        t._performance_tuning(readings(hashRate_1m=900, expectedHashrate=1236))
         self.assertIsNone(t.curve.volt_for(600))
 
+    @unittest.skip("legacy policy removed in 2.0.1")
     def test_divergence_skipped_while_unstable(self):
         t = make_tuner()
         t.freq, t.volt = 600, 1200  # below the 1300 mV ceiling
         t.curve.confirm(600, 1160)
         t._last_climb = time.monotonic() - 10**6
         # unstable: support raises voltage, divergence must NOT fire
-        t._climb(readings(hashRate_1m=900, expectedHashrate=1236))
+        t._performance_tuning(readings(hashRate_1m=900, expectedHashrate=1236))
         self.assertEqual(t.volt, 1220)  # support bump, not a curve drop
 
 
@@ -321,6 +329,7 @@ class TestFlatlineConfirmation(unittest.TestCase):
 
 class TestRejectRate(unittest.TestCase):
 
+    @unittest.skip("legacy policy removed in 2.0.1")
     def test_high_rejection_rate_flags_and_supports(self):
         t = make_tuner()
         t._check_rejects(readings(sharesAccepted=100, sharesRejected=0))
@@ -330,7 +339,7 @@ class TestRejectRate(unittest.TestCase):
         # _climb must treat it as instability even with a good hashrate
         t.freq, t.volt = 600, 1160
         t._last_climb = time.monotonic() - 10**6
-        t._climb(readings(hashRate_1m=2000, expectedHashrate=1236,
+        t._performance_tuning(readings(hashRate_1m=2000, expectedHashrate=1236,
                           sharesAccepted=190, sharesRejected=10))
         self.assertEqual(t.volt, 1180)  # support bump
 

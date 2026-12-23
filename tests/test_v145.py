@@ -182,13 +182,14 @@ class TestExpectedHashrate(unittest.TestCase):
         expected = t.freq * 2.06
         self.assertEqual(t._expected_hashrate(info), expected)
 
+    @unittest.skip("legacy policy removed in 2.0.1")
     def test_climb_uses_api_expected_for_stability_check(self):
         t = make_tuner()
         t.freq, t.volt = 600, 1150
         t._last_climb = time.monotonic() - 10**6
         # API says 1236 GH/s expected at 600 MHz; actual 1m average is
         # 1100 GH/s -> below 0.92 * 1236 = 1137 -> support voltage raise
-        t._climb(readings(hashRate_1m=1100, expectedHashrate=1236))
+        t._performance_tuning(readings(hashRate_1m=1100, expectedHashrate=1236))
         self.assertEqual(t.volt, 1170)  # volt_step 20 bump
 
 

@@ -106,12 +106,14 @@ def begin_candidate_incident(tuner, now=0):
 
 class TestAutonomyConfig(unittest.TestCase):
 
-    def test_safe_pair_enables_autonomy_only_with_windowed_policy(self):
+    def test_safe_pair_enables_autonomy_even_with_ignored_legacy_key(self):
         cfg = load_raw({"safe": SAFE})
         self.assertTrue(cfg["miners"][0]["autonomy"]["enabled"])
         legacy = load_raw({"safe": SAFE,
                            "performance": {"policy": "legacy"}})
-        self.assertFalse(legacy["miners"][0]["autonomy"]["enabled"])
+        self.assertEqual(
+            legacy["miners"][0]["performance"]["policy"], "windowed")
+        self.assertTrue(legacy["miners"][0]["autonomy"]["enabled"])
 
     def test_no_safe_pair_keeps_manual_latch(self):
         cfg = load_raw()
@@ -119,10 +121,12 @@ class TestAutonomyConfig(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "autonomy.enabled requires"):
             load_raw({"autonomy": {"enabled": True}})
 
-    def test_explicit_autonomy_rejects_legacy_policy(self):
-        with self.assertRaisesRegex(ValueError, "performance.policy"):
-            load_raw({"safe": SAFE, "autonomy": {"enabled": True},
-                      "performance": {"policy": "legacy"}})
+    def test_explicit_autonomy_loads_with_ignored_legacy_key(self):
+        cfg = load_raw({"safe": SAFE, "autonomy": {"enabled": True},
+                        "performance": {"policy": "legacy"}})
+        self.assertTrue(cfg["miners"][0]["autonomy"]["enabled"])
+        self.assertEqual(
+            cfg["miners"][0]["performance"]["policy"], "windowed")
 
     def test_wizard_writes_simple_autonomy_choice(self):
         entry = build_entry(

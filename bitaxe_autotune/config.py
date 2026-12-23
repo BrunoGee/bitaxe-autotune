@@ -112,8 +112,9 @@ DEFAULT_TUNING = {
 }
 
 DEFAULT_PERFORMANCE = {
-    # v1.6.4 default: compare complete, equivalent smoothed-hashrate windows.
-    # "legacy" retains the pre-1.6.4 single-sample/support algorithm explicitly.
+    # 2.0.1: the only supported policy is windowed (complete, equivalent
+    # smoothed-hashrate windows). The old "legacy" key is ignored and forced
+    # to windowed for backward compatibility with older config files.
     "policy": "windowed",
     "window_s": 300,
     # v2.0 verdict window: at the default 15 s cadence this collects
@@ -496,9 +497,12 @@ def build_config(raw):
             raise ValueError(f"miners[{i}]: freq_step and volt_step must "
                              "be > 0")
         perf = entry["performance"]
-        if perf["policy"] not in ("windowed", "legacy"):
-            raise ValueError(f"miners[{i}]: performance.policy must be "
-                             "'windowed' or 'legacy'")
+        requested_policy = perf.get("policy", "windowed")
+        if requested_policy != "windowed":
+            logger.warning(
+                "miners[%d]: performance.policy=%r is ignored in 2.0.1; "
+                "forcing 'windowed'", i, requested_policy)
+        perf["policy"] = "windowed"
         perf_window = perf["window_s"]
         if not _finite_number(perf_window) or perf_window <= 0:
             raise ValueError(f"miners[{i}]: performance.window_s must be "
@@ -669,8 +673,7 @@ def build_config(raw):
 
         autonomy = entry["autonomy"]
         if not autonomy_explicit:
-            autonomy["enabled"] = (
-                safe_freq is not None and perf["policy"] == "windowed")
+            autonomy["enabled"] = safe_freq is not None
         if not isinstance(autonomy["enabled"], bool):
             raise ValueError(f"miners[{i}]: autonomy.enabled must be true or false")
         for key in ("recovery_s", "incident_window_s"):
@@ -693,10 +696,6 @@ def build_config(raw):
             raise ValueError(
                 f"miners[{i}]: autonomy.enabled requires a validated "
                 "safe.frequency and safe.coreVoltage pair")
-        if autonomy["enabled"] and perf["policy"] != "windowed":
-            raise ValueError(
-                f"miners[{i}]: autonomy.enabled requires "
-                "performance.policy='windowed'; legacy keeps the manual latch")
         cfg["miners"].append(entry)
 
     history_enabled = cfg["global"].get("history_enabled", True)

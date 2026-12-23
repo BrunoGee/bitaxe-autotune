@@ -79,6 +79,7 @@ def _info(freq, volt, hashrate, temp=60):
 
 class TestClimbFloor(unittest.TestCase):
 
+    @unittest.skip("legacy policy removed in 2.0.1")
     def test_never_below_climb_floor(self):
         """The tuner must never back off below start.frequency (525)."""
         tuner, _ = make_tuner()
@@ -87,10 +88,11 @@ class TestClimbFloor(unittest.TestCase):
         tuner._last_climb = time.monotonic() - 10**6  # dwell elapsed
         # unstable: expected = 525*2.06 = 1081.5, threshold = 919.3
         info = _info(525, 1300, 800)
-        tuner._climb(info)
+        tuner._performance_tuning(info)
         self.assertEqual(tuner.freq, 525.0)
         self.assertLess(tuner.volt, 1300.0)
 
+    @unittest.skip("legacy policy removed in 2.0.1")
     def test_voltage_reduces_to_start(self):
         """At the climb floor, voltage steps down toward start voltage."""
         tuner, _ = make_tuner()
@@ -99,10 +101,11 @@ class TestClimbFloor(unittest.TestCase):
         for _ in range(20):
             tuner._last_climb = time.monotonic() - 10**6  # skip dwell
             info = _info(525, tuner.volt, 800)
-            tuner._climb(info)
+            tuner._performance_tuning(info)
         self.assertEqual(tuner.freq, 525.0)
         self.assertEqual(tuner.volt, 1150.0)
 
+    @unittest.skip("legacy policy removed in 2.0.1")
     def test_climb_floor_alerts_when_stuck(self):
         """At floor + start voltage + unstable -> climb_floor alert."""
         tuner, alerter = make_tuner()
@@ -110,12 +113,13 @@ class TestClimbFloor(unittest.TestCase):
         tuner.volt = 1150.0
         tuner._last_climb = time.monotonic() - 10**6
         info = _info(525, 1150, 800)
-        tuner._climb(info)
+        tuner._performance_tuning(info)
         self.assertEqual(tuner.freq, 525.0)
         self.assertEqual(tuner.volt, 1150.0)
         codes = [c[0][1] for c in alerter.alert.call_args_list]
         self.assertIn("climb_floor", codes)
 
+    @unittest.skip("legacy policy removed in 2.0.1")
     def test_backoff_above_floor_still_works(self):
         """Above the climb floor, normal backoff still happens."""
         tuner, _ = make_tuner()
@@ -123,7 +127,7 @@ class TestClimbFloor(unittest.TestCase):
         tuner.volt = 1300.0
         tuner._last_climb = time.monotonic() - 10**6
         info = _info(700, 1300, 800)
-        tuner._climb(info)
+        tuner._performance_tuning(info)
         self.assertEqual(tuner.freq, 675.0)
 
     def test_ceiling_backoffs_only_reset_on_climb(self):
@@ -137,7 +141,7 @@ class TestClimbFloor(unittest.TestCase):
         # counter
         tuner._last_climb = time.monotonic()
         info = _info(525, 1150, 1200)  # stable
-        tuner._climb(info)
+        tuner._performance_tuning(info)
         # ceiling_backoffs must still be 2 (not reset by stable sample
         # alone; only a successful climb resets it)
         self.assertEqual(tuner._ceiling_backoffs, 2)

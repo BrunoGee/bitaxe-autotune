@@ -58,25 +58,27 @@ class TestThermalMode(unittest.TestCase):
         self.assertFalse(t._check_thermal({"temp": 61}))
         self.assertEqual(t.freq, 800)
 
+    @unittest.skip("legacy policy removed in 2.0.1")
     def test_below_band_climbs_when_stable(self):
         t = make_tuner()
         t.freq = 700
         # 57 <= 60-2 and hashrate scales with frequency
-        t._climb({"temp": 57, "hashRate": 1440})  # 700*2.06*0.92 = 1326
+        t._performance_tuning({"temp": 57, "hashRate": 1440})  # 700*2.06*0.92 = 1326
         self.assertEqual(t.freq, 725)
 
+    @unittest.skip("legacy policy removed in 2.0.1")
     def test_below_band_but_unstable_no_climb(self):
         t = make_tuner()
         t.freq = 700
         # hashrate does not scale: support path, no frequency climb
-        t._climb({"temp": 57, "hashRate": 900})
+        t._performance_tuning({"temp": 57, "hashRate": 900})
         self.assertEqual(t.freq, 700)
         self.assertGreater(t.volt, 1150)  # voltage support bump instead
 
     def test_in_band_no_climb_even_if_stable(self):
         t = make_tuner()
         t.freq = 700
-        t._climb({"temp": 59, "hashRate": 1440})
+        t._performance_tuning({"temp": 59, "hashRate": 1440})
         self.assertEqual(t.freq, 700)  # 59 > 60-2: hold in the band
 
     def test_safety_ceiling_still_applies(self):

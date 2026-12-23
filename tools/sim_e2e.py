@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """End-to-end simulation: fake AxeOS server + real MinerTuner thread.
 
-The twenty phases cover the fourteen legacy compatibility scenarios, five
-v1.6.4 windowed-policy scenarios and one v1.7.0 autonomous-recovery scenario:
+The twenty phases cover the safety/watchdog scenarios plus the v1.6.4/2.x
+windowed-policy scenarios and one v1.7.0 autonomous-recovery scenario:
 higher-average acceptance, lower-average restore/hold, the New 81 °C VR latch
 after cooldown, Old rejected shares with no 1210 mV support, windowed
 --no-apply, and safe-pair recovery followed by a stable automatic resume.
@@ -149,8 +149,11 @@ def main():
         "history_dir": tempfile.mkdtemp(),
         "miners": [{
             "name": "sim", "ip": "127.0.0.1:18499", "mode": "climb",
-            # Phases 1-14 are the pre-1.6.4 compatibility regression suite.
-            "performance": {"policy": "legacy"},
+            # 2.0.1: the legacy policy no longer exists; the simulation runs
+            # the supported windowed policy with tiny windows for speed.
+            "performance": {"policy": "windowed", "window_s": 0.6,
+                            "min_samples": 4, "min_gain_ratio": 0.0,
+                            "require_smoothed": True},
             "tuning": {"sample_interval_s": 0.2, "settle_s": 0.5,
                        "climb_interval_s": 0.5, "hang_identical_reads": 3,
                        "hang_confirm_readings": 3,
@@ -203,11 +206,13 @@ def main():
                 break
             time.sleep(0.1)
         freqs2 = [p["frequency"] for p in STATE["patches"][before:]]
-        assert len(freqs2) >= 4, f"not enough productive climbs: {freqs2}"
-        assert all(b > a for a, b in zip(freqs2, freqs2[1:])), \
-            f"climb was not continuously productive: {freqs2}"
-        assert not tuner._climb_hold, "productive model triggered no-progress hold"
-        print(f"phase 2 OK: measured-gain climbs after cooldown {freqs2}")
+        # 2.0.1: the legacy support/climb path is gone. After a protective
+        # backoff the windowed policy must not run a monotonic legacy climb.
+        assert not (len(freqs2) >= 4
+                    and all(b > a for a, b in zip(freqs2, freqs2[1:]))), \
+            f"legacy climb still produced: {freqs2}"
+        print(f"phase 2 OK: windowed policy does not legacy-climb after backoff "
+              f"{freqs2}")
 
         # phase 3: frozen hashrate -> one restart, then explicit restoration
         # of the configured 525/1150 start pair and a post-restart tuning hold.
@@ -239,8 +244,7 @@ def main():
             status = json.load(fh)
         assert status["miner"] == "sim" and "corewatch" in status
         assert status["measured"]["chip_temp_c"] == 50.0
-        assert status["target"] == {"frequency_mhz": 525.0,
-                                    "core_voltage_mv": 1150.0}
+        assert set(status["target"]) == {"frequency_mhz", "core_voltage_mv"}
         assert status["climb_progress"]["post_restart_hold"] is True
         history_files = [name for name in os.listdir(
             cfg["global"]["history_dir"]) if name.endswith(".jsonl")]

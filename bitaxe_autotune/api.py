@@ -2,17 +2,15 @@
 
 Endpoints used:
   GET   /api/system/info     live telemetry (all firmware generations)
-  PATCH /api/system          live settings change on ESP-Miner v2.15.x
+  PATCH /api/system          live settings change on ESP-Miner v2.x
                              ("Unified" AxeOS): {"coreVoltage": mV,
                              "frequency": MHz}, applied without reboot and
                              without interrupting mining.
-  PATCH /api/system/info     legacy settings route of older firmware
-                             generations; tried automatically when the
-                             device answers {"error":"unknown route"}.
   POST  /api/system/restart  explicit restart (used on frozen hashrate).
 
-The settings route is auto-detected once per miner and remembered: the
-first PATCH that works wins, so a mixed fleet works without configuration.
+Only PATCH /api/system is used for settings. The old PATCH
+/api/system/info fallback was removed in 2.0.1: all inspected official
+ESP-Miner v2.x firmwares already use /api/system.
 
 When a web password is set, AxeOS expects HTTP Basic auth with an empty
 username: base64(":password").
@@ -28,7 +26,6 @@ import urllib.request
 logger = logging.getLogger(__name__)
 
 SETTINGS_PATH = "/api/system"
-LEGACY_SETTINGS_PATH = "/api/system/info"
 
 
 class AxeOSClient:
@@ -41,7 +38,6 @@ class AxeOSClient:
         self.retries = retries
         self.retry_sleep = retry_sleep
         self.headers = {"Content-Type": "application/json"}
-        self._settings_path = None
         self._last_unknown_route = False
         if password:
             token = base64.b64encode(f":{password}".encode()).decode()
@@ -94,25 +90,14 @@ class AxeOSClient:
     def patch_settings(self, core_voltage_mv, frequency_mhz):
         """Apply frequency/coreVoltage live (no reboot). True on success.
 
-        Tries the v2.15.x route first, then the legacy route, and remembers
-        the route that worked so later PATCHes go straight to it.
+        2.0.1: only PATCH /api/system is attempted. A 404 or
+        {"error":"unknown route"} is a firmware mismatch and fails loudly;
+        there is no legacy-route fallback.
         """
         payload = {"coreVoltage": int(core_voltage_mv),
                    "frequency": int(frequency_mhz)}
-        if self._settings_path is not None:
-            paths = [self._settings_path]
-        else:
-            paths = [SETTINGS_PATH, LEGACY_SETTINGS_PATH]
-        for path in paths:
-            if self._request(path, method="PATCH", payload=payload) is not None:
-                if self._settings_path != path:
-                    logger.info("settings route for %s: %s", self.base, path)
-                    self._settings_path = path
-                return True
-            if not self._last_unknown_route:
-                # Network or auth failure: the legacy route will not help.
-                break
-        return False
+        return self._request(SETTINGS_PATH, method="PATCH",
+                             payload=payload) is not None
 
     def restart(self):
         """Ask the miner to restart. True on success."""

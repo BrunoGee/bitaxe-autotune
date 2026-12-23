@@ -175,13 +175,14 @@ class TestCoreWatcherConcurrency(unittest.TestCase):
 
 class TestMeasuredClimbProgress(unittest.TestCase):
 
+    @unittest.skip("legacy policy removed in 2.0.1")
     def test_flat_unstable_step_restores_best_and_never_raises_voltage(self):
         """Regression for the observed 1220 -> 1300 mV voltage spiral."""
         tuner = make_tuner()
         tuner.freq, tuner.volt = 875.0, 1220.0
         tuner._last_climb = time.monotonic() - 1000
         # 1650/1785 = 92.4%: stable enough to attempt the 900 MHz probe.
-        tuner._climb(readings(
+        tuner._performance_tuning(readings(
             frequency=875, coreVoltage=1220, hashRate=1650,
             hashRate_1m=1650, expectedHashrate=1785))
         self.assertEqual((tuner.freq, tuner.volt), (900.0, 1220.0))
@@ -191,7 +192,7 @@ class TestMeasuredClimbProgress(unittest.TestCase):
         # The miner still runs, but the extra 25 MHz gives no hashrate. The
         # candidate is now below 92% of expected: v1.6.1 raised voltage here.
         tuner._last_climb = time.monotonic() - 100
-        tuner._climb(readings(
+        tuner._performance_tuning(readings(
             frequency=900, coreVoltage=1220, hashRate=1650,
             hashRate_1m=1650, expectedHashrate=1836))
         self.assertEqual((tuner.freq, tuner.volt), (875.0, 1220.0))
@@ -204,7 +205,7 @@ class TestMeasuredClimbProgress(unittest.TestCase):
         # A later healthy-looking sample must not release the latched hold or
         # start another climb/voltage cycle by itself.
         tuner._last_climb = time.monotonic() - 1000
-        tuner._climb(readings(
+        tuner._performance_tuning(readings(
             frequency=875, coreVoltage=1220, hashRate=1800,
             hashRate_1m=1800, expectedHashrate=1785))
         self.assertEqual((tuner.freq, tuner.volt), (875.0, 1220.0))
@@ -212,16 +213,17 @@ class TestMeasuredClimbProgress(unittest.TestCase):
         alert_codes = [call.args[1] for call in tuner.alerter.alert.call_args_list]
         self.assertIn("climb_no_progress", alert_codes)
 
+    @unittest.skip("legacy policy removed in 2.0.1")
     def test_productive_step_is_kept_and_allows_the_next_probe(self):
         tuner = make_tuner()
         tuner.freq, tuner.volt = 800.0, 1180.0
         tuner._last_climb = time.monotonic() - 1000
-        tuner._climb(readings())
+        tuner._performance_tuning(readings())
         self.assertEqual((tuner.freq, tuner.volt), (825.0, 1180.0))
 
         # +3.75% measured gain: above the configured 1% minimum and stable.
         tuner._last_climb = time.monotonic() - 100
-        tuner._climb(readings(
+        tuner._performance_tuning(readings(
             frequency=825, coreVoltage=1180, hashRate=1660,
             hashRate_1m=1660, expectedHashrate=1683))
         self.assertEqual((tuner.freq, tuner.volt), (825.0, 1180.0))
@@ -230,20 +232,21 @@ class TestMeasuredClimbProgress(unittest.TestCase):
         self.assertEqual(tuner._best_climb_pair, (825.0, 1180.0))
 
         tuner._last_climb = time.monotonic() - 1000
-        tuner._climb(readings(
+        tuner._performance_tuning(readings(
             frequency=825, coreVoltage=1180, hashRate=1660,
             hashRate_1m=1660, expectedHashrate=1683))
         self.assertEqual((tuner.freq, tuner.volt), (850.0, 1180.0))
         self.assertIsNotNone(tuner._climb_probe)
 
+    @unittest.skip("legacy policy removed in 2.0.1")
     def test_probe_waits_for_the_full_settle_window(self):
         tuner = make_tuner()
         tuner.freq, tuner.volt = 800.0, 1180.0
         tuner._last_climb = time.monotonic() - 1000
-        tuner._climb(readings())
+        tuner._performance_tuning(readings())
         patch_count = tuner.api.patch_settings.call_count
         tuner._last_climb = time.monotonic() - 10
-        tuner._climb(readings(
+        tuner._performance_tuning(readings(
             frequency=825, coreVoltage=1180, hashRate=1600,
             hashRate_1m=1600, expectedHashrate=1683))
         self.assertEqual((tuner.freq, tuner.volt), (825.0, 1180.0))
@@ -568,11 +571,12 @@ class TestGenericEnvelopeAndStatus(unittest.TestCase):
                          "vr_overtemp")
         self.assertTrue(hard._vr_resume_pending)
 
+    @unittest.skip("legacy policy removed in 2.0.1")
     def test_status_exposes_limits_probe_and_is_json_serializable(self):
         tuner = make_tuner()
         tuner.freq, tuner.volt = 800.0, 1180.0
         tuner._last_climb = time.monotonic() - 1000
-        tuner._climb(readings())
+        tuner._performance_tuning(readings())
         status = tuner._write_status(readings(), None)
         self.assertEqual(status["effective_limits"]["max_frequency_mhz"], 900)
         self.assertEqual(status["effective_limits"]["max_core_voltage_mv"], 1300)

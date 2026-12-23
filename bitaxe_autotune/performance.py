@@ -101,9 +101,14 @@ class WindowResult:
 class HashrateWindow:
     """Collect one uninterrupted, fixed-pair, fixed-source sample window."""
 
-    def __init__(self, window_s: float, min_samples: int):
+    def __init__(self, window_s: float, min_samples: int,
+                 max_gap_s: Optional[float] = None):
         self.window_s = float(window_s)
         self.min_samples = int(min_samples)
+        if max_gap_s is None:
+            max_gap_s = max(2.0, 2.0 * self.window_s /
+                            max(1, self.min_samples - 1))
+        self.max_gap_s = float(max_gap_s)
         self.reset()
 
     def reset(self, reason: str = "") -> None:
@@ -124,6 +129,18 @@ class HashrateWindow:
         if self.started is None or now < self.started:
             self.reset("non-monotonic sample time")
             return None
+        # 2.0.1: a window is only valid if samples are contiguous. Elapsed time
+        # alone is not enough: any gap larger than max_gap_s restarts the
+        # window from zero (test repro: 3 samples over 1015 s must not pass
+        # as a 30 s window).
+        if self.samples:
+            gap = float(now) - float(self.samples[-1][0])
+            if gap > self.max_gap_s:
+                self.reset(f"measurement gap {gap:.1f}s > "
+                           f"{self.max_gap_s:.1f}s")
+                self.pair = pair
+                self.source = source
+                self.started = float(now)
         expected = (float(expected_hashrate)
                     if _finite_positive(expected_hashrate) else None)
         self.samples.append((float(now), float(hashrate), expected))
@@ -159,6 +176,7 @@ class HashrateWindow:
             "samples": len(values),
             "min_samples": self.min_samples,
             "configured_window_s": self.window_s,
+            "max_gap_s": self.max_gap_s,
             "average_ghs": sum(values) / len(values) if values else None,
             "last_invalid_reason": self.last_invalid_reason,
         }
@@ -187,7 +205,10 @@ class HashrateController:
         self.conform_pair: Optional[Pair] = None
         self.conform_result: Optional[WindowResult] = None
         self.last_verdict: Optional[str] = None
-        self.window = HashrateWindow(self.window_s, self.min_samples)
+        self.window = HashrateWindow(
+            self.window_s, self.min_samples,
+            max_gap_s=max(2.0 * self.sample_interval_s,
+                          2.0 * self.window_s / max(1, self.min_samples - 1)))
         self.state = "baseline"
         self.best_pair: Optional[Pair] = None
         self.best_result: Optional[WindowResult] = None
@@ -230,6 +251,10 @@ class HashrateController:
         self.evaluation_pair = None
         self.last_result = None
         self.unstable_pair = None
+        # 2.0.1: a reset also drops the sticky conformance target, so a later
+        # restore can never aim at a point that was only previously certified.
+        self.conform_pair = None
+        self.conform_result = None
         self._restore_hold_reason = ""
         if not self.hold:
             self.state = "baseline"
@@ -460,6 +485,12 @@ class HashrateController:
         # v2.0 conformity verdict against the firmware's expectedHashrate.
         verdict, ratio = self._conformity(result)
         self.last_verdict = verdict
+        # 2.0.1: certification is not sticky. If the point that was trusted
+        # just measured non_conform/collapse, drop it as a restore target.
+        if (verdict in ("non_conform", "collapse")
+                and self.conform_pair == pair):
+            self.conform_pair = None
+            self.conform_result = None
         if verdict == "collapse":
             reason = (
                 f"median {result.median_ghs:.1f} GH/s is {ratio * 100:.0f}% "

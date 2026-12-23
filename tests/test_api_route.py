@@ -1,4 +1,4 @@
-"""Tests for the AxeOS settings route: v2.15.x first, legacy fallback."""
+"""Tests for the AxeOS settings route: PATCH /api/system only (2.0.1)."""
 
 import io
 import json
@@ -6,8 +6,7 @@ import unittest
 import urllib.error
 from unittest import mock
 
-from bitaxe_autotune.api import (AxeOSClient, LEGACY_SETTINGS_PATH,
-                                 SETTINGS_PATH)
+from bitaxe_autotune.api import AxeOSClient, SETTINGS_PATH
 
 
 def _ok(body="{}"):
@@ -28,37 +27,37 @@ def _http_error(code, body=""):
 
 class PatchSettingsRouteTests(unittest.TestCase):
 
-    def test_modern_route_first_and_remembered(self):
+    def test_patch_uses_only_system_route(self):
         client = AxeOSClient("1.2.3.4", retries=2)
         with mock.patch("urllib.request.urlopen", return_value=_ok()) as up:
             self.assertTrue(client.patch_settings(1300, 850))
             self.assertEqual(up.call_count, 1)
             self.assertIn(SETTINGS_PATH, up.call_args[0][0].full_url)
-            # second call goes straight to the remembered route
             self.assertTrue(client.patch_settings(1280, 850))
             self.assertEqual(up.call_count, 2)
-            self.assertIn(SETTINGS_PATH, up.call_args[0][0].full_url)
+            for call in up.call_args_list:
+                self.assertIn(SETTINGS_PATH, call[0][0].full_url)
+                self.assertNotIn("/api/system/info", call[0][0].full_url)
 
-    def test_fallback_to_legacy_on_unknown_route(self):
-        client = AxeOSClient("1.2.3.4", retries=2)
-        side = [_http_error(404, '{"error":"unknown route"}'), _ok(), _ok()]
-        with mock.patch("urllib.request.urlopen", side_effect=side) as up:
-            self.assertTrue(client.patch_settings(1300, 850))
-            self.assertEqual(up.call_count, 2)
-            self.assertIn(SETTINGS_PATH, up.call_args_list[0][0][0].full_url)
-            self.assertIn(LEGACY_SETTINGS_PATH, up.call_args_list[1][0][0].full_url)
-            # route is remembered: next call is legacy only
-            self.assertTrue(client.patch_settings(1280, 850))
-            self.assertEqual(up.call_count, 3)
-            self.assertIn(LEGACY_SETTINGS_PATH, up.call_args[0][0].full_url)
+    def test_unknown_route_fails_without_fallback(self):
+        client = AxeOSClient("1.2.3.4", retries=3)
+        with mock.patch(
+                "urllib.request.urlopen",
+                side_effect=_http_error(404, '{"error":"unknown route"}')) as up:
+            self.assertFalse(client.patch_settings(1300, 850))
+            self.assertEqual(up.call_count, 1)
+            for call in up.call_args_list:
+                self.assertNotIn("/api/system/info", call[0][0].full_url)
 
-    def test_body_marker_alone_triggers_fallback(self):
-        """Some stacks answer 200-family codes; the body marker decides."""
-        client = AxeOSClient("1.2.3.4", retries=2)
-        side = [_http_error(500, '{"error":"unknown route"}'), _ok()]
-        with mock.patch("urllib.request.urlopen", side_effect=side) as up:
-            self.assertTrue(client.patch_settings(1300, 850))
-            self.assertEqual(up.call_count, 2)
+    def test_body_marker_alone_fails_without_fallback(self):
+        client = AxeOSClient("1.2.3.4", retries=3)
+        with mock.patch(
+                "urllib.request.urlopen",
+                side_effect=_http_error(500, '{"error":"unknown route"}')) as up:
+            self.assertFalse(client.patch_settings(1300, 850))
+            self.assertEqual(up.call_count, 1)
+            for call in up.call_args_list:
+                self.assertNotIn("/api/system/info", call[0][0].full_url)
 
     def test_no_fallback_on_network_error(self):
         client = AxeOSClient("1.2.3.4", retries=1)

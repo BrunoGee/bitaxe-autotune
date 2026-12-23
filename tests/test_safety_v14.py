@@ -74,7 +74,7 @@ class TestSoftMargins(unittest.TestCase):
         self.assertEqual(t.freq, 800)
         t.api.patch_settings.assert_not_called()
         # The hold blocks only climbing, not the other watchdogs.
-        t._climb(info)
+        t._performance_tuning(info)
         self.assertEqual(t.freq, 800)
 
     def test_margin_dwell_does_not_hide_hang_watchdog(self):

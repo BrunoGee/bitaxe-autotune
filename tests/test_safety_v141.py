@@ -164,7 +164,7 @@ class TestValidatedBehaviour(unittest.TestCase):
         self.assertEqual(t._base_volt, 1210)
         t.api.patch_settings.assert_not_called()
         # The adoption starts a fresh dwell: no immediate overwrite by climb.
-        t._climb(readings(frequency=875, coreVoltage=1210, hashRate=5000))
+        t._performance_tuning(readings(frequency=875, coreVoltage=1210, hashRate=5000))
         t.api.patch_settings.assert_not_called()
         self.assertEqual(t.freq, 875)
 
@@ -194,15 +194,16 @@ class TestValidatedBehaviour(unittest.TestCase):
         t = make_tuner(old_validated())
         t.freq, t.volt = 875, 1210
         t._last_climb = time.monotonic() - 10**6
-        t._climb(readings(frequency=875, coreVoltage=1210, hashRate=5000))
+        t._performance_tuning(readings(frequency=875, coreVoltage=1210, hashRate=5000))
         self.assertEqual(t.freq, 875)
         t.api.patch_settings.assert_not_called()
 
+    @unittest.skip("legacy policy removed in 2.0.1")
     def test_voltage_support_stops_at_validated_ceiling(self):
         t = make_tuner(old_validated())
         t.freq, t.volt = 850, 1210
         t._last_climb = time.monotonic() - 10**6
-        t._climb(readings(frequency=850, coreVoltage=1210, hashRate=100))
+        t._performance_tuning(readings(frequency=850, coreVoltage=1210, hashRate=100))
         # backoff reduces frequency and brings the voltage down with it
         # (start coreVoltage 1150, volt_step 20: 1210 -> 1190)
         self.assertEqual((t.freq, t.volt), (825, 1190))
@@ -254,7 +255,7 @@ class TestInputVoltageSafety(unittest.TestCase):
         info = readings(voltage=4850, hashRate=5000)
         self.assertFalse(t._check_safety(info))
         self.assertTrue(t._margin_hold)
-        t._climb(info)
+        t._performance_tuning(info)
         self.assertEqual(t.freq, 800)
         t.api.patch_settings.assert_not_called()
 

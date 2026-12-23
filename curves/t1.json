@@ -1,0 +1,12 @@
+{
+  "name": "t1",
+  "mac": null,
+  "points": {
+    "525": {
+      "volt": 1150,
+      "hits": 1,
+      "confirmed_at": 1798019963.2927132
+    }
+  },
+  "unstable": {}
+}

@@ -52,6 +52,7 @@ class TestVoltageRefinement(unittest.TestCase):
         self.t.performance.state = "ready"
         self.t.performance.best_pair = (850.0, 1280.0)
         self.t.performance.conform_pair = (850.0, 1280.0)
+        self.t.performance.last_verdict = "conform"
 
     def test_due_refinement_lowers_voltage_at_same_frequency(self):
         self.steady()

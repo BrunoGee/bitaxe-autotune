@@ -330,19 +330,17 @@ class TestV164TunerIntegration(unittest.TestCase):
         self.assertFalse(tuner.performance.hold)
         tuner.api.patch_settings.assert_not_called()
 
-    def test_legacy_policy_is_explicit_compatibility_mode(self):
+    def test_legacy_policy_is_ignored_and_forced_windowed(self):
         tuner = make_tuner({"performance": {"policy": "legacy"}})
-        self.assertIsNone(tuner.performance)
-        with mock.patch.object(tuner, "_climb") as legacy, \
-                mock.patch.object(tuner, "_performance_tuning") as windowed:
+        self.assertIsNotNone(tuner.performance)
+        with mock.patch.object(tuner, "_performance_tuning") as windowed:
             tuner._tuning_step({"hashRate_1m": 1600})
-            legacy.assert_called_once()
-            windowed.assert_not_called()
+            windowed.assert_called_once()
 
 
 class TestV164Config(unittest.TestCase):
 
-    def test_windowed_is_default_and_legacy_is_opt_in(self):
+    def test_windowed_is_default_and_legacy_is_forced_to_windowed(self):
         miner = copy.deepcopy(BASE_MINER)
         del miner["performance"]
         with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as fh:
@@ -354,11 +352,10 @@ class TestV164Config(unittest.TestCase):
             os.unlink(path)
         self.assertEqual(cfg["miners"][0]["performance"]["policy"], "windowed")
         self.assertEqual(load_raw({"performance": {"policy": "legacy"}})
-                         ["miners"][0]["performance"]["policy"], "legacy")
+                         ["miners"][0]["performance"]["policy"], "windowed")
 
     def test_invalid_performance_values_are_rejected(self):
         cases = [
-            ({"policy": "automatic"}, "policy"),
             ({"window_s": 0}, "window_s"),
             ({"window_s": True}, "window_s"),
             ({"min_samples": 1}, "min_samples"),

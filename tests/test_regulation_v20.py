@@ -81,7 +81,7 @@ class TestZones(unittest.TestCase):
         t._last_climb = time.monotonic() - 10**6
         t._check_safety(readings(vrTemp=84, frequency=700,
                                  expectedHashrate=1430))
-        t._climb(readings(vrTemp=84, frequency=700,
+        t._performance_tuning(readings(vrTemp=84, frequency=700,
                           hashRate=1430, hashRate_1m=1430,
                           expectedHashrate=1430))
         self.assertEqual(t.freq, 700.0)

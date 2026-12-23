@@ -5,8 +5,7 @@ Four modes:
                windows by mean GH/s and restores the best measured pair after
                a worse candidate. v1.7.0 autonomy can recover through an
                explicit safe pair; otherwise protective events keep the
-               v1.6.4 manual latch. performance.policy="legacy" keeps the
-               pre-1.6.4 algorithm.
+               v1.6.4 manual latch. The pre-1.6.4 "legacy" policy was removed in 2.0.1.
   thermal    - regulate frequency around a target chip temperature.
   hold       - keep fixed settings, watchdogs only.
   efficiency - minimise measured J/TH with reversible frequency/voltage steps
@@ -16,7 +15,7 @@ In every mode the watchdogs stay active: chip/VR temperature ceilings,
 power cap, 5V input rail, frozen/low hashrate, silent hash domains and
 silent-core detection via the WebSocket log stream. Low-hashrate/domain
 restarts use boot/cooldown suppression fed by every successful restart; the
-legacy hang/CoreWatcher policies keep their own timing. Daily JSONL history
+hang/CoreWatcher policies keep their own timing. Daily JSONL history
 uses an explicit secret-free whitelist. An optional per-miner ``validated``
 envelope bounds every target and rejects
 external out-of-envelope settings without hardcoding a particular Bitaxe.
@@ -105,21 +104,22 @@ class MinerTuner(threading.Thread):
         self.efficiency = None
         self.performance_cfg = miner_cfg.get("performance", {})
         self.regulation = miner_cfg.get("regulation") or {}
-        self.performance = None
-        if self.performance_cfg.get("policy", "windowed") == "windowed":
-            self.performance = HashrateController(
-                window_s=float(self.performance_cfg.get("window_s", 300)),
-                min_samples=int(self.performance_cfg.get("min_samples", 5)),
-                min_gain_ratio=float(
-                    self.performance_cfg.get("min_gain_ratio", 0.0)),
-                sample_interval_s=float(
-                    self.tuning.get("sample_interval_s", 15)),
-                require_smoothed=bool(
-                    self.performance_cfg.get("require_smoothed", True)),
-                conform_min_ratio=float(
-                    self.regulation.get("conform_min_ratio", 0.98)),
-                collapse_ratio=float(
-                    self.regulation.get("collapse_ratio", 0.85)))
+        # 2.0.1: legacy policy removed; windowed is always used. A config
+        # file still containing policy="legacy" is ignored by config.py and
+        # forced to windowed with a warning.
+        self.performance = HashrateController(
+            window_s=float(self.performance_cfg.get("window_s", 300)),
+            min_samples=int(self.performance_cfg.get("min_samples", 5)),
+            min_gain_ratio=float(
+                self.performance_cfg.get("min_gain_ratio", 0.0)),
+            sample_interval_s=float(
+                self.tuning.get("sample_interval_s", 15)),
+            require_smoothed=bool(
+                self.performance_cfg.get("require_smoothed", True)),
+            conform_min_ratio=float(
+                self.regulation.get("conform_min_ratio", 0.98)),
+            collapse_ratio=float(
+                self.regulation.get("collapse_ratio", 0.85)))
         self.autonomy = AutonomyController(miner_cfg.get("autonomy", {}))
         if self.performance is not None:
             self.performance.automatic_recovery = self.autonomy.enabled
@@ -977,13 +977,18 @@ class MinerTuner(threading.Thread):
         # new frequency, drop straight to it (immediate power/heat cut);
         # otherwise converge toward the start voltage step by step.
         start_volt = float(self.cfg["start"]["coreVoltage"])
+        old_volt = float(self.volt)
         curve_volt = (self.curve.volt_for(new_freq)
                       if self.curve is not None else None)
-        if curve_volt is not None and curve_volt < self.volt:
+        if curve_volt is not None and curve_volt < old_volt:
+            # 2.0.1 decision: during a protective backoff the voltage may only
+            # follow the learned curve downward, never increase.
             self.volt = max(curve_volt, start_volt)
-        elif self.volt > start_volt:
-            self.volt = max(self.volt - int(self.tuning["volt_step"]),
+        elif old_volt > start_volt:
+            self.volt = max(old_volt - int(self.tuning["volt_step"]),
                             start_volt)
+        if self.volt > old_volt:
+            self.volt = old_volt
         self.freq = new_freq
         return self._apply(reason)
 
@@ -1516,247 +1521,7 @@ class MinerTuner(threading.Thread):
             return float(api_expected)
         return self.freq * float(self.tuning["gh_per_mhz"])
 
-    def _evaluate_climb_probe(self, info, hashrate, expected):
-        """Judge a frequency step by its measured gain, not by expectation.
 
-        Returns True when the probe is still settling or was just resolved;
-        in both cases the caller must not run the legacy support/climb path.
-        """
-        probe = self._climb_probe
-        if probe is None:
-            return False
-        now = time.monotonic()
-        settle = float(self.tuning.get("settle_s", 90))
-        if now - self._last_climb < settle:
-            return True
-
-        previous_hashrate = float(probe["previous_hashrate"])
-        gain_ratio = ((hashrate - previous_hashrate) / previous_hashrate
-                      if previous_hashrate > 0 else 0.0)
-        min_gain = float(self.tuning.get("climb_min_gain_ratio", 0.01))
-        stable = (hashrate >= expected * float(self.tuning["stability_ratio"])
-                  and not self._rejects_unstable)
-        candidate_pair = (float(self.freq), float(self.volt))
-        if stable and gain_ratio >= min_gain:
-            # Productive step: keep it and make it the new reference. No new
-            # climb happens in this same cycle; the normal dwell still applies.
-            self._climb_probe = None
-            self._remember_best_climb(hashrate)
-            if self.curve is not None:
-                self.curve.confirm(self.freq, self.volt)
-            logger.info(
-                "%s: frequency probe gained %.2f%% (%.1f -> %.1f GH/s), "
-                "keeping %.0f MHz / %.0f mV",
-                self.cfg["name"], gain_ratio * 100.0, previous_hashrate,
-                hashrate, self.freq, self.volt)
-            return True
-
-        # Flat, regressing or unstable candidate: never add voltage to rescue
-        # it. Restore the best settled pair seen during this tuning run.
-        if not stable and self.curve is not None:
-            self.curve.mark_unstable(self.freq, self.volt)
-        best_pair = probe.get("best_pair") or probe["previous_pair"]
-        best_hashrate = probe.get("best_hashrate")
-        self.freq, self.volt = float(best_pair[0]), float(best_pair[1])
-        self._base_volt = self.volt
-        reason = (f"no hashrate gain ({gain_ratio * 100:.2f}% vs required "
-                  f"{min_gain * 100:.2f}%), restoring best stable pair")
-        applied = self._apply(reason)
-        self._climb_hold = True
-        self._climb_hold_reason = (
-            f"probe {candidate_pair[0]:.0f} MHz / {candidate_pair[1]:.0f} mV "
-            f"gave {hashrate:.1f} GH/s vs {previous_hashrate:.1f} GH/s "
-            f"previously; restored {self.freq:.0f} MHz / "
-            f"{self.volt:.0f} mV")
-        self.alerter.alert(
-            self.cfg["name"], "climb_no_progress", self._climb_hold_reason
-            + ("; climbing held" if applied else
-               "; restore PATCH failed, climbing held"),
-            data={
-                "previous_hashrate_ghs": previous_hashrate,
-                "candidate_hashrate_ghs": hashrate,
-                "gain_ratio": gain_ratio,
-                "required_gain_ratio": min_gain,
-                "candidate_pair": candidate_pair,
-                "restored_pair": (self.freq, self.volt),
-                "best_hashrate_ghs": best_hashrate,
-                "restore_applied": applied,
-            }, level="WARN" if applied else "ERROR")
-        return True
-
-    def _climb(self, info):
-        if (self.cfg["mode"] == "hold" or self._margin_hold
-                or self._climb_hold or self._vr_ascent_blocked()):
-            return
-        hashrate = pick_hashrate(info)
-        if hashrate is None:
-            return
-        expected = self._expected_hashrate(info)
-        if (self._climb_probe is not None
-                and self.tuning.get("climb_progress_enabled", True)):
-            self._evaluate_climb_probe(info, hashrate, expected)
-            return
-        hashrate_unstable = (hashrate
-                             < expected * float(self.tuning["stability_ratio"]))
-        if hashrate_unstable or self._rejects_unstable:
-            # Not scaling with frequency (or hashing invalid shares).
-            # Wait at least settle_s between adjustments so the miner has
-            # time to stabilise (and the core watcher to gather data)
-            # before judging.
-            if (time.monotonic() - self._last_climb
-                    < float(self.tuning.get("settle_s", 90))):
-                return
-            # this pair just failed: invalidate any curve point that
-            # claimed this frequency stable at or above this voltage
-            if self.curve is not None:
-                self.curve.mark_unstable(self.freq, self.volt)
-            # Climb floor: in climb mode, never descend below the
-            # starting frequency (the miner's default or configured
-            # start). At the floor, the hashrate being unstable is not
-            # an undervolt problem (the start pair is known-good), so
-            # do NOT raise voltage. Instead, reduce the voltage toward
-            # the start value: an inherited overvolt can itself cause
-            # instability, and staying at max voltage at minimum
-            # frequency is both wasteful and counterproductive.
-            climb_floor = max(
-                self._limit("min_frequency"),
-                float(self.tuning.get(
-                    "climb_floor_frequency",
-                    self.cfg["start"]["frequency"])))
-            if self.freq <= climb_floor:
-                start_volt = float(self.cfg["start"]["coreVoltage"])
-                if self.volt > start_volt:
-                    self.volt = max(
-                        self.volt - int(self.tuning["volt_step"]),
-                        start_volt)
-                    self._apply(
-                        f"at climb floor {climb_floor:.0f} MHz, "
-                        f"reducing voltage to {self.volt:.0f} mV "
-                        f"(overvolt suspected)")
-                else:
-                    self.alerter.alert(
-                        self.cfg["name"], "climb_floor",
-                        f"unstable at climb floor {climb_floor:.0f} "
-                        f"MHz / {self.volt:.0f} mV, holding "
-                        f"(manual check advised)",
-                        data={"hashrate_ghs": hashrate},
-                        level="ERROR")
-                return
-            # above the climb floor: normal support/backoff logic
-            cause = (f"{hashrate:.0f} GH/s < {expected:.0f} expected"
-                     if hashrate_unstable
-                     else "high share-rejection rate")
-            if self.volt < self._limit("max_core_voltage"):
-                self.volt += int(self.tuning["volt_step"])
-                self._apply(f"support: {cause}")
-            else:
-                # at the voltage ceiling and still not scaling: the
-                # frequency is too high for this chip. Back off, but
-                # stop descending (and alert) after too many attempts.
-                self._ceiling_backoffs += 1
-                if self._ceiling_backoffs > int(self.tuning.get(
-                        "max_ceiling_backoffs", 3)):
-                    self.alerter.alert(
-                        self.cfg["name"], "unstable_floor",
-                        f"not scaling at {self.freq:.0f} MHz even at "
-                        f"voltage ceiling, holding (manual check "
-                        f"advised)",
-                        data={"hashrate_ghs": hashrate})
-                    return
-                self._backoff_freq(f"unstable at voltage ceiling "
-                                   f"({cause})")
-            return
-        # Stable at the current pair. Once the settle window has
-        # elapsed the pair has proven itself: feed the learned curve
-        # (confirm keeps the LOWEST proven voltage per frequency).
-        now = time.monotonic()
-        settle_s = float(self.tuning.get("settle_s", 90))
-        settled = now - self._last_climb >= settle_s
-        if settled:
-            if self.curve is not None:
-                self.curve.confirm(self.freq, self.volt)
-            self._remember_best_climb(hashrate)
-        # Divergence correction: stable, but the voltage sits far above
-        # the curve's proven value for this exact frequency -> inherited
-        # overvolt (e.g. a previous tuning session left 1300 mV at a
-        # frequency proven stable at 1150 mV). Drop straight to the
-        # proven voltage; instability can never happen because this
-        # chip already held this exact pair.
-        if self.curve is not None:
-            gap_mv = float(self.tuning.get("curve_divergence_gap_mv", 60))
-            if gap_mv > 0:
-                target = self.curve.volt_for(self.freq)
-                if target is not None:
-                    # measure the gap against the voltage we would
-                    # actually apply (start-voltage floor included):
-                    # if the floor prevents a sufficient drop, do
-                    # nothing rather than re-PATCHing the same pair
-                    # every cycle forever
-                    new_volt = max(
-                        target, float(self.cfg["start"]["coreVoltage"]))
-                    if self.volt - new_volt >= gap_mv:
-                        old_volt = self.volt
-                        self.volt = new_volt
-                        if self._apply(
-                                f"curve divergence: {self.freq:.0f} MHz "
-                                f"proven stable at {target:.0f} mV, "
-                                f"dropping from {old_volt:.0f} mV"):
-                            # The lower voltage is curve-proven at this exact
-                            # frequency; do not later restore the overvolt.
-                            self._best_climb_pair = (float(self.freq),
-                                                     float(self.volt))
-                            self._best_climb_hashrate = float(hashrate)
-                        return
-        if self.cfg["mode"] == "thermal":
-            # only climb when clearly cooler than the target band
-            temp = info.get("temp") or 0
-            if not temp or temp > (self.thermal["target_temp"]
-                                   - self.thermal["hysteresis_c"]):
-                return
-            vr_target = self._thermal_vr_target()
-            vr_temp = info.get("vrTemp")
-            if (vr_target is not None
-                    and (not _finite_number(vr_temp)
-                         or float(vr_temp) > vr_target
-                         - float(self.thermal["hysteresis_c"]))):
-                return
-        climb_delay = float(self.tuning["climb_interval_s"])
-        if self.tuning.get("climb_progress_enabled", True):
-            # A probe always gets a full measurement window, even if the user
-            # configured a shorter climb interval.
-            climb_delay = max(climb_delay, settle_s)
-        if (now - self._last_climb >= climb_delay
-                and self.freq < self._limit("max_frequency")):
-            previous_pair = (float(self.freq), float(self.volt))
-            self._remember_best_climb(hashrate)
-            self.freq = min(self.freq + int(self.tuning["freq_step"]),
-                            self._limit("max_frequency"))
-            # jump straight to the curve's proven voltage for the new
-            # frequency instead of stepping up 20 mV per cycle: one
-            # adjustment instead of three, and no unstable intermediate
-            if self.curve is not None:
-                target = self.curve.volt_for(self.freq)
-                if target is not None and target > self.volt:
-                    self.volt = min(
-                        target, self._limit("max_core_voltage"))
-            applied = self._apply(
-                f"stable at {hashrate:.0f} GH/s, climbing from "
-                f"{previous_pair[0]:.0f} MHz")
-            if not applied:
-                self.freq, self.volt = previous_pair
-                return
-            # Only a successful climb resets the ceiling backoff counter.
-            self._ceiling_backoffs = 0
-            if self.tuning.get("climb_progress_enabled", True):
-                self._climb_probe = {
-                    "previous_pair": previous_pair,
-                    "previous_hashrate": float(hashrate),
-                    "candidate_pair": (float(self.freq), float(self.volt)),
-                    "best_pair": (self._best_climb_pair or previous_pair),
-                    "best_hashrate": (self._best_climb_hashrate
-                                      if self._best_climb_hashrate is not None
-                                      else float(hashrate)),
-                }
 
     def _performance_tuning(self, info):
         """Run the v1.6.4 comparable-window, mean-hashrate policy.
@@ -1764,9 +1529,6 @@ class MinerTuner(threading.Thread):
         There is deliberately no voltage-support branch here. Candidates use
         the current voltage or a voltage already proven by the learned curve.
         """
-        if self.performance is None:
-            self._climb(info)
-            return
         if (self.cfg["mode"] not in ("climb", "thermal")
                 or self._margin_hold or self._post_restart_hold
                 or self._vr_ascent_blocked()
@@ -1892,9 +1654,13 @@ class MinerTuner(threading.Thread):
         volt_step = int(self.regulation.get("refine_volt_step", 10))
         interval = float(self.regulation.get("refine_interval_s", 1800))
         pair = (float(self.freq), float(self.volt))
+        # 2.0.1: a voltage refinement (-10 mV) may only start from a point
+        # that is currently certified conform. Never chain a new undervolt
+        # after a non_conform verdict.
         steady = (self.performance.state == "ready"
                   and self.performance.best_pair == pair
-                  and (self.performance.conform_pair in (None, pair)))
+                  and self.performance.conform_pair == pair
+                  and self.performance.last_verdict == "conform")
         min_volt = self._limit("min_core_voltage")
         if (steady and now - self._last_refine >= interval
                 and self.volt - volt_step >= min_volt):
@@ -1918,14 +1684,11 @@ class MinerTuner(threading.Thread):
         return (float(new_freq), float(new_volt))
 
     def _tuning_step(self, info):
-        """Dispatch to the explicit legacy or default windowed policy."""
+        """Dispatch to the only supported tuning policy (windowed)."""
         if self.cfg["mode"] == "efficiency":
             self._efficiency(info)
-        elif self.performance is not None and self.cfg["mode"] in (
-                "climb", "thermal"):
-            self._performance_tuning(info)
         else:
-            self._climb(info)
+            self._performance_tuning(info)
 
     def _efficiency(self, info):
         """Run one efficiency controller step after all watchdogs passed."""
