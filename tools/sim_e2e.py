@@ -700,13 +700,17 @@ def main():
             assert not tuner.is_alive(), "performance tuner did not stop"
 
         # Phase 15: a complete higher-average candidate window is accepted.
+        # v2.0: the candidate must also pass the conformity verdict
+        # (>= 98% of the firmware's expectedHashrate), not only beat the
+        # baseline average: 1720/1751 = 98.2%.
         perf, perf_cfg, before = start_performance(
             "perf-accept", (825, 1260),
-            {(825, 1260): 1600, (850, 1260): 1650, "default": 1600})
+            {(825, 1260): 1600, (850, 1260): 1720, "default": 1600})
         wait_for(lambda: perf.performance.best_pair == (850.0, 1260.0),
                  "higher-average candidate was not accepted")
         assert not perf.performance.hold
-        assert perf.performance.best_average_ghs == 1650.0
+        assert perf.performance.best_average_ghs == 1720.0
+        assert perf.performance.conform_pair == (850.0, 1260.0)
         patches = STATE["patches"][before[0]:]
         assert patches and patches[0] == {"frequency": 850, "coreVoltage": 1260}
         assert all(p["coreVoltage"] == 1260 for p in patches)
@@ -728,17 +732,25 @@ def main():
         stop_performance(perf)
         print("phase 16 OK: lower average restored best without support, then held")
 
-        # Phase 17: the real New 81 C pattern cannot cycle after VR cools.
+        # Phase 17: v2.0 three-zone VR regulation. Orange (82-84 C)
+        # freezes ascent without backing off; red (>= 85 C) backs off and
+        # latches; a cool VR reading never releases the protective latch.
         perf, perf_cfg, before = start_performance(
             "perf-vr", (825, 1260),
-            {(825, 1260): 1659, (850, 1260): 1700, "default": 1659})
+            {(825, 1260): 1690, (850, 1260): 1740, "default": 1690})
         wait_for(lambda: any(p["frequency"] == 850
                              for p in STATE["patches"][before[0]:]),
                  "VR phase never probed 850 MHz")
-        STATE["vrTemp"] = 81
+        probe_count = len(STATE["patches"])
+        STATE["vrTemp"] = 83  # orange zone: the point holds
+        time.sleep(0.8)
+        assert all(p["frequency"] == 850
+                   for p in STATE["patches"][probe_count:]), (
+            "orange zone must not back off or probe further")
+        STATE["vrTemp"] = 86  # red zone: immediate backoff + latch
         wait_for(lambda: perf.performance.hold and any(
             p["frequency"] == 825 for p in STATE["patches"][before[0]:]),
-            "VR margin did not back off and latch")
+            "red VR zone did not back off and latch")
         patch_count = len(STATE["patches"])
         STATE["vrTemp"] = 55
         STATE["performance_model"] = {"default": 1900}
@@ -746,10 +758,12 @@ def main():
         assert len(STATE["patches"]) == patch_count, (
             "cool VR reading released the protective latch")
         assert perf.performance.hold
+        assert perf._vr_resume_pending
         assert all(p["coreVoltage"] <= 1260
                    for p in STATE["patches"][before[0]:])
         stop_performance(perf)
-        print("phase 17 OK: New 81 C backoff stayed latched after VR cooled")
+        print("phase 17 OK: orange froze, red backed off and latched, "
+              "cooling kept the latch")
 
         # Phase 18: Old 900/1190 with rejected shares gets no 1210 support.
         perf, perf_cfg, before = start_performance(

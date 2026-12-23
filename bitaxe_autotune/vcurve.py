@@ -30,6 +30,35 @@ import time
 logger = logging.getLogger(__name__)
 
 
+def read_curve_mac(path):
+    """Return the MAC stored inside a curve file, or None."""
+    try:
+        with open(path, encoding="utf-8") as fh:
+            data = json.load(fh)
+        if isinstance(data, dict):
+            return data.get("mac")
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def find_curve_by_mac(curve_dir, mac):
+    """Path of the curve file bound to this MAC, or None.
+
+    Scans the curve directory: the learned data follows the CARD (MAC),
+    not the file name, so a renamed miner keeps its curve.
+    """
+    if not mac or not os.path.isdir(curve_dir):
+        return None
+    for filename in sorted(os.listdir(curve_dir)):
+        if not filename.endswith(".json"):
+            continue
+        candidate = os.path.join(curve_dir, filename)
+        if read_curve_mac(candidate) == mac:
+            return candidate
+    return None
+
+
 class VoltageCurve:
     """Learned minimum-stable-voltage table for one miner."""
 
@@ -37,6 +66,10 @@ class VoltageCurve:
         self.path = path
         self.name = name or os.path.basename(path)
         self.autosave = autosave
+        # v2.0: the card's MAC address is the identity key, stored INSIDE
+        # the file. The file NAME is only the user-chosen label and may
+        # change without losing the learned curve.
+        self.mac = None
         self.points = {}    # freq(int) -> {"volt": int, "hits": int,
         #                              "confirmed_at": epoch}
         self.unstable = {}   # freq(int) -> lowest voltage known unstable
@@ -54,6 +87,7 @@ class VoltageCurve:
                 data = json.load(fh)
             if not isinstance(data, dict):
                 return
+            self.mac = data.get("mac")
             pts = data.get("points", {})
             self.points = {int(f): dict(v)
                            for f, v in pts.items()
@@ -74,6 +108,7 @@ class VoltageCurve:
             os.makedirs(os.path.dirname(self.path) or ".", exist_ok=True)
             with open(self.path, "w", encoding="utf-8") as fh:
                 json.dump({"name": self.name,
+                           "mac": self.mac,
                            "points": {str(f): v
                                       for f, v in self.points.items()},
                            "unstable": {str(f): v

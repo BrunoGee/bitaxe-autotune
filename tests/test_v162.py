@@ -275,7 +275,7 @@ class TestProtectiveRestartRecovery(unittest.TestCase):
                 readings(frequency=525, coreVoltage=1150,
                              hashRate=1000, hashRate_1m=1000)))
         with mock.patch("bitaxe_autotune.tuner.time.monotonic",
-                        return_value=restored_at + 300):
+                        return_value=restored_at + 300.5):
             self.assertTrue(tuner._post_restart_tuning_blocked(
                 readings(frequency=525, coreVoltage=1150,
                              hashRate=1000, hashRate_1m=1000)))
@@ -307,7 +307,7 @@ class TestProtectiveRestartRecovery(unittest.TestCase):
         # The PATCH succeeded, but AxeOS still reports the old external pair.
         # Recovery must not mistake that pair for a healthy restored miner.
         with mock.patch("bitaxe_autotune.tuner.time.monotonic",
-                        return_value=restored_at + 300):
+                        return_value=restored_at + 300.5):
             self.assertTrue(tuner._post_restart_tuning_blocked(readings(
                 frequency=900, coreVoltage=1300,
                 hashRate=1800, hashRate_1m=1800)))
@@ -394,7 +394,13 @@ class TestGenericEnvelopeAndStatus(unittest.TestCase):
         self.assertEqual(cfg["miners"][0]["limits"]["max_frequency"], 875)
         self.assertEqual(cfg["miners"][0]["limits"]["max_core_voltage"], 1210)
         self.assertEqual(cfg["miners"][0]["limits"]["max_vr_temp"], 80)
-        self.assertEqual(cfg["warnings"], [])
+        # v2.0: the implicit regulation.vr_freeze default (82 °C) cannot
+        # stay above a lowered max_vr_temp, so it is clamped just under the
+        # ceiling with a visible warning instead of rejecting the config.
+        self.assertEqual(cfg["miners"][0]["regulation"]["vr_freeze"], 79.0)
+        self.assertEqual(len(cfg["warnings"]), 1)
+        self.assertIn("regulation.vr_freeze lowered to 79 °C",
+                      cfg["warnings"][0])
 
     def test_per_miner_maxima_above_generic_envelope_are_clamped(self):
         cfg = load_raw({"limits": {
@@ -526,7 +532,7 @@ class TestGenericEnvelopeAndStatus(unittest.TestCase):
         self.assertIn("limits.max_vr_temp clamped from 86 °C to 85 °C",
                       stderr.getvalue())
         self.assertIn("limits 400-900 MHz / 1000-1300 mV", stdout.getvalue())
-        self.assertIn("VR max 85°C (soft 80°C)", stdout.getvalue())
+        self.assertIn("VR max 85°C (freeze >= 82°C)", stdout.getvalue())
 
     def test_clamp_warnings_are_emitted_to_daemon_log(self):
         cfg = load_raw({"limits": {"max_vr_temp": 86}})
@@ -536,13 +542,22 @@ class TestGenericEnvelopeAndStatus(unittest.TestCase):
                       "\n".join(captured.output))
 
     def test_vr_soft_backoff_at_80_and_hard_backoff_at_85(self):
-        soft = make_tuner()
-        soft.freq = 800.0
-        soft._last_climb = time.monotonic() - 1000
-        self.assertTrue(soft._check_safety(readings(vrTemp=80)))
-        self.assertEqual(soft.freq, 775.0)
-        self.assertEqual(soft.alerter.alert.call_args.args[1],
-                         "vr_overtemp_margin")
+        # v2.0 three zones: 80°C is green (< vr_freeze 82), 82°C freezes
+        # ascent without backing off, 85°C (max_vr_temp) backs off.
+        green = make_tuner()
+        green.freq = 800.0
+        green._last_climb = time.monotonic() - 1000
+        self.assertFalse(green._check_safety(readings(vrTemp=80)))
+        self.assertEqual(green.freq, 800.0)
+        self.assertFalse(green._vr_freeze_hold)
+
+        orange = make_tuner()
+        orange.freq = 800.0
+        orange._last_climb = time.monotonic() - 1000
+        self.assertFalse(orange._check_safety(readings(vrTemp=83)))
+        self.assertEqual(orange.freq, 800.0)
+        self.assertTrue(orange._vr_freeze_hold)
+        self.assertTrue(orange._vr_ascent_blocked())
 
         hard = make_tuner()
         hard.freq = 800.0
@@ -551,6 +566,7 @@ class TestGenericEnvelopeAndStatus(unittest.TestCase):
         self.assertEqual(hard.freq, 775.0)
         self.assertEqual(hard.alerter.alert.call_args.args[1],
                          "vr_overtemp")
+        self.assertTrue(hard._vr_resume_pending)
 
     def test_status_exposes_limits_probe_and_is_json_serializable(self):
         tuner = make_tuner()
@@ -561,7 +577,7 @@ class TestGenericEnvelopeAndStatus(unittest.TestCase):
         self.assertEqual(status["effective_limits"]["max_frequency_mhz"], 900)
         self.assertEqual(status["effective_limits"]["max_core_voltage_mv"], 1300)
         self.assertEqual(status["effective_limits"]["max_vr_temp_c"], 85)
-        self.assertEqual(status["effective_limits"]["vr_soft_temp_c"], 80)
+        self.assertEqual(status["effective_limits"]["vr_freeze_c"], 82)
         self.assertIsNotNone(status["climb_progress"]["probe"])
         json.dumps(status)
 

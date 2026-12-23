@@ -1,3 +1,3 @@
 """bitaxe-autotune: multi-Bitaxe auto-tuning daemon with silent-core detection."""
 
-__version__ = "1.7.0"
+__version__ = "2.0.0"

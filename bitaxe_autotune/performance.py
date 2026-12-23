@@ -9,6 +9,7 @@ in the tuner thread.
 """
 
 import math
+import statistics
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -79,6 +80,7 @@ class WindowResult:
     duration_s: float
     configured_window_s: float
     source: str
+    median_ghs: float = 0.0
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -88,6 +90,7 @@ class WindowResult:
             "min_ghs": self.minimum_ghs,
             "max_ghs": self.maximum_ghs,
             "expected_average_ghs": self.expected_average_ghs,
+            "median_ghs": self.median_ghs,
             "samples": self.samples,
             "duration_s": self.duration_s,
             "configured_window_s": self.configured_window_s,
@@ -138,6 +141,7 @@ class HashrateWindow:
             average_ghs=sum(values) / len(values),
             minimum_ghs=min(values),
             maximum_ghs=max(values),
+            median_ghs=statistics.median(values),
             expected_average_ghs=expected_average,
             samples=len(values),
             duration_s=duration,
@@ -165,12 +169,24 @@ class HashrateController:
 
     def __init__(self, window_s: float = 300, min_samples: int = 5,
                  min_gain_ratio: float = 0.0, sample_interval_s: float = 15,
-                 require_smoothed: bool = True):
+                 require_smoothed: bool = True,
+                 conform_min_ratio: float = 0.98,
+                 collapse_ratio: float = 0.85):
         self.window_s = float(window_s)
         self.min_samples = int(min_samples)
         self.min_gain_ratio = float(min_gain_ratio)
         self.sample_interval_s = float(sample_interval_s)
         self.require_smoothed = bool(require_smoothed)
+        # v2.0 conformity verdict vs the firmware's expectedHashrate:
+        # a window whose median is below conform_min_ratio of the expected
+        # hashrate is never certified; at or below collapse_ratio without
+        # share rejects the chip is suspected of silent cores/undervolt and
+        # the last conform point is restored.
+        self.conform_min_ratio = float(conform_min_ratio)
+        self.collapse_ratio = float(collapse_ratio)
+        self.conform_pair: Optional[Pair] = None
+        self.conform_result: Optional[WindowResult] = None
+        self.last_verdict: Optional[str] = None
         self.window = HashrateWindow(self.window_s, self.min_samples)
         self.state = "baseline"
         self.best_pair: Optional[Pair] = None
@@ -258,6 +274,29 @@ class HashrateController:
             self.evaluation_pair = None
         self.last_decision = f"{action}_applied"
 
+    def _conformity(self, result: WindowResult):
+        """v2.0 verdict of a completed window against expectedHashrate.
+
+        Returns (verdict, ratio): "collapse", "non_conform" or "conform",
+        or (None, None) when the firmware does not report an expected
+        hashrate (the pre-2.0 behaviour is then preserved).
+        """
+        expected = result.expected_average_ghs
+        if (not _finite_positive(expected)
+                or not _finite_positive(result.median_ghs)):
+            return None, None
+        ratio = result.median_ghs / float(expected)
+        if ratio <= self.collapse_ratio:
+            return "collapse", ratio
+        if ratio < self.conform_min_ratio:
+            return "non_conform", ratio
+        return "conform", ratio
+
+    def _note_conform(self, pair: Pair, result: WindowResult) -> None:
+        """Certify a conform window as the last trusted point."""
+        self.conform_pair = (float(pair[0]), float(pair[1]))
+        self.conform_result = result
+
     def _comparable(self, result: WindowResult) -> bool:
         best = self.best_result
         if best is None or result.source != best.source:
@@ -284,29 +323,36 @@ class HashrateController:
                         message=reason)
 
     def _restore_or_hold(self, pair: Pair, reason: str, result: WindowResult,
-                         unstable: bool) -> Decision:
+                         unstable: bool, event_code: Optional[str] = None,
+                         event_level: Optional[str] = None) -> Decision:
         pair = (float(pair[0]), float(pair[1]))
         if unstable:
             self.unstable_pair = pair
         full_reason = self._manual_reason(
             f"{pair[0]:.0f} MHz / {pair[1]:.0f} mV: {reason}")
         event = Event(
-            "performance_unstable" if unstable else "performance_reject",
-            full_reason, "WARN" if unstable else "INFO",
+            event_code or ("performance_unstable" if unstable
+                           else "performance_reject"),
+            full_reason, event_level or ("WARN" if unstable else "INFO"),
             {"result": result.to_dict(), "best_average_ghs": self.best_average_ghs})
-        if (self.best_pair is not None and self.best_result is not None
-                and self.best_pair != pair):
-            best = self.best_pair
+        # v2.0: a protective restore returns to the last conform point when
+        # one exists; the best measured pair is only a fallback.
+        if self.conform_pair is not None:
+            target, target_result = self.conform_pair, self.conform_result
+        else:
+            target, target_result = self.best_pair, self.best_result
+        if (target is not None and target_result is not None
+                and target != pair):
             self.state = "restore"
-            self.evaluation_pair = best
+            self.evaluation_pair = target
             self._restore_hold_reason = full_reason
             self.last_decision = "restore_requested"
-            message = (f"{reason}; restoring best measured pair "
-                       f"{best[0]:.0f} MHz / {best[1]:.0f} mV "
-                       f"({self.best_average_ghs:.1f} GH/s), then hold")
+            message = (f"{reason}; restoring last conform pair "
+                       f"{target[0]:.0f} MHz / {target[1]:.0f} mV "
+                       f"({target_result.average_ghs:.1f} GH/s), then hold")
             return Decision(
-                apply=best, action="restore",
-                reason=f"restore best measured pair after {reason}",
+                apply=target, action="restore",
+                reason=f"restore last conform pair after {reason}",
                 message=message, events=[event], result=result.to_dict(),
                 unstable_pair=pair if unstable else None)
         self.protect(full_reason)
@@ -329,11 +375,23 @@ class HashrateController:
                             events=[Event("performance_incomparable",
                                           self.hold_reason, "WARN")],
                             result=result.to_dict())
+        verdict, ratio = self._conformity(result)
+        if verdict == "non_conform":
+            reason = (
+                f"candidate median {result.median_ghs:.1f} GH/s is "
+                f"{ratio * 100:.1f}% of expected "
+                f"{result.expected_average_ghs:.1f} GH/s (required >= "
+                f"{self.conform_min_ratio * 100:.0f}%): not certified")
+            return self._restore_or_hold(
+                pair, reason, result, unstable=False,
+                event_code="performance_non_conform", event_level="WARN")
         previous = self.best_average_ghs
         required = previous * (1.0 + self.min_gain_ratio)
         if result.average_ghs > required:
             self.best_pair = pair
             self.best_result = result
+            if verdict == "conform":
+                self._note_conform(pair, result)
             self.state = "ready"
             self.evaluation_pair = None
             self.last_decision = "candidate_accepted"
@@ -399,6 +457,18 @@ class HashrateController:
             return Decision()
         self.last_result = result.to_dict()
         self.window.reset()
+        # v2.0 conformity verdict against the firmware's expectedHashrate.
+        verdict, ratio = self._conformity(result)
+        self.last_verdict = verdict
+        if verdict == "collapse":
+            reason = (
+                f"median {result.median_ghs:.1f} GH/s is {ratio * 100:.0f}% "
+                f"of expected {result.expected_average_ghs:.1f} GH/s without "
+                "share rejects: silent cores or undervolt suspected, pair "
+                "unreliable")
+            return self._restore_or_hold(
+                pair, reason, result, unstable=True,
+                event_code="performance_collapse", event_level="WARN")
         if self.state == "baseline":
             self.best_pair = pair
             self.best_result = result
@@ -409,10 +479,22 @@ class HashrateController:
                        f"{result.samples} samples/{result.duration_s:.1f}s "
                        f"({result.source}); range "
                        f"{result.minimum_ghs:.1f}-{result.maximum_ghs:.1f}")
+            events = [Event("performance_baseline", message, "INFO",
+                             result.to_dict())]
+            if verdict == "conform":
+                self._note_conform(pair, result)
+            elif verdict == "non_conform":
+                events.append(Event(
+                    "performance_non_conform",
+                    f"baseline median {result.median_ghs:.1f} GH/s is "
+                    f"{ratio * 100:.1f}% of expected "
+                    f"{result.expected_average_ghs:.1f} GH/s "
+                    f"(required >= {self.conform_min_ratio * 100:.0f}%): "
+                    "point not certified as conform",
+                    "WARN", result.to_dict()))
             decision = Decision(
                 message=message, result=result.to_dict(), confirm_pair=pair,
-                events=[Event("performance_baseline", message, "INFO",
-                              result.to_dict())])
+                events=events)
             probe = self._probe(pair, probe_pair, allow_probe)
             if probe is not None:
                 probe.events = decision.events + probe.events
@@ -428,11 +510,21 @@ class HashrateController:
             if self._comparable(result) and result.average_ghs > self.best_average_ghs:
                 self.best_result = result
             self.last_decision = "reference_window_measured"
+            events: List[Event] = []
+            if verdict == "conform":
+                self._note_conform(pair, result)
+            elif verdict == "non_conform":
+                events.append(Event(
+                    "performance_non_conform",
+                    f"reference median {result.median_ghs:.1f} GH/s is "
+                    f"{ratio * 100:.1f}% of expected "
+                    f"{result.expected_average_ghs:.1f} GH/s",
+                    "WARN", result.to_dict()))
             return Decision(
                 message=(f"reference window {pair[0]:.0f} MHz / "
                          f"{pair[1]:.0f} mV: {result.average_ghs:.1f} GH/s "
                          f"average over {result.samples} samples"),
-                result=result.to_dict(), confirm_pair=pair)
+                result=result.to_dict(), confirm_pair=pair, events=events)
         if self.state == "candidate":
             return self._finish_candidate(result)
         if self.state == "restore":
@@ -458,6 +550,10 @@ class HashrateController:
             "state": self.state,
             "hold": self.hold,
             "hold_reason": self.hold_reason,
+            "conform_min_ratio": self.conform_min_ratio,
+            "collapse_ratio": self.collapse_ratio,
+            "last_verdict": self.last_verdict,
+            "conform_pair": self.conform_pair,
             "manual_restart_required": (
                 self.hold and (not self.automatic_recovery
                                or self.hold_reason.startswith(

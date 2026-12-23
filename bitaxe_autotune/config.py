@@ -77,7 +77,8 @@ DEFAULT_TUNING = {
     "freq_step": 25,
     "volt_step": 20,
     "climb_interval_s": 300,
-    "settle_s": 90,
+    # v2.0: a candidate settles for 120 s before its verdict window starts.
+    "settle_s": 120,
     "max_ceiling_backoffs": 3,
     "stability_ratio": 0.92,
     # Measure the actual hashrate gain after every tuner-initiated frequency
@@ -115,7 +116,9 @@ DEFAULT_PERFORMANCE = {
     # "legacy" retains the pre-1.6.4 single-sample/support algorithm explicitly.
     "policy": "windowed",
     "window_s": 300,
-    "min_samples": 5,
+    # v2.0 verdict window: at the default 15 s cadence this collects
+    # ~20 samples over 300 s (the manual protocol used 10 x 30 s).
+    "min_samples": 10,
     # Zero accepts any strictly higher comparable mean. A positive value can
     # be used as a noise threshold, but is not a stability requirement.
     "min_gain_ratio": 0.0,
@@ -134,8 +137,12 @@ DEFAULT_AUTONOMY = {
 }
 
 DEFAULT_THERMAL = {
+    # Thermal profile: the tuner regulates around these user-chosen targets
+    # instead of only enforcing ceilings. vr_target_temp is optional
+    # (null = the VR is only limited by the safety zones/ceiling).
     "target_temp": 60,
     "hysteresis_c": 2,
+    "vr_target_temp": None,
 }
 
 DEFAULT_EFFICIENCY = {
@@ -171,6 +178,34 @@ DEFAULT_COREWATCH = {
     "core_restart_cooldown_s": 1800,
 }
 
+# 2.0 continuous regulation: VR zones, resume, anti-oscillation and the
+# conformity verdict of the windowed policy. vr_freeze is the orange-zone
+# threshold: at or above it, climbing is frozen while the point is held;
+# the red threshold is limits.max_vr_temp (protective backoff). All these
+# values are user-editable in the INI file and documented there.
+DEFAULT_REGULATION = {
+    "vr_freeze": 82,
+    # Resume climbing only back in the green zone, after this much
+    # uninterrupted stability (any violation resets the timer).
+    "resume_stability_s": 1800,
+    # Anti-oscillation: this many backoffs of the same pair inside the
+    # window trigger a long cooldown at the lower step.
+    "anti_osc_reculs": 3,
+    "anti_osc_window_s": 3600,
+    "anti_osc_cooldown_s": 21600,
+    # Refinement steps near the ceiling (affinage). A due voltage
+    # refinement runs as a background candidate instead of a frequency
+    # probe, at most once per refine_interval_s.
+    "refine_freq_step": 10,
+    "refine_volt_step": 10,
+    "refine_interval_s": 1800,
+    # Conformity verdict of a candidate window vs expectedHashrate:
+    # below conform_min_ratio the pair is not trusted; at or below
+    # collapse_ratio the hashrate collapse flags silent cores.
+    "conform_min_ratio": 0.98,
+    "collapse_ratio": 0.85,
+}
+
 MODES = ("climb", "hold", "thermal", "efficiency")
 
 
@@ -204,9 +239,21 @@ def load_config(path):
     (human-readable automatic limit corrections). Raises ValueError on
     invalid content.
     """
+    if str(path).lower().endswith((".ini", ".conf", ".cfg")):
+        from .iniconfig import load_ini_config
+        return load_ini_config(path)
     with open(path, "r", encoding="utf-8") as fh:
         raw = json.load(fh)
+    return build_config(raw)
 
+
+def build_config(raw):
+    """Validate a raw config mapping (same shape as the JSON file).
+
+    Returns a dict with keys: global (settings), miners (list), warnings
+    (human-readable automatic limit corrections). Raises ValueError on
+    invalid content.
+    """
     if not isinstance(raw, dict):
         raise ValueError("config root must be a JSON object")
     miners = raw.get("miners")
@@ -275,6 +322,8 @@ def load_config(path):
                                                watchdog_override),
             "corewatch": _deep_merge(DEFAULT_COREWATCH, miner.get("corewatch", {})),
             "safe": _deep_merge(DEFAULT_SAFE, miner.get("safe") or {}),
+            "regulation": _deep_merge(DEFAULT_REGULATION,
+                                      miner.get("regulation", {})),
         }
         lim = entry["limits"]
         # Clamp only the three outer maxima. Never rewrite minima, start/safe
@@ -306,6 +355,35 @@ def load_config(path):
                 <= lim["max_core_voltage"]):
             raise ValueError(f"miners[{i}]: start.coreVoltage must be within "
                              "the configured voltage limits")
+
+        reg = entry["regulation"]
+        # An implicit vr_freeze must never reject an otherwise valid config
+        # that simply lowers limits.max_vr_temp below the default freeze
+        # zone: clamp it just under the ceiling and warn, exactly like the
+        # envelope clamp above. An explicitly set value stays authoritative.
+        user_regulation = miner.get("regulation") or {}
+        if not (0 < reg["vr_freeze"] < lim["max_vr_temp"]):
+            if "vr_freeze" in user_regulation:
+                raise ValueError(
+                    f"miners[{i}]: regulation.vr_freeze must lie strictly "
+                    f"between 0 and limits.max_vr_temp "
+                    f"({lim['max_vr_temp']})")
+            reg["vr_freeze"] = float(lim["max_vr_temp"]) - 1.0
+            cfg["warnings"].append(
+                f"miners[{i}] ({entry['name']}, {entry['ip']}): "
+                f"regulation.vr_freeze lowered to {reg['vr_freeze']:g} °C "
+                f"to stay below limits.max_vr_temp "
+                f"({lim['max_vr_temp']} °C)")
+        if not (0 < reg["collapse_ratio"] <= reg["conform_min_ratio"] < 1):
+            raise ValueError(
+                f"miners[{i}]: regulation ratios must satisfy "
+                "0 < collapse_ratio <= conform_min_ratio < 1")
+        vr_target = entry["thermal"].get("vr_target_temp")
+        if vr_target is not None and (not _finite_number(vr_target)
+                                      or vr_target <= 0):
+            raise ValueError(
+                f"miners[{i}]: thermal.vr_target_temp must be a positive "
+                "number or null")
 
         # Optional validated operating envelope. Missing bounds inherit the
         # already-clamped hard limits; explicit bounds are never rewritten.

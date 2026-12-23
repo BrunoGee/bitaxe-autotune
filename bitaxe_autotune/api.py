@@ -1,12 +1,18 @@
 """Minimal AxeOS (ESP-Miner) HTTP API client, stdlib only.
 
-Endpoints used (ESP-Miner v2.15.x):
-  GET   /api/system/info     live telemetry (hashRate, temp, vrTemp, power,
-                             voltage in mV, frequency, coreVoltage, ...)
-  PATCH /api/system          live settings change: {"coreVoltage": mV,
-                             "frequency": MHz}. Applied WITHOUT reboot and
+Endpoints used:
+  GET   /api/system/info     live telemetry (all firmware generations)
+  PATCH /api/system          live settings change on ESP-Miner v2.15.x
+                             ("Unified" AxeOS): {"coreVoltage": mV,
+                             "frequency": MHz}, applied without reboot and
                              without interrupting mining.
+  PATCH /api/system/info     legacy settings route of older firmware
+                             generations; tried automatically when the
+                             device answers {"error":"unknown route"}.
   POST  /api/system/restart  explicit restart (used on frozen hashrate).
+
+The settings route is auto-detected once per miner and remembered: the
+first PATCH that works wins, so a mixed fleet works without configuration.
 
 When a web password is set, AxeOS expects HTTP Basic auth with an empty
 username: base64(":password").
@@ -21,6 +27,9 @@ import urllib.request
 
 logger = logging.getLogger(__name__)
 
+SETTINGS_PATH = "/api/system"
+LEGACY_SETTINGS_PATH = "/api/system/info"
+
 
 class AxeOSClient:
     """Small retrying HTTP client for one Bitaxe."""
@@ -32,6 +41,8 @@ class AxeOSClient:
         self.retries = retries
         self.retry_sleep = retry_sleep
         self.headers = {"Content-Type": "application/json"}
+        self._settings_path = None
+        self._last_unknown_route = False
         if password:
             token = base64.b64encode(f":{password}".encode()).decode()
             self.headers["Authorization"] = f"Basic {token}"
@@ -39,6 +50,7 @@ class AxeOSClient:
     def _request(self, path, method="GET", payload=None):
         data = json.dumps(payload).encode() if payload is not None else None
         last_err = None
+        self._last_unknown_route = False
         for attempt in range(self.retries):
             req = urllib.request.Request(self.base + path, data=data,
                                          headers=self.headers, method=method)
@@ -47,11 +59,22 @@ class AxeOSClient:
                     body = resp.read().decode("utf-8", "replace")
                     return json.loads(body) if body.strip() else {}
             except urllib.error.HTTPError as err:
-                # auth/config errors will not fix themselves with a retry
+                body = ""
+                try:
+                    body = err.read().decode("utf-8", "replace")
+                except Exception:  # pragma: no cover - defensive
+                    pass
                 if err.code in (401, 403):
                     logger.warning("%s %s: HTTP %d, check the AxeOS "
                                    "password for %s", method, path, err.code,
                                    self.base)
+                    return None
+                if err.code == 404 or "unknown route" in body:
+                    # Wrong route for this firmware generation: retrying
+                    # the same route is useless.
+                    self._last_unknown_route = True
+                    logger.debug("%s %s: unknown route on %s", method, path,
+                                 self.base)
                     return None
                 last_err = err
                 if attempt < self.retries - 1:
@@ -69,11 +92,27 @@ class AxeOSClient:
         return self._request("/api/system/info")
 
     def patch_settings(self, core_voltage_mv, frequency_mhz):
-        """Apply frequency/coreVoltage live (no reboot). True on success."""
+        """Apply frequency/coreVoltage live (no reboot). True on success.
+
+        Tries the v2.15.x route first, then the legacy route, and remembers
+        the route that worked so later PATCHes go straight to it.
+        """
         payload = {"coreVoltage": int(core_voltage_mv),
                    "frequency": int(frequency_mhz)}
-        return self._request("/api/system", method="PATCH",
-                             payload=payload) is not None
+        if self._settings_path is not None:
+            paths = [self._settings_path]
+        else:
+            paths = [SETTINGS_PATH, LEGACY_SETTINGS_PATH]
+        for path in paths:
+            if self._request(path, method="PATCH", payload=payload) is not None:
+                if self._settings_path != path:
+                    logger.info("settings route for %s: %s", self.base, path)
+                    self._settings_path = path
+                return True
+            if not self._last_unknown_route:
+                # Network or auth failure: the legacy route will not help.
+                break
+        return False
 
     def restart(self):
         """Ask the miner to restart. True on success."""

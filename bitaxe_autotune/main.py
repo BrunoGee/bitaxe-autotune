@@ -44,7 +44,9 @@ def main(argv=None):
         description="Multi-Bitaxe auto-tuning daemon with silent-core "
                     "detection (AxeOS / ESP-Miner).")
     parser.add_argument("-c", "--config", default="config.json",
-                        help="path to the JSON config (default: config.json)")
+                        help="path to the config file, INI (recommended, "
+                             "see config.example.ini) or JSON "
+                             "(default: config.json)")
     parser.add_argument("--dry-run", action="store_true",
                         help="validate the config and exit")
     parser.add_argument("--no-apply", action="store_true",
@@ -102,7 +104,7 @@ def main(argv=None):
                   f"{m['limits']['max_core_voltage']} mV, "
                   f"ASIC max {m['limits']['max_temp']}°C, "
                   f"VR max {m['limits']['max_vr_temp']}°C "
-                  f"(soft {m['limits']['max_vr_temp'] - m['limits']['vr_temp_margin_c']:g}°C), "
+                  f"(freeze >= {m['regulation']['vr_freeze']:g}°C), "
                   f"max {m['limits']['max_power_w']} W")
             perf = m["performance"]
             autonomy = m["autonomy"]

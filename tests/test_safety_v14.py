@@ -98,11 +98,16 @@ class TestSoftMargins(unittest.TestCase):
         t.api.patch_settings.assert_called_once()
 
     def test_vr_margin_backs_off(self):
+        # v2.0: VR 82°C is the orange freeze zone (vr_freeze), not a
+        # backoff. The point holds, ascent is frozen, no PATCH happens.
         t = make_tuner()
         t.freq = 800
         t._last_climb = time.monotonic() - 10**6
-        self.assertTrue(t._check_safety(readings(vrTemp=82)))
-        self.assertEqual(t.freq, 775)
+        self.assertFalse(t._check_safety(readings(vrTemp=82)))
+        self.assertEqual(t.freq, 800)
+        self.assertTrue(t._vr_freeze_hold)
+        self.assertTrue(t._vr_ascent_blocked())
+        t.api.patch_settings.assert_not_called()
 
     def test_power_margin_backs_off(self):
         t = make_tuner()

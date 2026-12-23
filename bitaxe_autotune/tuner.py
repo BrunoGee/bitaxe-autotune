@@ -38,7 +38,7 @@ from .envelope import pair_violation
 from .history import HistoryWriter
 from .logstream import LogStream
 from .performance import HashrateController, pick_hashrate_sample
-from .vcurve import VoltageCurve
+from .vcurve import VoltageCurve, find_curve_by_mac
 from .watchdogs import HashrateWatchdog
 
 logger = logging.getLogger(__name__)
@@ -104,6 +104,7 @@ class MinerTuner(threading.Thread):
         self.history = HistoryWriter(global_cfg, miner_cfg["name"])
         self.efficiency = None
         self.performance_cfg = miner_cfg.get("performance", {})
+        self.regulation = miner_cfg.get("regulation") or {}
         self.performance = None
         if self.performance_cfg.get("policy", "windowed") == "windowed":
             self.performance = HashrateController(
@@ -114,7 +115,11 @@ class MinerTuner(threading.Thread):
                 sample_interval_s=float(
                     self.tuning.get("sample_interval_s", 15)),
                 require_smoothed=bool(
-                    self.performance_cfg.get("require_smoothed", True)))
+                    self.performance_cfg.get("require_smoothed", True)),
+                conform_min_ratio=float(
+                    self.regulation.get("conform_min_ratio", 0.98)),
+                collapse_ratio=float(
+                    self.regulation.get("collapse_ratio", 0.85)))
         self.autonomy = AutonomyController(miner_cfg.get("autonomy", {}))
         if self.performance is not None:
             self.performance.automatic_recovery = self.autonomy.enabled
@@ -173,9 +178,12 @@ class MinerTuner(threading.Thread):
         # divergence corrections. The start pair is known-good (the
         # wizard captured a working miner), so seed the curve with it.
         self.curve = None
+        self._curve_dir = None
+        self._curve_identity_bound = False
         if self.tuning.get("curve_enabled", True):
             try:
                 curve_dir = global_cfg.get("curve_dir", "curves")
+                self._curve_dir = curve_dir
                 os.makedirs(curve_dir, exist_ok=True)
                 self.curve = VoltageCurve(
                     os.path.join(curve_dir, f"{self.cfg['name']}.json"),
@@ -195,6 +203,22 @@ class MinerTuner(threading.Thread):
         # A soft margin blocks climbing and efficiency candidates, but must
         # not hide the other watchdogs while waiting for the next backoff.
         self._margin_hold = False
+        # v2.0 three-zone VR regulation around regulation.vr_freeze:
+        #   green  : VR < vr_freeze         exploration and refinement allowed
+        #   orange : vr_freeze <= VR < max  ascent frozen, the point holds
+        #   red    : VR >= limits.max_vr_temp  immediate backoff, cascade
+        # After a red episode, climbing only resumes once VR has stayed in
+        # the green zone for resume_stability_s without interruption, and
+        # then from a fresh baseline. Repeated backoffs from the same pair
+        # trigger a long anti-oscillation cooldown at the lower step.
+        self._vr_zone = "green"
+        self._vr_freeze_hold = False
+        self._vr_stable_since = None
+        self._vr_resume_pending = False
+        self._vr_backoff_log = deque()
+        self._vr_cooldown_until = _NEVER
+        # v2.0 background refinement (affinage): one candidate at a time.
+        self._last_refine = _NEVER
         # v1.6.2: measure the real gain of each frequency probe. The best
         # stable pair is retained so an unproductive step can be reverted
         # instead of being "rescued" with more voltage.
@@ -855,6 +879,67 @@ class MinerTuner(threading.Thread):
             level="INFO")
         return False
 
+    def _bind_curve_identity(self, info):
+        """v2.0: bind the learned curve to the card's MAC address.
+
+        The MAC (from /api/system/info) is the identity key stored inside
+        the curve file; the file name is only the user-chosen label. On
+        the first successful telemetry read:
+        - file already bound to this MAC: nothing to do;
+        - unbound file (fresh or pre-2.0): adopt this MAC, or recover the
+          data from a previous file name (rename, data preserved);
+        - file bound to ANOTHER MAC: alert without overwriting anything
+          (the user decides); the curve stays empty and read-only for
+          this session.
+        The MAC never appears in full in alerts, only its last 4 hex.
+        """
+        if self.curve is None or self._curve_identity_bound:
+            return
+        mac = info.get("macAddr")
+        if not mac or not isinstance(mac, str) or not mac.strip():
+            return
+        mac = mac.strip()
+        self._curve_identity_bound = True
+        if self.curve.mac == mac:
+            return
+        tail = mac[-4:].upper()
+        if self.curve.mac is None:
+            previous = find_curve_by_mac(self._curve_dir, mac)
+            if previous and os.path.abspath(previous) != os.path.abspath(
+                    self.curve.path):
+                try:
+                    os.replace(previous, self.curve.path)
+                    self.curve.load()
+                    self.curve.mac = mac
+                    self.curve.save()
+                    self.alerter.alert(
+                        self.cfg["name"], "curve_renamed",
+                        f"learned curve renamed from {os.path.basename(previous)} "
+                        f"to {os.path.basename(self.curve.path)} after the "
+                        f"miner was renamed (card …{tail}); data preserved",
+                        level="INFO")
+                except OSError as err:
+                    logger.warning("%s: could not rename curve file (%s)",
+                                   self.cfg["name"], err)
+                return
+            # Fresh or pre-2.0 file with no MAC: adopt this card.
+            self.curve.mac = mac
+            self.curve.save()
+            logger.info("%s: curve file bound to card …%s",
+                        self.cfg["name"], tail)
+            return
+        # The file under this name belongs to a different card.
+        self.curve.points = {}
+        self.curve.unstable = {}
+        self.curve.autosave = False
+        self.alerter.alert(
+            self.cfg["name"], "curve_mac_conflict",
+            f"curve file {os.path.basename(self.curve.path)} is bound to "
+            f"another card (…{self.curve.mac[-4:].upper()}) but this miner "
+            f"is …{tail}; nothing was overwritten, the learned curve is "
+            "disabled for this session - rename the miner or the file to "
+            "separate the two cards", level="ERROR")
+
     def _maybe_autodetect_cores(self, info):
         """Derive corewatch.num_cores from the reported ASIC model when the
         user did not set it explicitly: a wrong core count would silently
@@ -901,6 +986,83 @@ class MinerTuner(threading.Thread):
                             start_volt)
         self.freq = new_freq
         return self._apply(reason)
+
+    def _vr_ascent_blocked(self):
+        """v2.0: true while the VR regulation freezes any ascent.
+
+        Orange zone, post-red resume wait and anti-oscillation cooldown all
+        hold the current pair; descents and other watchdogs stay active.
+        """
+        return (self._vr_freeze_hold or self._vr_resume_pending
+                or time.monotonic() < self._vr_cooldown_until)
+
+    def _note_vr_backoff(self):
+        """Record a red-zone backoff for the anti-oscillation guard.
+
+        Counts backoffs from the same (freq, volt) pair inside the window;
+        reaching anti_osc_reculs latches a long cooldown at the lower step.
+        """
+        now = time.monotonic()
+        window = float(self.regulation.get("anti_osc_window_s", 3600))
+        limit = int(self.regulation.get("anti_osc_reculs", 3))
+        cooldown = float(self.regulation.get("anti_osc_cooldown_s", 21600))
+        pair = (self.freq, self.volt)
+        self._vr_backoff_log.append((now, pair))
+        while self._vr_backoff_log and now - self._vr_backoff_log[0][0] > window:
+            self._vr_backoff_log.popleft()
+        same = [p for _, p in self._vr_backoff_log if p == pair]
+        if len(same) >= limit:
+            self._vr_backoff_log.clear()
+            self._vr_cooldown_until = now + cooldown
+            self.alerter.alert(
+                self.cfg["name"], "vr_anti_oscillation",
+                f"{len(same)} VR backoffs from {pair[0]:.0f} MHz / "
+                f"{pair[1]:.0f} mV within {window / 60:.0f} min; "
+                f"holding the lower step for a {cooldown / 3600:.0f} h "
+                "cooldown", level="WARN")
+
+    def _update_vr_zone(self, vr_temp):
+        """Track the green/orange boundary and the post-red resume timer.
+
+        Called once per safety cycle with a valid VR reading (0 = unknown).
+        """
+        freeze = float(self.regulation.get("vr_freeze", 82))
+        if vr_temp <= 0:
+            # Unknown VR reading: never let it count as stable green.
+            self._vr_stable_since = None
+            return
+        if vr_temp >= freeze:
+            if self._vr_zone != "orange":
+                self._vr_zone = "orange"
+                self.alerter.alert(
+                    self.cfg["name"], "vr_freeze_zone",
+                    f"VR {vr_temp:.0f}°C reached the freeze zone "
+                    f"(>= {freeze:.0f}°C): ascent frozen, holding "
+                    f"{self.freq:.0f} MHz / {self.volt:.0f} mV",
+                    level="WARN")
+            self._vr_freeze_hold = True
+            # Any orange or red reading restarts the resume timer.
+            self._vr_stable_since = None
+            return
+        self._vr_zone = "green"
+        self._vr_freeze_hold = False
+        if not self._vr_resume_pending:
+            return
+        now = time.monotonic()
+        required = float(self.regulation.get("resume_stability_s", 1800))
+        if self._vr_stable_since is None:
+            self._vr_stable_since = now
+        elif now - self._vr_stable_since >= required:
+            self._vr_resume_pending = False
+            self._vr_stable_since = None
+            # Fresh baseline before any ascent: forget the old climb state.
+            self._reset_climb_tracking()
+            self._last_climb = now
+            self.alerter.alert(
+                self.cfg["name"], "vr_resume",
+                f"VR back under {freeze:.0f}°C for {required / 60:.0f} min: "
+                "climbing resumes from a fresh baseline",
+                level="INFO")
 
     # ------------------------------------------------------------- checks
 
@@ -984,6 +1146,11 @@ class MinerTuner(threading.Thread):
                                level="WARN")
             return True
         if vr_temp >= self.limits["max_vr_temp"]:
+            # Red zone: immediate cascade backoff. Voltage is never raised
+            # by _backoff_freq; it only drops toward proven curve values.
+            self._vr_resume_pending = True
+            self._vr_stable_since = None
+            self._note_vr_backoff()
             self._backoff_freq(f"VR {vr_temp}°C >= {self.limits['max_vr_temp']}°C")
             self.alerter.alert(self.cfg["name"], "vr_overtemp",
                                f"VR {vr_temp}°C, backing off frequency",
@@ -1014,14 +1181,12 @@ class MinerTuner(threading.Thread):
                 f"chip {temp}°C within {temp_margin:g}°C of "
                 f"{self.limits['max_temp']}°C ceiling",
                 f"soft thermal margin at {temp}°C")
-        vr_margin = float(self.limits.get("vr_temp_margin_c", 0))
-        if (vr_margin > 0 and
-                vr_temp >= self.limits["max_vr_temp"] - vr_margin):
-            return self._margin_backoff(
-                "vr_overtemp_margin",
-                f"VR {vr_temp}°C within {vr_margin:g}°C of "
-                f"{self.limits['max_vr_temp']}°C ceiling",
-                f"soft VR thermal margin at {vr_temp}°C")
+        # v2.0 three-zone VR regulation: the old soft margin
+        # (max_vr_temp - vr_temp_margin_c) is replaced by explicit zones
+        # around regulation.vr_freeze. Orange freezes ascent without
+        # backing off; red was already handled above; green may resume
+        # climbing after resume_stability_s of uninterrupted stability.
+        self._update_vr_zone(vr_temp)
         power_margin = float(self.limits.get("power_margin_w", 0))
         if (power_margin > 0 and
                 power >= self.limits["max_power_w"] - power_margin):
@@ -1217,24 +1382,45 @@ class MinerTuner(threading.Thread):
             f"{self.freq:.0f} MHz", level="WARN")
         return False
 
+    def _thermal_vr_target(self):
+        """Configured VR target for thermal mode (None = not used)."""
+        target = self.thermal.get("vr_target_temp")
+        if target is None:
+            return None
+        target = float(target)
+        return target if target > 0 else None
+
     def _check_thermal(self, info):
         """Thermal mode: back off when hotter than target + hysteresis.
 
         Climbing back up is handled by _climb (only below target -
-        hysteresis), so the frequency settles around the target.
+        hysteresis), so the frequency settles around the target. The
+        optional VR target (v2.0 thermal profile) regulates the same way
+        around the regulator temperature the user chose.
         """
         if self.cfg["mode"] != "thermal":
             return False
         temp = info.get("temp") or 0
-        if not temp:
-            return False
-        if temp >= self.thermal["target_temp"] + self.thermal["hysteresis_c"]:
+        if temp and temp >= (self.thermal["target_temp"]
+                             + self.thermal["hysteresis_c"]):
             if (time.monotonic() - self._last_climb
                     < float(self.tuning.get("settle_s", 90))):
                 return False
             self._backoff_freq(
                 f"thermal: {temp}°C above target "
                 f"{self.thermal['target_temp']}°C")
+            return True
+        vr_target = self._thermal_vr_target()
+        vr_temp = info.get("vrTemp")
+        if (vr_target is not None and _finite_number(vr_temp)
+                and float(vr_temp) >= vr_target
+                + float(self.thermal["hysteresis_c"])):
+            if (time.monotonic() - self._last_climb
+                    < float(self.tuning.get("settle_s", 90))):
+                return False
+            self._backoff_freq(
+                f"thermal: VR {vr_temp}°C above VR target "
+                f"{vr_target:.0f}°C")
             return True
         return False
 
@@ -1400,7 +1586,7 @@ class MinerTuner(threading.Thread):
 
     def _climb(self, info):
         if (self.cfg["mode"] == "hold" or self._margin_hold
-                or self._climb_hold):
+                or self._climb_hold or self._vr_ascent_blocked()):
             return
         hashrate = pick_hashrate(info)
         if hashrate is None:
@@ -1527,6 +1713,13 @@ class MinerTuner(threading.Thread):
             if not temp or temp > (self.thermal["target_temp"]
                                    - self.thermal["hysteresis_c"]):
                 return
+            vr_target = self._thermal_vr_target()
+            vr_temp = info.get("vrTemp")
+            if (vr_target is not None
+                    and (not _finite_number(vr_temp)
+                         or float(vr_temp) > vr_target
+                         - float(self.thermal["hysteresis_c"]))):
+                return
         climb_delay = float(self.tuning["climb_interval_s"])
         if self.tuning.get("climb_progress_enabled", True):
             # A probe always gets a full measurement window, even if the user
@@ -1576,6 +1769,7 @@ class MinerTuner(threading.Thread):
             return
         if (self.cfg["mode"] not in ("climb", "thermal")
                 or self._margin_hold or self._post_restart_hold
+                or self._vr_ascent_blocked()
                 or self.performance.hold):
             return
         missing_safety = [key for key in ("temp", "vrTemp", "power", "voltage")
@@ -1599,6 +1793,17 @@ class MinerTuner(threading.Thread):
                 and _finite_number(reported_volt)
                 and abs(float(reported_freq) - pair[0]) <= 0.5
                 and abs(float(reported_volt) - pair[1]) <= 0.5)
+        else:
+            # Dry-run: no PATCH was sent, so attribute the window to the
+            # pair the miner actually runs (reported by AxeOS) instead of
+            # blindly trusting the internal target.
+            reported_freq = info.get("frequency")
+            reported_volt = info.get("coreVoltage")
+            if (_finite_number(reported_freq)
+                    and _finite_number(reported_volt)
+                    and float(reported_freq) > 0
+                    and float(reported_volt) > 0):
+                pair = (float(reported_freq), float(reported_volt))
         if not pair_applied:
             self._performance_invalidate(
                 "actual frequency/voltage do not match target")
@@ -1625,19 +1830,14 @@ class MinerTuner(threading.Thread):
                     _finite_number(temp) and float(temp) <=
                     float(self.thermal["target_temp"])
                     - float(self.thermal["hysteresis_c"]))
+                vr_target = self._thermal_vr_target()
+                if allow_probe and vr_target is not None:
+                    vr_temp = info.get("vrTemp")
+                    allow_probe = (
+                        _finite_number(vr_temp) and float(vr_temp) <=
+                        vr_target - float(self.thermal["hysteresis_c"]))
             if allow_probe:
-                new_freq = min(
-                    self.freq + int(self.tuning["freq_step"]),
-                    self._limit("max_frequency"))
-                new_volt = self.volt
-                if self.curve is not None:
-                    # Only a curve-proven voltage may accompany a frequency
-                    # probe. No speculative support bump is permitted.
-                    target = self.curve.volt_for(new_freq)
-                    if target is not None and target > new_volt:
-                        new_volt = min(
-                            float(target), self._limit("max_core_voltage"))
-                probe_pair = (float(new_freq), float(new_volt))
+                probe_pair = self._next_probe_pair(now)
         decision = self.performance.update(
             now, pair, hashrate, source,
             expected_hashrate=expected,
@@ -1675,6 +1875,48 @@ class MinerTuner(threading.Thread):
             f"{requested_pair[1]:.0f} mV during {decision.action}; "
             "automatic tuning held", level="ERROR")
 
+    def _next_probe_pair(self, now):
+        """v2.0: choose the next candidate pair.
+
+        Priority: a due background voltage refinement (lower voltage at
+        the same frequency, J/TH gain) runs INSTEAD of a frequency probe;
+        near the frequency ceiling the refinement step (10 MHz) replaces
+        the exploration step (25 MHz). Voltage is never raised except to
+        a curve-proven value for a higher frequency (unchanged v1.7
+        behaviour); refinement only goes down, and every candidate still
+        faces a full conformity-verdict window before being kept.
+        """
+        max_freq = self._limit("max_frequency")
+        explore_step = int(self.tuning["freq_step"])
+        refine_step = int(self.regulation.get("refine_freq_step", 10))
+        volt_step = int(self.regulation.get("refine_volt_step", 10))
+        interval = float(self.regulation.get("refine_interval_s", 1800))
+        pair = (float(self.freq), float(self.volt))
+        steady = (self.performance.state == "ready"
+                  and self.performance.best_pair == pair
+                  and (self.performance.conform_pair in (None, pair)))
+        min_volt = self._limit("min_core_voltage")
+        if (steady and now - self._last_refine >= interval
+                and self.volt - volt_step >= min_volt):
+            self._last_refine = now
+            return (pair[0], pair[1] - volt_step)
+        if (self.freq + explore_step > max_freq
+                and refine_step < explore_step
+                and self.freq + refine_step <= max_freq):
+            step = refine_step
+        else:
+            step = explore_step
+        new_freq = min(self.freq + step, max_freq)
+        new_volt = self.volt
+        if self.curve is not None:
+            # Only a curve-proven voltage may accompany a frequency
+            # probe. No speculative support bump is permitted.
+            target = self.curve.volt_for(new_freq)
+            if target is not None and target > new_volt:
+                new_volt = min(
+                    float(target), self._limit("max_core_voltage"))
+        return (float(new_freq), float(new_volt))
+
     def _tuning_step(self, info):
         """Dispatch to the explicit legacy or default windowed policy."""
         if self.cfg["mode"] == "efficiency":
@@ -1687,7 +1929,8 @@ class MinerTuner(threading.Thread):
 
     def _efficiency(self, info):
         """Run one efficiency controller step after all watchdogs passed."""
-        if (self._margin_hold or self.efficiency is None
+        if (self._margin_hold or self._vr_ascent_blocked()
+                or self.efficiency is None
                 or (self.performance is not None and self.performance.hold)):
             return
         now = time.monotonic()
@@ -1772,6 +2015,17 @@ class MinerTuner(threading.Thread):
             }),
             "backoffs": self._backoffs,
             "no_apply": self.no_apply,
+            "vr_regulation": {
+                "zone": self._vr_zone,
+                "vr_freeze_c": float(self.regulation.get("vr_freeze", 82)),
+                "ascent_blocked": self._vr_ascent_blocked(),
+                "resume_pending": self._vr_resume_pending,
+                "stability_s": (
+                    None if self._vr_stable_since is None
+                    else round(time.monotonic() - self._vr_stable_since)),
+                "cooldown_remaining_s": max(
+                    0, int(self._vr_cooldown_until - time.monotonic())),
+            },
             "safe_mode": self._safe_mode_active,
             "safe_configured": bool(
                 self.cfg.get("safe", {}).get("frequency") is not None
@@ -1782,9 +2036,8 @@ class MinerTuner(threading.Thread):
                 "max_frequency_mhz": self._limit("max_frequency"),
                 "max_core_voltage_mv": self._limit("max_core_voltage"),
                 "max_vr_temp_c": self.limits["max_vr_temp"],
-                "vr_soft_temp_c": max(
-                    0.0, float(self.limits["max_vr_temp"])
-                    - float(self.limits.get("vr_temp_margin_c", 0))),
+                "vr_freeze_c": float(
+                    self.regulation.get("vr_freeze", 82)),
             },
             "climb_progress": {
                 "enabled": bool(self.tuning.get(
@@ -1937,6 +2190,7 @@ class MinerTuner(threading.Thread):
                 self._state = "running"
                 self._api_failures = 0
                 self._maybe_autodetect_cores(info)
+                self._bind_curve_identity(info)
                 # A protective restart always returns to the configured start
                 # pair before any adoption, safety tuning or climb decision.
                 acted = self._restore_start_after_restart()

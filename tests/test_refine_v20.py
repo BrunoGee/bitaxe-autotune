@@ -1,0 +1,114 @@
+"""v2.0 background refinement: voltage steps and near-ceiling frequency."""
+
+import json
+import os
+import tempfile
+import unittest
+from unittest import mock
+
+from bitaxe_autotune.config import load_config
+from bitaxe_autotune.tuner import MinerTuner
+
+
+def make_tuner(miner_overrides=None):
+    cfg_raw = {
+        "status_dir": tempfile.mkdtemp(),
+        "snapshot_dir": tempfile.mkdtemp(),
+        "curve_dir": tempfile.mkdtemp(),
+        "miners": [{
+            "name": "t1",
+            "ip": "10.0.0.1",
+            "mode": "climb",
+            "start": {"frequency": 525, "coreVoltage": 1150},
+            "tuning": {"sample_interval_s": 15, "settle_s": 90,
+                       "climb_interval_s": 300, "hang_identical_reads": 3},
+            "corewatch": {"enabled": False},
+        }],
+    }
+    cfg_raw["miners"][0].update(miner_overrides or {})
+    with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as fh:
+        json.dump(cfg_raw, fh)
+        path = fh.name
+    try:
+        cfg = load_config(path)
+    finally:
+        os.unlink(path)
+    alerter = mock.Mock()
+    tuner = MinerTuner(cfg["miners"][0], cfg["global"], alerter)
+    tuner.api = mock.Mock()
+    tuner.api.patch_settings.return_value = True
+    tuner.api.restart.return_value = True
+    return tuner
+
+
+class TestVoltageRefinement(unittest.TestCase):
+
+    def setUp(self):
+        self.t = make_tuner()
+        self.t.freq, self.t.volt = 850.0, 1280.0
+        self.now = 100000.0
+
+    def steady(self):
+        self.t.performance.state = "ready"
+        self.t.performance.best_pair = (850.0, 1280.0)
+        self.t.performance.conform_pair = (850.0, 1280.0)
+
+    def test_due_refinement_lowers_voltage_at_same_frequency(self):
+        self.steady()
+        self.t._last_refine = self.now - 1800.0
+        pair = self.t._next_probe_pair(self.now)
+        self.assertEqual(pair, (850.0, 1270.0))
+        self.assertEqual(self.t._last_refine, self.now)
+
+    def test_refinement_not_due_keeps_frequency_probe(self):
+        self.steady()
+        self.t._last_refine = self.now - 60.0
+        pair = self.t._next_probe_pair(self.now)
+        self.assertEqual(pair[0], 875.0)
+        self.assertEqual(pair[1], 1280.0)
+
+    def test_refinement_skipped_when_not_steady(self):
+        self.t.performance.state = "baseline"
+        self.t._last_refine = self.now - 10**6
+        pair = self.t._next_probe_pair(self.now)
+        self.assertEqual(pair[0], 875.0)
+
+    def test_refinement_never_below_min_voltage(self):
+        self.steady()
+        self.t.volt = 1005.0
+        self.t.performance.best_pair = (850.0, 1005.0)
+        self.t.performance.conform_pair = (850.0, 1005.0)
+        self.t._last_refine = self.now - 10**6
+        pair = self.t._next_probe_pair(self.now)
+        # 1005 - 10 < min 1000: frequency probe instead
+        self.assertEqual(pair, (875.0, 1005.0))
+
+
+class TestNearCeilingFrequency(unittest.TestCase):
+
+    def test_refine_step_used_near_ceiling(self):
+        t = make_tuner({"limits": {"max_frequency": 890}})
+        t.freq, t.volt = 875.0, 1280.0
+        t._last_refine = 100000.0  # not due
+        pair = t._next_probe_pair(100000.0 + 60.0)
+        # 875 + 25 > 890 but 875 + 10 <= 890: refine step
+        self.assertEqual(pair, (885.0, 1280.0))
+
+    def test_exploration_step_used_far_from_ceiling(self):
+        t = make_tuner()
+        t.freq, t.volt = 850.0, 1280.0
+        t._last_refine = 100000.0
+        pair = t._next_probe_pair(100000.0 + 60.0)
+        self.assertEqual(pair, (875.0, 1280.0))
+
+    def test_curve_proven_voltage_accompanies_frequency_probe(self):
+        t = make_tuner()
+        t.freq, t.volt = 850.0, 1280.0
+        t._last_refine = 100000.0
+        t.curve.confirm(875, 1300)  # this chip needed 1300 mV at 875
+        pair = t._next_probe_pair(100000.0 + 60.0)
+        self.assertEqual(pair, (875.0, 1300.0))
+
+
+if __name__ == "__main__":
+    unittest.main()
