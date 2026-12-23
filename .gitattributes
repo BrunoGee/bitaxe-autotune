@@ -1,0 +1,10 @@
+# Release archives (git archive) exclude dev-only and runtime files.
+tests/    export-ignore
+tools/    export-ignore
+*.log     export-ignore
+snapshots/ export-ignore
+curves/   export-ignore
+status/   export-ignore
+history/  export-ignore
+__pycache__/ export-ignore
+*.py[cod] export-ignore
