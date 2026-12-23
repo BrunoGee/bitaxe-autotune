@@ -132,7 +132,8 @@ DEFAULT_AUTONOMY = {
     # bounded by max_incidents per incident_window_s. A per-miner safe pair
     # stays optional; without one the last applied pair is simply kept.
     "enabled": True,
-    "recovery_s": 1800.0,
+    # v2.1.1: recovery_s defaults to the settle dwell (90 s), NOT a 30 min wait
+    "recovery_s": 90.0,
     "max_incidents": 3,
     "incident_window_s": 3600.0,
     "retry_s": 60.0,
@@ -189,7 +190,8 @@ DEFAULT_REGULATION = {
     "vr_freeze": 82,
     # Resume climbing only back in the green zone, after this much
     # uninterrupted stability (any violation resets the timer).
-    "resume_stability_s": 1800,
+    # v2.1.1: resume after a red/protection needs only the settle dwell
+    "resume_stability_s": 90,
     # Anti-oscillation: this many backoffs of the same pair inside the
     # window trigger a long cooldown at the lower step.
     "anti_osc_reculs": 3,

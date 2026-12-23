@@ -12,7 +12,7 @@ class AutonomyController:
 
     def __init__(self, config):
         self.enabled = bool(config.get("enabled", False))
-        self.recovery_s = float(config.get("recovery_s", 1800))
+        self.recovery_s = float(config.get("recovery_s", 90))
         self.max_incidents = int(config.get("max_incidents", 3))
         self.incident_window_s = float(config.get("incident_window_s", 3600))
         self.retry_s = float(config.get("retry_s", 60))

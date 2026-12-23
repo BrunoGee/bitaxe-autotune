@@ -197,7 +197,7 @@ def build_entry(ip, info, answers):
         })
     autonomy.update({
         "enabled": bool(answers.get("autonomy_enabled", True)),
-        "recovery_s": answers.get("autonomy_recovery_s", 1800),
+        "recovery_s": answers.get("autonomy_recovery_s", 90),
     })
     # fill the core count from the detected ASIC model when known, so the
     # user never has to look it up (BM1370 -> 128, BM1366 -> 112, ...)
@@ -292,7 +292,7 @@ def prompt_entry(ip, info):
     answers["autonomy_enabled"] = ask_choice(
         "resume automatically after 30 minutes fully stable? (y/n)",
         ("y", "n"), "y") == "y"
-    answers["autonomy_recovery_s"] = 1800
+    answers["autonomy_recovery_s"] = 90
     answers["password"] = ask("AxeOS web password (empty = none)", "")
     return answers
 
@@ -312,7 +312,7 @@ def default_entry_answers(ip, info):
         "safe_on_unreachable": False,
         "safe_unreachable_after_s": 300,
         "autonomy_enabled": True,
-        "autonomy_recovery_s": 1800,
+        "autonomy_recovery_s": 90,
         "password": "",
     }
 

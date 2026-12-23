@@ -1060,7 +1060,7 @@ class MinerTuner(threading.Thread):
         if not self._vr_resume_pending:
             return
         now = time.monotonic()
-        required = float(self.regulation.get("resume_stability_s", 1800))
+        required = float(self.regulation.get("resume_stability_s", 90))
         if self._vr_stable_since is None:
             self._vr_stable_since = now
         elif now - self._vr_stable_since >= required:
