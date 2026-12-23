@@ -693,10 +693,8 @@ def build_config(raw):
                 or not isinstance(max_incidents, int) or max_incidents < 1):
             raise ValueError(
                 f"miners[{i}]: autonomy.max_incidents must be an integer >= 1")
-        if autonomy["enabled"] and safe_freq is None:
-            raise ValueError(
-                f"miners[{i}]: autonomy.enabled requires a validated "
-                "safe.frequency and safe.coreVoltage pair")
+        # v2.1: no static safe pair required; the fallback pair is
+        # derived from the learned curve at runtime.
         cfg["miners"].append(entry)
 
     history_enabled = cfg["global"].get("history_enabled", True)

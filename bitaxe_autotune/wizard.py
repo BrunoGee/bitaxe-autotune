@@ -286,29 +286,13 @@ def prompt_entry(ip, info):
         "target hashrate (GH/s, caps the frequency; empty = no cap)",
         None, lo=100, hi=3000, optional=True)
     answers["max_power"] = ask_int("max power (W)", 40, lo=5, hi=60)
-    while True:
-        answers["safe_frequency"] = ask_int(
-            "safe frequency in MHz (empty = no safe preset)", None,
-            lo=100, hi=2000, optional=True)
-        answers["safe_voltage"] = ask_int(
-            "safe core voltage in mV (empty = no safe preset)", None,
-            lo=800, hi=1500, optional=True)
-        if ((answers["safe_frequency"] is None)
-                == (answers["safe_voltage"] is None)):
-            break
-        print("  enter both safe values, or leave both empty")
-    if answers["safe_frequency"] is not None:
-        answers["safe_on_exit"] = ask_choice(
-            "apply safe preset on clean exit? (y/n)", ("y", "n"), "y") == "y"
-        answers["safe_on_unreachable"] = ask_choice(
-            "apply safe preset after API outage? (y/n)", ("y", "n"), "n") == "y"
-        answers["safe_unreachable_after_s"] = ask_int(
-            "API outage delay before safe preset (seconds)", 300,
-            lo=10, hi=86400)
-        answers["autonomy_enabled"] = ask_choice(
-            "resume automatically after 30 minutes fully stable? (y/n)",
-            ("y", "n"), "y") == "y"
-        answers["autonomy_recovery_s"] = 1800
+    # v2.1: no safe pair is asked anymore.  The fallback pair is learned
+    # from the tested curve at runtime (see MinerTuner._autonomy_safe_pair),
+    # so it always follows the proven settings instead of a static value.
+    answers["autonomy_enabled"] = ask_choice(
+        "resume automatically after 30 minutes fully stable? (y/n)",
+        ("y", "n"), "y") == "y"
+    answers["autonomy_recovery_s"] = 1800
     answers["password"] = ask("AxeOS web password (empty = none)", "")
     return answers
 

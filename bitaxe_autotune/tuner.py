@@ -303,9 +303,15 @@ class MinerTuner(threading.Thread):
         safe = self.cfg.get("safe", {})
         frequency = safe.get("frequency")
         voltage = safe.get("coreVoltage")
-        if frequency is None or voltage is None:
-            return None
-        return float(frequency), float(voltage)
+        if frequency is not None and voltage is not None:
+            return float(frequency), float(voltage)
+        # v2.1: no static safe pair configured -> derive it from the
+        # learned curve so the fallback always follows the tested settings:
+        # the lowest confirmed frequency with its voltage.
+        if self.curve is not None and self.curve.points:
+            freq = min(self.curve.points)
+            return float(freq), float(self.curve.points[freq]["volt"])
+        return None
 
     @staticmethod
     def _autonomy_actual_pair(info):
@@ -1087,8 +1093,6 @@ class MinerTuner(threading.Thread):
                 >= float(self.tuning.get("settle_s", 90))):
             self._performance_protect(reason)
             if self.efficiency is not None:
-                # Do not combine samples from before and after a thermal/rail/
-                # power margin, even when the actual backoff is still dwelling.
                 self._reset_efficiency()
             self._backoff_freq(reason)
             self.alerter.alert(self.cfg["name"], code, message, level="WARN")
