@@ -115,11 +115,13 @@ class TestAutonomyConfig(unittest.TestCase):
             legacy["miners"][0]["performance"]["policy"], "windowed")
         self.assertTrue(legacy["miners"][0]["autonomy"]["enabled"])
 
-    def test_no_safe_pair_keeps_manual_latch(self):
+    def test_no_safe_pair_enables_autonomy_by_default(self):
         cfg = load_raw()
-        self.assertFalse(cfg["miners"][0]["autonomy"]["enabled"])
-        with self.assertRaisesRegex(ValueError, "autonomy.enabled requires"):
-            load_raw({"autonomy": {"enabled": True}})
+        self.assertTrue(cfg["miners"][0]["autonomy"]["enabled"])
+        explicit = load_raw({"autonomy": {"enabled": True}})
+        self.assertTrue(explicit["miners"][0]["autonomy"]["enabled"])
+        off = load_raw({"autonomy": {"enabled": False}})
+        self.assertFalse(off["miners"][0]["autonomy"]["enabled"])
 
     def test_explicit_autonomy_loads_with_ignored_legacy_key(self):
         cfg = load_raw({"safe": SAFE, "autonomy": {"enabled": True},
@@ -138,7 +140,7 @@ class TestAutonomyConfig(unittest.TestCase):
         entry = build_entry(
             "10.0.0.1", {"frequency": 525, "coreVoltage": 1150},
             {"mode": "climb", "autonomy_enabled": True})
-        self.assertFalse(entry["autonomy"]["enabled"])
+        self.assertTrue(entry["autonomy"]["enabled"])
 
     def test_invalid_autonomy_values_are_rejected(self):
         cases = [
@@ -282,11 +284,11 @@ class TestTunerAutonomy(unittest.TestCase):
         self.assertEqual(tuner.autonomy.state, "intervention")
         self.assertEqual(tuner.api.patch_settings.call_count, 3)
 
-    def test_no_safe_pair_preserves_v164_manual_behaviour(self):
+    def test_no_safe_pair_recovers_without_safe_preset(self):
         tuner = make_tuner()
         tuner.performance.protect("VR")
         tuner._autonomy_update(info(850, 1260), False, 0)
-        self.assertEqual(tuner.autonomy.state, "disabled")
+        self.assertEqual(tuner.autonomy.state, "recovery")
         self.assertTrue(tuner.performance.hold)
         tuner.api.patch_settings.assert_not_called()
 

@@ -196,8 +196,7 @@ def build_entry(ip, info, answers):
                 "safe_unreachable_after_s", 300),
         })
     autonomy.update({
-        "enabled": bool(safe_frequency is not None
-                        and answers.get("autonomy_enabled", True)),
+        "enabled": bool(answers.get("autonomy_enabled", True)),
         "recovery_s": answers.get("autonomy_recovery_s", 1800),
     })
     # fill the core count from the detected ASIC model when known, so the
@@ -232,7 +231,7 @@ def build_entry(ip, info, answers):
         "name": answers.get("name") or f"bitaxe-{ip}",
         "ip": ip,
         "password": answers.get("password") or None,
-        "mode": answers.get("mode") or "thermal",
+        "mode": answers.get("mode") or "climb",
         "start": start,
         "thermal": thermal,
         "efficiency": efficiency,
@@ -274,7 +273,7 @@ def prompt_entry(ip, info):
         "name": ask("name", default_name),
         "mode": ask_choice("mode (climb / thermal / hold / efficiency)",
                            ("climb", "thermal", "hold", "efficiency"),
-                           "thermal"),
+                           "climb"),
     }
     if answers["mode"] == "thermal":
         answers["target_temp"] = ask_int(
@@ -318,7 +317,7 @@ def default_entry_answers(ip, info):
     """Non-interactive defaults (--yes)."""
     return {
         "name": info.get("hostname") or f"bitaxe-{ip}",
-        "mode": "thermal",
+        "mode": "climb",
         "target_temp": 58,
         "max_j_per_th": None,
         "target_hashrate": None,

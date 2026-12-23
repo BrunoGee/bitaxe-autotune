@@ -108,7 +108,9 @@ def main(argv=None):
                   f"max {m['limits']['max_power_w']} W")
             perf = m["performance"]
             autonomy = m["autonomy"]
-            latch = ("autonomous safe-pair recovery"
+            has_safe = m["safe"].get("frequency") is not None
+            latch = ("autonomous safe-pair recovery" if has_safe
+                     else "autonomous recovery (keeps last pair)"
                      if autonomy["enabled"] else "manual restart")
             print(f"    performance: windowed mean GH/s, "
                   f"window {perf['window_s']:g}s, "
@@ -117,9 +119,12 @@ def main(argv=None):
                   f"smoothed source required={perf['require_smoothed']}, "
                   f"protective latch={latch}")
             if autonomy["enabled"]:
-                print(f"    autonomy: ON, validated safe "
-                      f"{m['safe']['frequency']} MHz / "
-                      f"{m['safe']['coreVoltage']} mV, stable for "
+                safe_pair = m["safe"]
+                safe_txt = (
+                    f"validated safe {safe_pair['frequency']:g} MHz / "
+                    f"{safe_pair['coreVoltage']:g} mV, "
+                    if safe_pair.get("frequency") is not None else "")
+                print(f"    autonomy: ON, {safe_txt}stable for "
                       f"{autonomy['recovery_s']:g}s before resume, "
                       f"intervention after {autonomy['max_incidents']} "
                       f"incidents/{autonomy['incident_window_s']:g}s")

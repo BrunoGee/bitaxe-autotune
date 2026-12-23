@@ -127,9 +127,10 @@ DEFAULT_PERFORMANCE = {
 }
 
 DEFAULT_AUTONOMY = {
-    # Without an explicit section, autonomy is enabled only when a per-miner
-    # safe pair is configured. Existing configs without one keep the v1.6.4
-    # manual protective latch instead of guessing a universal safe pair.
+    # Autonomy is on by default: after a protective hold the tuner resumes
+    # climbing by itself once the miner has been stable for recovery_s,
+    # bounded by max_incidents per incident_window_s. A per-miner safe pair
+    # stays optional; without one the last applied pair is simply kept.
     "enabled": True,
     "recovery_s": 1800.0,
     "max_incidents": 3,
@@ -673,7 +674,7 @@ def build_config(raw):
 
         autonomy = entry["autonomy"]
         if not autonomy_explicit:
-            autonomy["enabled"] = safe_freq is not None
+            autonomy["enabled"] = True
         if not isinstance(autonomy["enabled"], bool):
             raise ValueError(f"miners[{i}]: autonomy.enabled must be true or false")
         for key in ("recovery_s", "incident_window_s"):
@@ -692,10 +693,6 @@ def build_config(raw):
                 or not isinstance(max_incidents, int) or max_incidents < 1):
             raise ValueError(
                 f"miners[{i}]: autonomy.max_incidents must be an integer >= 1")
-        if autonomy["enabled"] and safe_freq is None:
-            raise ValueError(
-                f"miners[{i}]: autonomy.enabled requires a validated "
-                "safe.frequency and safe.coreVoltage pair")
         cfg["miners"].append(entry)
 
     history_enabled = cfg["global"].get("history_enabled", True)
