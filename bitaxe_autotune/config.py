@@ -188,6 +188,26 @@ DEFAULT_COREWATCH = {
 # values are user-editable in the INI file and documented there.
 DEFAULT_REGULATION = {
     "vr_freeze": 82,
+    # v2.1.2 target zones. The tuner climbs while BOTH sensors sit below
+    # their zone floor, holds in the zone, and refines (voltage) only once
+    # a zone is reached. VR zone is [vr_zone_low, vr_freeze); ASIC zone is
+    # [asic_zone_low, asic_zone_high). Above the zone: freeze (no climb);
+    # above limits.max_vr_temp / limits.max_temp: protective backoff.
+    "vr_zone_low": 80,
+    "asic_zone_low": 60,
+    "asic_zone_high": 62,
+    # Fine approach: switch from the coarse frequency step to fine_freq_step
+    # once either sensor reaches this ratio of its zone floor (0.95 -> VR
+    # 76 C / ASIC 57 C), so the zone is entered without overshooting it.
+    "fine_approach_ratio": 0.95,
+    "fine_freq_step": 10,
+    # v2.1.2 refinement verdict: a voltage refinement is accepted when the
+    # candidate stays conform and loses no more than refine_tolerance of
+    # hashrate (measurement noise), instead of requiring a strict gain.
+    "refine_tolerance": 0.01,
+    # Quiet rejections: a rejected probe pair goes on cooldown for this
+    # long before it may be probed again.
+    "probe_retry_s": 1800,
     # Resume climbing only back in the green zone, after this much
     # uninterrupted stability (any violation resets the timer).
     # v2.1.1: resume after a red/protection needs only the settle dwell
@@ -378,10 +398,60 @@ def build_config(raw):
                 f"regulation.vr_freeze lowered to {reg['vr_freeze']:g} °C "
                 f"to stay below limits.max_vr_temp "
                 f"({lim['max_vr_temp']} °C)")
+        # v2.1.2: implicit zone defaults must never reject a config that
+        # simply lowers the hard ceilings; clamp them exactly like
+        # vr_freeze above. Explicitly set values stay authoritative and
+        # are validated strictly below.
+        if not (0 < reg["vr_zone_low"] < reg["vr_freeze"]):
+            if "vr_zone_low" in user_regulation:
+                raise ValueError(
+                    f"miners[{i}]: regulation.vr_zone_low must lie "
+                    "strictly between 0 and regulation.vr_freeze "
+                    f"({reg['vr_freeze']:g} C)")
+            reg["vr_zone_low"] = max(1.0, reg["vr_freeze"] - 2.0)
+            cfg["warnings"].append(
+                f"miners[{i}] ({entry['name']}, {entry['ip']}): "
+                f"regulation.vr_zone_low lowered to {reg['vr_zone_low']:g} °C "
+                f"to stay below regulation.vr_freeze "
+                f"({reg['vr_freeze']:g} °C)")
+        if not (0 < reg["asic_zone_low"] < reg["asic_zone_high"]
+                <= lim["max_temp"]):
+            if ("asic_zone_low" in user_regulation
+                    or "asic_zone_high" in user_regulation):
+                raise ValueError(
+                    f"miners[{i}]: regulation ASIC zone must satisfy "
+                    "0 < asic_zone_low < asic_zone_high <= "
+                    f"limits.max_temp ({lim['max_temp']} C)")
+            reg["asic_zone_high"] = min(
+                reg["asic_zone_high"], float(lim["max_temp"]))
+            if reg["asic_zone_low"] >= reg["asic_zone_high"]:
+                reg["asic_zone_low"] = max(
+                    1.0, reg["asic_zone_high"] - 2.0)
+            cfg["warnings"].append(
+                f"miners[{i}] ({entry['name']}, {entry['ip']}): "
+                "regulation ASIC zone adjusted to "
+                f"[{reg['asic_zone_low']:g}, {reg['asic_zone_high']:g}] °C "
+                f"to stay below limits.max_temp ({lim['max_temp']} °C)")
         if not (0 < reg["collapse_ratio"] <= reg["conform_min_ratio"] < 1):
             raise ValueError(
                 f"miners[{i}]: regulation ratios must satisfy "
                 "0 < collapse_ratio <= conform_min_ratio < 1")
+        # v2.1.2 remaining regulation checks (zone geometry itself is
+        # handled by the clamp block above).
+        if not (0.5 <= reg["fine_approach_ratio"] <= 1):
+            raise ValueError(
+                f"miners[{i}]: regulation.fine_approach_ratio must lie "
+                "between 0.5 and 1")
+        if reg["fine_freq_step"] < 1:
+            raise ValueError(
+                f"miners[{i}]: regulation.fine_freq_step must be >= 1")
+        if not (0 <= reg["refine_tolerance"] <= 0.05):
+            raise ValueError(
+                f"miners[{i}]: regulation.refine_tolerance must lie "
+                "between 0 and 0.05")
+        if reg["probe_retry_s"] < 0:
+            raise ValueError(
+                f"miners[{i}]: regulation.probe_retry_s must be >= 0")
         vr_target = entry["thermal"].get("vr_target_temp")
         if vr_target is not None and (not _finite_number(vr_target)
                                       or vr_target <= 0):

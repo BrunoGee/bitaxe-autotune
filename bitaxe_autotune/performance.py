@@ -189,7 +189,9 @@ class HashrateController:
                  min_gain_ratio: float = 0.0, sample_interval_s: float = 15,
                  require_smoothed: bool = True,
                  conform_min_ratio: float = 0.98,
-                 collapse_ratio: float = 0.85):
+                 collapse_ratio: float = 0.85,
+                 refine_tolerance: float = 0.01,
+                 probe_retry_s: float = 1800):
         self.window_s = float(window_s)
         self.min_samples = int(min_samples)
         self.min_gain_ratio = float(min_gain_ratio)
@@ -202,6 +204,14 @@ class HashrateController:
         # the last conform point is restored.
         self.conform_min_ratio = float(conform_min_ratio)
         self.collapse_ratio = float(collapse_ratio)
+        # v2.1.2: a refinement is accepted when it stays conform and loses
+        # no more than refine_tolerance of hashrate (measurement noise).
+        self.refine_tolerance = float(refine_tolerance)
+        # v2.1.2: quietly rejected probe pairs wait out this cooldown
+        # before they may be probed again.
+        self.probe_retry_s = float(probe_retry_s)
+        self.rejected_pairs: Dict[Pair, float] = {}
+        self.evaluation_kind: Optional[str] = None
         self.conform_pair: Optional[Pair] = None
         self.conform_result: Optional[WindowResult] = None
         self.last_verdict: Optional[str] = None
@@ -256,9 +266,17 @@ class HashrateController:
         self.conform_pair = None
         self.conform_result = None
         self._restore_hold_reason = ""
+        self.evaluation_kind = None
         if not self.hold:
             self.state = "baseline"
         self.last_decision = "measurement_reset"
+
+    def is_on_cooldown(self, pair: Pair, now: float) -> bool:
+        """v2.1.2: a quietly rejected pair is not probed again until its
+        cooldown expires."""
+        pair = (float(pair[0]), float(pair[1]))
+        t = self.rejected_pairs.get(pair)
+        return t is not None and (now - t) < self.probe_retry_s
 
     def resume(self) -> None:
         """Release an autonomous hold and start a fresh baseline.
@@ -276,6 +294,7 @@ class HashrateController:
         """Latch all automatic tuning; never auto-restore the alerting pair."""
         self.window.reset(reason)
         self.evaluation_pair = None
+        self.evaluation_kind = None
         self.state = "hold"
         self.hold = True
         self.hold_reason = self._manual_reason(reason)
@@ -332,7 +351,8 @@ class HashrateController:
             self.sample_interval_s + 1e-6)
 
     def _probe(self, pair: Pair, probe_pair: Optional[Pair],
-               allow_probe: bool) -> Optional[Decision]:
+               allow_probe: bool,
+               probe_kind: Optional[str] = None) -> Optional[Decision]:
         if (not allow_probe or probe_pair is None
                 or self.best_pair is None or pair != self.best_pair):
             return None
@@ -341,6 +361,7 @@ class HashrateController:
             return None
         self.state = "candidate_pending"
         self.evaluation_pair = candidate
+        self.evaluation_kind = probe_kind
         self.last_decision = "candidate_requested"
         reason = (f"windowed baseline {self.best_average_ghs:.1f} GH/s; "
                   f"probing {candidate[0]:.0f} MHz / {candidate[1]:.0f} mV")
@@ -349,10 +370,49 @@ class HashrateController:
 
     def _restore_or_hold(self, pair: Pair, reason: str, result: WindowResult,
                          unstable: bool, event_code: Optional[str] = None,
-                         event_level: Optional[str] = None) -> Decision:
+                         event_level: Optional[str] = None,
+                         quiet: bool = False,
+                         now: Optional[float] = None) -> Decision:
         pair = (float(pair[0]), float(pair[1]))
         if unstable:
             self.unstable_pair = pair
+        # v2.1.2 quiet path: an ordinary probe rejection is not an
+        # incident. The rejected pair goes on cooldown, the conform point
+        # is restored and tuning simply continues - no hold, no autonomy
+        # escalation, no safe-pair reset.
+        if quiet:
+            if now is not None:
+                self.rejected_pairs[pair] = float(now)
+            self.evaluation_kind = None
+            event = Event(
+                event_code or "performance_reject",
+                f"{pair[0]:.0f} MHz / {pair[1]:.0f} mV: {reason}",
+                event_level or "INFO",
+                {"result": result.to_dict(),
+                 "best_average_ghs": self.best_average_ghs})
+            if self.conform_pair is not None:
+                target, target_result = self.conform_pair, self.conform_result
+            else:
+                target, target_result = self.best_pair, self.best_result
+            if (target is not None and target_result is not None
+                    and target != pair):
+                self.last_decision = "restore_requested"
+                message = (f"{reason}; restoring last conform pair "
+                           f"{target[0]:.0f} MHz / {target[1]:.0f} mV "
+                           f"({target_result.average_ghs:.1f} GH/s), "
+                           "continuing")
+                return Decision(
+                    apply=target, action="restore_continue",
+                    reason=f"restore last conform pair after {reason}",
+                    message=message, events=[event],
+                    result=result.to_dict())
+            # Nothing better to restore to: stay on the measured pair and
+            # keep tuning from it.
+            self.state = "ready"
+            self.evaluation_pair = None
+            return Decision(message=f"{pair[0]:.0f} MHz / {pair[1]:.0f} mV: "
+                                     f"{reason}; continuing at measured pair",
+                            events=[event], result=result.to_dict())
         full_reason = self._manual_reason(
             f"{pair[0]:.0f} MHz / {pair[1]:.0f} mV: {reason}")
         event = Event(
@@ -385,7 +445,8 @@ class HashrateController:
                         result=result.to_dict(),
                         unstable_pair=pair if unstable else None)
 
-    def _finish_candidate(self, result: WindowResult) -> Decision:
+    def _finish_candidate(self, result: WindowResult,
+                          now: Optional[float] = None) -> Decision:
         pair = result.pair
         if self.evaluation_pair != pair or self.best_result is None:
             self.protect("candidate identity changed during its measurement window")
@@ -409,9 +470,51 @@ class HashrateController:
                 f"{self.conform_min_ratio * 100:.0f}%): not certified")
             return self._restore_or_hold(
                 pair, reason, result, unstable=False,
-                event_code="performance_non_conform", event_level="WARN")
+                event_code="performance_non_conform", event_level="WARN",
+                quiet=True, now=now)
         previous = self.best_average_ghs
+        kind = self.evaluation_kind or "coarse"
+        # v2.1.2 verdicts by probe kind:
+        #  - coarse (+25 MHz): requires min_gain_ratio over the best;
+        #  - fine (+10 MHz approach): any positive gain;
+        #  - refine (-10 mV): conform and within refine_tolerance of the
+        #    best hashrate - a refinement trades a sliver of hashrate for
+        #    voltage/heat and must never be judged on a strict gain.
+        if kind == "refine":
+            required = previous * (1.0 - self.refine_tolerance)
+            if verdict == "conform" and result.average_ghs >= required:
+                self.best_pair = pair
+                self.best_result = result
+                self._note_conform(pair, result)
+                self.state = "ready"
+                self.evaluation_pair = None
+                self.evaluation_kind = None
+                self.last_decision = "candidate_accepted"
+                message = (f"accepted refinement {pair[0]:.0f} MHz / "
+                           f"{pair[1]:.0f} mV: average {previous:.1f} -> "
+                           f"{result.average_ghs:.1f} GH/s over "
+                           f"{result.samples} samples/"
+                           f"{result.duration_s:.1f}s ({result.source}); "
+                           f"range {result.minimum_ghs:.1f}-"
+                           f"{result.maximum_ghs:.1f}")
+                return Decision(
+                    message=message, result=result.to_dict(),
+                    confirm_pair=pair,
+                    events=[Event("performance_accept", message, "INFO",
+                                  result.to_dict())])
+            reason = (f"refinement average {result.average_ghs:.1f} GH/s vs "
+                      f"best {previous:.1f} GH/s (required >= "
+                      f"{required:.1f} GH/s within refine_tolerance"
+                      f"{self.refine_tolerance * 100:.0f}%"
+                      + ("; not conform" if verdict != "conform" else "")
+                      + "); no voltage support")
+            return self._restore_or_hold(
+                pair, reason, result, unstable=False,
+                event_code="performance_reject", event_level="INFO",
+                quiet=True, now=now)
         required = previous * (1.0 + self.min_gain_ratio)
+        if kind == "fine":
+            required = previous
         if result.average_ghs > required:
             self.best_pair = pair
             self.best_result = result
@@ -419,6 +522,7 @@ class HashrateController:
                 self._note_conform(pair, result)
             self.state = "ready"
             self.evaluation_pair = None
+            self.evaluation_kind = None
             self.last_decision = "candidate_accepted"
             message = (f"accepted {pair[0]:.0f} MHz / {pair[1]:.0f} mV: "
                        f"average {previous:.1f} -> {result.average_ghs:.1f} "
@@ -434,13 +538,17 @@ class HashrateController:
         reason = (f"average {result.average_ghs:.1f} GH/s vs best "
                   f"{previous:.1f} GH/s ({gain * 100:.2f}%), required > "
                   f"{required:.1f} GH/s; no voltage support")
-        return self._restore_or_hold(pair, reason, result, unstable=False)
+        return self._restore_or_hold(
+            pair, reason, result, unstable=False,
+            event_code="performance_reject", event_level="INFO",
+            quiet=True, now=now)
 
     def update(self, now: float, pair: Pair, hashrate: Optional[float],
                source: Optional[str], *, expected_hashrate: Optional[float] = None,
                pair_applied: bool = True, rejects_unstable: bool = False,
                allow_probe: bool = False,
-               probe_pair: Optional[Pair] = None) -> Decision:
+               probe_pair: Optional[Pair] = None,
+               probe_kind: Optional[str] = None) -> Decision:
         """Consume one telemetry sample and return an optional pair action."""
         if self.hold:
             return Decision()
@@ -473,7 +581,7 @@ class HashrateController:
             self.invalidate_window("invalid or unsmoothed hashrate sample")
             return Decision(message=self.window.last_invalid_reason)
         if self.state == "ready":
-            probe = self._probe(pair, probe_pair, allow_probe)
+            probe = self._probe(pair, probe_pair, allow_probe, probe_kind)
             if probe is not None:
                 return probe
         result = self.window.add(now, pair, float(hashrate), source,
@@ -526,7 +634,7 @@ class HashrateController:
             decision = Decision(
                 message=message, result=result.to_dict(), confirm_pair=pair,
                 events=events)
-            probe = self._probe(pair, probe_pair, allow_probe)
+            probe = self._probe(pair, probe_pair, allow_probe, probe_kind)
             if probe is not None:
                 probe.events = decision.events + probe.events
                 probe.result = decision.result
@@ -557,7 +665,7 @@ class HashrateController:
                          f"average over {result.samples} samples"),
                 result=result.to_dict(), confirm_pair=pair, events=events)
         if self.state == "candidate":
-            return self._finish_candidate(result)
+            return self._finish_candidate(result, now=now)
         if self.state == "restore":
             self.state = "hold"
             self.hold = True
@@ -602,6 +710,10 @@ class HashrateController:
             "best_window": (self.best_result.to_dict()
                             if self.best_result else None),
             "evaluation_pair": self.evaluation_pair,
+            "evaluation_kind": self.evaluation_kind,
+            "rejected_pairs": sorted(self.rejected_pairs),
+            "probe_retry_s": self.probe_retry_s,
+            "refine_tolerance": self.refine_tolerance,
             "unstable_pair": self.unstable_pair,
             "last_result": self.last_result,
             "last_decision": self.last_decision,

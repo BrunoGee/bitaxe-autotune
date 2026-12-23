@@ -1,4 +1,4 @@
-# bitaxe-autotune 2.1.1
+# bitaxe-autotune 2.0.1
 
 Autonomous tuning daemon for Bitaxe Gamma (BM1370) miners running AxeOS /
 ESP-Miner v2.15.x. It continuously searches the best stable

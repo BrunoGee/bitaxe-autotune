@@ -119,7 +119,11 @@ class MinerTuner(threading.Thread):
             conform_min_ratio=float(
                 self.regulation.get("conform_min_ratio", 0.98)),
             collapse_ratio=float(
-                self.regulation.get("collapse_ratio", 0.85)))
+                self.regulation.get("collapse_ratio", 0.85)),
+            refine_tolerance=float(
+                self.regulation.get("refine_tolerance", 0.01)),
+            probe_retry_s=float(
+                self.regulation.get("probe_retry_s", 1800)))
         self.autonomy = AutonomyController(miner_cfg.get("autonomy", {}))
         if self.performance is not None:
             self.performance.automatic_recovery = self.autonomy.enabled
@@ -216,9 +220,13 @@ class MinerTuner(threading.Thread):
         self._vr_stable_since = None
         self._vr_resume_pending = False
         self._vr_backoff_log = deque()
+        # v2.1.2: ASIC freeze zone state (>= asic_zone_high).
+        self._asic_zone = "ok"
         self._vr_cooldown_until = _NEVER
         # v2.0 background refinement (affinage): one candidate at a time.
         self._last_refine = _NEVER
+        # v2.1.2: protective backoff cascade steps are spaced by settle_s.
+        self._last_hard_backoff = _NEVER
         # v1.6.2: measure the real gain of each frequency probe. The best
         # stable pair is retained so an unproductive step can be reverted
         # instead of being "rescued" with more voltage.
@@ -971,9 +979,19 @@ class MinerTuner(threading.Thread):
             self.watcher.reset()
 
     def _backoff_freq(self, reason):
-        # Any protective backoff latches the new policy before changing pair.
-        # The best historical pair is retained for status, never auto-restored.
-        self._performance_protect(f"protective backoff: {reason}")
+        # v2.1.2: a protective backoff is no longer a tuning incident: no
+        # hold, no autonomy escalation, no safe-pair reset. The card stays
+        # in its region and the measurement is reset so the new pair gets a
+        # fresh baseline. Successive cascade steps are spaced by settle_s
+        # so the temperature has time to react to each frequency cut.
+        now = time.monotonic()
+        settle_s = float(self.tuning.get("settle_s", 90))
+        if now - self._last_hard_backoff < settle_s:
+            # Still inside the stabilisation pause of a previous step:
+            # hold the line, the ceiling watchdog re-fires afterwards.
+            return False
+        self._last_hard_backoff = now
+        self._performance_reset()
         step = float(self.cw_cfg.get("backoff_freq_step",
                                      self.tuning["freq_step"]))
         new_freq = max(self._limit("min_frequency"), self.freq - step)
@@ -1185,14 +1203,24 @@ class MinerTuner(threading.Thread):
                 f"5V rail {voltage_in:.3f} V within {input_margin:g} V of "
                 f"the {self.limits['min_input_v']:g} V minimum",
                 f"soft input-voltage margin at {voltage_in:.3f} V")
-        temp_margin = float(self.limits.get("temp_margin_c", 0))
-        if (temp_margin > 0 and
-                temp >= self.limits["max_temp"] - temp_margin):
-            return self._margin_backoff(
-                "overtemp_margin",
-                f"chip {temp}°C within {temp_margin:g}°C of "
-                f"{self.limits['max_temp']}°C ceiling",
-                f"soft thermal margin at {temp}°C")
+        # v2.1.2: the old ASIC soft margin (temp_margin_c -> backoff at
+        # max_temp - 3 C) is REPLACED by the explicit target zone. Between
+        # asic_zone_low and asic_zone_high the point is held (no climb,
+        # see _next_probe_pair); between asic_zone_high and max_temp the
+        # ascent stays frozen with an informational alert; at max_temp the
+        # hard ceiling above still backs off immediately.
+        asic_zone_high = float(self.regulation.get("asic_zone_high", 62))
+        if temp >= asic_zone_high:
+            if self._asic_zone != "freeze":
+                self._asic_zone = "freeze"
+                self.alerter.alert(
+                    self.cfg["name"], "asic_freeze_zone",
+                    f"chip {temp:.0f}°C reached the ASIC freeze zone "
+                    f"(>= {asic_zone_high:.0f}°C): ascent frozen, holding "
+                    f"{self.freq:.0f} MHz / {self.volt:.0f} mV",
+                    level="WARN")
+        else:
+            self._asic_zone = "ok"
         # v2.0 three-zone VR regulation: the old soft margin
         # (max_vr_temp - vr_temp_margin_c) is replaced by explicit zones
         # around regulation.vr_freeze. Orange freezes ascent without
@@ -1538,7 +1566,6 @@ class MinerTuner(threading.Thread):
         """
         if (self.cfg["mode"] not in ("climb", "thermal")
                 or self._margin_hold or self._post_restart_hold
-                or self._vr_ascent_blocked()
                 or self.performance.hold):
             return
         missing_safety = [key for key in ("temp", "vrTemp", "power", "voltage")
@@ -1589,11 +1616,13 @@ class MinerTuner(threading.Thread):
         expected = self._expected_hashrate(info)
         allow_probe = False
         probe_pair = None
+        probe_kind = None
         climb_delay = float(self.tuning.get("climb_interval_s", 300))
         if (now - self._last_climb >= climb_delay
-                and self.freq < self._limit("max_frequency")):
-            allow_probe = True
+                and (self.freq < self._limit("max_frequency")
+                     or self.cfg["mode"] != "thermal")):
             if self.cfg["mode"] == "thermal":
+                allow_probe = True
                 temp = info.get("temp")
                 allow_probe = (
                     _finite_number(temp) and float(temp) <=
@@ -1605,15 +1634,34 @@ class MinerTuner(threading.Thread):
                     allow_probe = (
                         _finite_number(vr_temp) and float(vr_temp) <=
                         vr_target - float(self.thermal["hysteresis_c"]))
-            if allow_probe:
-                probe_pair = self._next_probe_pair(now)
+                if allow_probe:
+                    probe_pair, probe_kind = self._next_probe_pair(now, info)
+                    if probe_pair is None:
+                        allow_probe = False
+            else:
+                # v2.1.2 climb mode: _next_probe_pair applies the zone
+                # gates (frequency probes only below both zone floors,
+                # refinement only once a zone is reached). The VR
+                # freeze/resume watchdog still gates any frequency
+                # ascent; an in-zone voltage refinement is always safe
+                # because it can only cool the chip.
+                probe_pair, probe_kind = self._next_probe_pair(now, info)
+                if probe_pair is None:
+                    allow_probe = False
+                elif probe_kind == "refine":
+                    allow_probe = True
+                else:
+                    allow_probe = not self._vr_ascent_blocked()
+                    if not allow_probe:
+                        probe_pair = None
         decision = self.performance.update(
             now, pair, hashrate, source,
             expected_hashrate=expected,
             pair_applied=True,
             rejects_unstable=self._rejects_unstable,
             allow_probe=allow_probe,
-            probe_pair=probe_pair)
+            probe_pair=probe_pair,
+            probe_kind=probe_kind)
         if decision.message:
             logger.info("%s: %s", self.cfg["name"], decision.message)
         for event in decision.events:
@@ -1644,20 +1692,37 @@ class MinerTuner(threading.Thread):
             f"{requested_pair[1]:.0f} mV during {decision.action}; "
             "automatic tuning held", level="ERROR")
 
-    def _next_probe_pair(self, now):
-        """v2.0: choose the next candidate pair.
+    def _next_probe_pair(self, now, info=None):
+        """v2.1.2: choose the next candidate pair and its probe kind.
 
-        Priority: a due background voltage refinement (lower voltage at
-        the same frequency, J/TH gain) runs INSTEAD of a frequency probe;
-        near the frequency ceiling the refinement step (10 MHz) replaces
-        the exploration step (25 MHz). Voltage is never raised except to
-        a curve-proven value for a higher frequency (unchanged v1.7
-        behaviour); refinement only goes down, and every candidate still
-        faces a full conformity-verdict window before being kept.
+        Climb mode is driven by the target zones. While BOTH sensors sit
+        below their zone floor (VR < vr_zone_low, ASIC < asic_zone_low)
+        the tuner climbs: coarse +freq_step MHz far from the zone, fine
+        +fine_freq_step MHz once either sensor reaches
+        fine_approach_ratio of its floor, so the zone is entered without
+        overshooting it. Once a zone is reached (either sensor at or
+        above its floor) climbing stops and the periodic voltage
+        refinement (-refine_volt_step mV at the same frequency) takes
+        over: it trades a sliver of hashrate for heat and is judged on
+        conformity and measurement noise, never on a strict gain.
+
+        Thermal mode keeps the v2.0 behaviour: a due refinement runs
+        instead of a frequency probe; near the frequency ceiling the
+        refinement step (10 MHz) replaces the exploration step.
+
+        Quietly rejected pairs (v2.1.2) wait out probe_retry_s before
+        they may be probed again; while the natural next candidate is on
+        cooldown the point simply holds and reference windows continue.
+
+        Returns (pair, kind) with kind in ("coarse", "fine", "refine"),
+        or (None, None) when no probe should run this cycle. Voltage is
+        never raised except to a curve-proven value for a higher
+        frequency (unchanged v1.7 behaviour); refinement only goes down.
         """
         max_freq = self._limit("max_frequency")
         explore_step = int(self.tuning["freq_step"])
         refine_step = int(self.regulation.get("refine_freq_step", 10))
+        fine_step = int(self.regulation.get("fine_freq_step", 10))
         volt_step = int(self.regulation.get("refine_volt_step", 10))
         interval = float(self.regulation.get("refine_interval_s", 1800))
         pair = (float(self.freq), float(self.volt))
@@ -1669,17 +1734,67 @@ class MinerTuner(threading.Thread):
                   and self.performance.conform_pair == pair
                   and self.performance.last_verdict == "conform")
         min_volt = self._limit("min_core_voltage")
-        if (steady and now - self._last_refine >= interval
-                and self.volt - volt_step >= min_volt):
+
+        def _refine_due():
+            return (steady and now - self._last_refine >= interval
+                    and self.volt - volt_step >= min_volt)
+
+        if self.cfg["mode"] == "thermal":
+            if _refine_due():
+                self._last_refine = now
+                return (pair[0], pair[1] - volt_step), "refine"
+            if (self.freq + explore_step > max_freq
+                    and refine_step < explore_step
+                    and self.freq + refine_step <= max_freq):
+                step = refine_step
+            else:
+                step = explore_step
+            new_freq = min(self.freq + step, max_freq)
+            new_volt = self.volt
+            if self.curve is not None:
+                target = self.curve.volt_for(new_freq)
+                if target is not None and target > new_volt:
+                    new_volt = min(
+                        float(target), self._limit("max_core_voltage"))
+            kind = "coarse" if step >= explore_step else "fine"
+            return (float(new_freq), float(new_volt)), kind
+
+        # v2.1.2 climb mode: zone-driven candidate selection.
+        vr = (float(info.get("vrTemp"))
+              if info is not None and _finite_number(info.get("vrTemp"))
+              else None)
+        asic = (float(info.get("temp"))
+                if info is not None and _finite_number(info.get("temp"))
+                else None)
+        vr_zone = float(self.regulation.get("vr_zone_low", 80))
+        asic_zone = float(self.regulation.get("asic_zone_low", 60))
+        fine_ratio = float(self.regulation.get("fine_approach_ratio", 0.95))
+        zone_reached = ((vr is not None and vr >= vr_zone)
+                        or (asic is not None and asic >= asic_zone))
+        if zone_reached:
+            # Target zone: hold point, refine the voltage periodically.
+            if not _refine_due():
+                return None, None
+            candidate = (pair[0], pair[1] - volt_step)
+            if self.performance.is_on_cooldown(candidate, now):
+                return None, None
             self._last_refine = now
-            return (pair[0], pair[1] - volt_step)
+            return candidate, "refine"
+        # Below the zone: climb. Fine steps once either sensor gets close
+        # to its zone floor, coarse steps otherwise.
+        near_zone = ((vr is not None and vr >= vr_zone * fine_ratio)
+                     or (asic is not None and asic >= asic_zone * fine_ratio))
         if (self.freq + explore_step > max_freq
                 and refine_step < explore_step
                 and self.freq + refine_step <= max_freq):
             step = refine_step
+        elif near_zone and fine_step < explore_step:
+            step = fine_step
         else:
             step = explore_step
         new_freq = min(self.freq + step, max_freq)
+        if new_freq <= self.freq:
+            return None, None
         new_volt = self.volt
         if self.curve is not None:
             # Only a curve-proven voltage may accompany a frequency
@@ -1688,7 +1803,11 @@ class MinerTuner(threading.Thread):
             if target is not None and target > new_volt:
                 new_volt = min(
                     float(target), self._limit("max_core_voltage"))
-        return (float(new_freq), float(new_volt))
+        candidate = (float(new_freq), float(new_volt))
+        if self.performance.is_on_cooldown(candidate, now):
+            return None, None
+        kind = "coarse" if step >= explore_step else "fine"
+        return candidate, kind
 
     def _tuning_step(self, info):
         """Dispatch to the only supported tuning policy (windowed)."""
@@ -1795,6 +1914,22 @@ class MinerTuner(threading.Thread):
                     else round(time.monotonic() - self._vr_stable_since)),
                 "cooldown_remaining_s": max(
                     0, int(self._vr_cooldown_until - time.monotonic())),
+            },
+            "zones_v212": {
+                "vr_zone_c": [
+                    float(self.regulation.get("vr_zone_low", 80)),
+                    float(self.regulation.get("vr_freeze", 82)),
+                ],
+                "asic_zone_c": [
+                    float(self.regulation.get("asic_zone_low", 60)),
+                    float(self.regulation.get("asic_zone_high", 62)),
+                ],
+                "fine_approach_ratio": float(
+                    self.regulation.get("fine_approach_ratio", 0.95)),
+                "asic_zone_state": self._asic_zone,
+                "rejected_pairs": (
+                    None if self.performance is None
+                    else sorted(self.performance.rejected_pairs)),
             },
             "safe_mode": self._safe_mode_active,
             "safe_configured": bool(

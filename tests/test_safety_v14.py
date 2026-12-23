@@ -54,21 +54,28 @@ def readings(**overrides):
 
 class TestSoftMargins(unittest.TestCase):
 
-    def test_temp_margin_backs_off_before_hard_ceiling(self):
+    def test_asic_freeze_zone_holds_without_backoff(self):
+        # v2.1.2: the old temp_margin_c soft backoff (63 C) is replaced by
+        # the explicit ASIC zone: 62-66 C freezes the ascent and holds the
+        # point (no backoff, no incident); the hard ceiling still backs
+        # off immediately at max_temp.
         t = make_tuner()
         t.alerter = mock.Mock()
         t.freq = 800
         t._last_climb = time.monotonic() - 10**6
-        self.assertTrue(t._check_safety(readings(temp=64)))
-        self.assertEqual(t.freq, 775)
+        self.assertFalse(t._check_safety(readings(temp=64)))
+        self.assertEqual(t.freq, 800)
         self.assertEqual(t.alerter.alert.call_args.args[1],
-                         "overtemp_margin")
+                         "asic_freeze_zone")
+        self.assertTrue(t._check_safety(readings(temp=66)))
+        self.assertEqual(t.freq, 775)
+        self.assertEqual(t.alerter.alert.call_args.args[1], "overtemp")
 
     def test_margin_dwell_holds_climb_without_patch(self):
         t = make_tuner()
         t.freq = 800
         t._last_climb = time.monotonic()
-        info = readings(temp=64, hashRate=2000)
+        info = readings(temp=50, power=39, hashRate=2000)
         self.assertFalse(t._check_safety(info))
         self.assertTrue(t._margin_hold)
         self.assertEqual(t.freq, 800)

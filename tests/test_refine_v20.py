@@ -42,11 +42,17 @@ def make_tuner(miner_overrides=None):
 
 
 class TestVoltageRefinement(unittest.TestCase):
+    # v2.1.2: in climb mode a refinement only runs once a target zone is
+    # reached (VR >= vr_zone_low or ASIC >= asic_zone_low). Below the zone
+    # every window is spent climbing.
 
     def setUp(self):
         self.t = make_tuner()
         self.t.freq, self.t.volt = 850.0, 1280.0
         self.now = 100000.0
+        # VR 81 C: inside the [80, 82) VR target zone.
+        self.in_zone = {"vrTemp": 81, "temp": 55}
+        self.below_zone = {"vrTemp": 50, "temp": 50}
 
     def steady(self):
         self.t.performance.state = "ready"
@@ -57,22 +63,25 @@ class TestVoltageRefinement(unittest.TestCase):
     def test_due_refinement_lowers_voltage_at_same_frequency(self):
         self.steady()
         self.t._last_refine = self.now - 1800.0
-        pair = self.t._next_probe_pair(self.now)
+        pair, kind = self.t._next_probe_pair(self.now, self.in_zone)
         self.assertEqual(pair, (850.0, 1270.0))
+        self.assertEqual(kind, "refine")
         self.assertEqual(self.t._last_refine, self.now)
 
-    def test_refinement_not_due_keeps_frequency_probe(self):
+    def test_refinement_not_due_holds_the_zone_point(self):
         self.steady()
         self.t._last_refine = self.now - 60.0
-        pair = self.t._next_probe_pair(self.now)
-        self.assertEqual(pair[0], 875.0)
-        self.assertEqual(pair[1], 1280.0)
+        pair, kind = self.t._next_probe_pair(self.now, self.in_zone)
+        # Zone reached but refinement not due: hold the point, no probe.
+        self.assertIsNone(pair)
+        self.assertIsNone(kind)
 
     def test_refinement_skipped_when_not_steady(self):
         self.t.performance.state = "baseline"
         self.t._last_refine = self.now - 10**6
-        pair = self.t._next_probe_pair(self.now)
-        self.assertEqual(pair[0], 875.0)
+        pair, kind = self.t._next_probe_pair(self.now, self.below_zone)
+        self.assertEqual(pair, (875.0, 1280.0))
+        self.assertEqual(kind, "coarse")
 
     def test_refinement_never_below_min_voltage(self):
         self.steady()
@@ -80,9 +89,10 @@ class TestVoltageRefinement(unittest.TestCase):
         self.t.performance.best_pair = (850.0, 1005.0)
         self.t.performance.conform_pair = (850.0, 1005.0)
         self.t._last_refine = self.now - 10**6
-        pair = self.t._next_probe_pair(self.now)
-        # 1005 - 10 < min 1000: frequency probe instead
-        self.assertEqual(pair, (875.0, 1005.0))
+        pair, kind = self.t._next_probe_pair(self.now, self.in_zone)
+        # 1005 - 10 < min 1000: no refinement possible, hold the point.
+        self.assertIsNone(pair)
+        self.assertIsNone(kind)
 
 
 class TestNearCeilingFrequency(unittest.TestCase):
@@ -91,24 +101,30 @@ class TestNearCeilingFrequency(unittest.TestCase):
         t = make_tuner({"limits": {"max_frequency": 890}})
         t.freq, t.volt = 875.0, 1280.0
         t._last_refine = 100000.0  # not due
-        pair = t._next_probe_pair(100000.0 + 60.0)
+        pair, kind = t._next_probe_pair(100000.0 + 60.0,
+                                        {"vrTemp": 50, "temp": 50})
         # 875 + 25 > 890 but 875 + 10 <= 890: refine step
         self.assertEqual(pair, (885.0, 1280.0))
+        self.assertEqual(kind, "fine")
 
     def test_exploration_step_used_far_from_ceiling(self):
         t = make_tuner()
         t.freq, t.volt = 850.0, 1280.0
         t._last_refine = 100000.0
-        pair = t._next_probe_pair(100000.0 + 60.0)
+        pair, kind = t._next_probe_pair(100000.0 + 60.0,
+                                        {"vrTemp": 50, "temp": 50})
         self.assertEqual(pair, (875.0, 1280.0))
+        self.assertEqual(kind, "coarse")
 
     def test_curve_proven_voltage_accompanies_frequency_probe(self):
         t = make_tuner()
         t.freq, t.volt = 850.0, 1280.0
         t._last_refine = 100000.0
         t.curve.confirm(875, 1300)  # this chip needed 1300 mV at 875
-        pair = t._next_probe_pair(100000.0 + 60.0)
+        pair, kind = t._next_probe_pair(100000.0 + 60.0,
+                                        {"vrTemp": 50, "temp": 50})
         self.assertEqual(pair, (875.0, 1300.0))
+        self.assertEqual(kind, "coarse")
 
 
 if __name__ == "__main__":

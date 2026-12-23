@@ -1,0 +1,37 @@
+2026-12-23 18:36:05,100 INFO main: bitaxe-autotune 2.1.1 running: 1 miner(s)
+2026-12-23 18:36:05,101 ERROR main: t1: tuner thread died; other miners keep running
+2026-12-23 18:36:05,102 ERROR bitaxe_autotune.alerts: [t1] tuner_died: tuner thread died; daemon keeps running for the other miners
+2026-12-23 18:36:05,102 ERROR main: all tuner threads dead, stopping
+2026-12-23 18:36:05,102 INFO main: bye
+2026-12-23 18:36:05,110 INFO bitaxe_autotune.config: Config loaded: 1 miner(s): t1
+2026-12-23 18:36:05,118 INFO bitaxe_autotune.tuner: t1: 525 MHz / 1150 mV (tuner stopped)
+2026-12-23 18:36:05,118 INFO bitaxe_autotune.alerts: [t1] safe_mode: tuner stopped: 525 MHz / 1150 mV applied
+2026-12-23 18:36:05,119 INFO bitaxe_autotune.tuner: t1: tuner stopped
+2026-12-23 18:36:05,125 INFO bitaxe_autotune.config: Config loaded: 1 miner(s): t1
+2026-12-23 18:36:05,132 INFO bitaxe_autotune.tuner: t1: tuner stopped
+2026-12-23 18:36:05,133 INFO bitaxe_autotune.config: Config loaded: 1 miner(s): t1
+2026-12-23 18:36:05,143 INFO bitaxe_autotune.config: Config loaded: 1 miner(s): t1
+2026-12-23 18:36:05,145 INFO bitaxe_autotune.tuner: t1: [no-apply] would set 525 MHz / 1150 mV (rehearsal)
+2026-12-23 18:36:05,148 INFO bitaxe_autotune.config: Config loaded: 1 miner(s): t1
+2026-12-23 18:36:05,149 INFO bitaxe_autotune.tuner: t1: 525 MHz / 1150 mV (outage)
+2026-12-23 18:36:05,150 WARNING bitaxe_autotune.alerts: [t1] safe_mode: outage: 525 MHz / 1150 mV applied
+2026-12-23 18:36:05,151 INFO bitaxe_autotune.config: Config loaded: 1 miner(s): t1
+2026-12-23 18:36:05,152 INFO bitaxe_autotune.config: Config loaded: 1 miner(s): t1
+2026-12-23 18:36:05,155 INFO bitaxe_autotune.config: Config loaded: 1 miner(s): t1
+2026-12-23 18:36:05,157 INFO bitaxe_autotune.tuner: t1: 525 MHz / 1150 mV (API unreachable for 300s)
+2026-12-23 18:36:05,158 INFO bitaxe_autotune.config: Config loaded: 1 miner(s): t1
+2026-12-23 18:36:05,160 INFO bitaxe_autotune.tuner: t1: 775 MHz / 1150 mV (chip 66.0°C >= 66°C)
+2026-12-23 18:36:05,160 WARNING bitaxe_autotune.alerts: [t1] overtemp: chip 66.0°C, backing off frequency
+2026-12-23 18:36:05,161 INFO bitaxe_autotune.config: Config loaded: 1 miner(s): t1
+2026-12-23 18:36:05,161 WARNING bitaxe_autotune.alerts: [t1] asic_freeze_zone: chip 64°C reached the ASIC freeze zone (>= 62°C): ascent frozen, holding 800 MHz / 1150 mV
+2026-12-23 18:36:05,162 WARNING bitaxe_autotune.alerts: [t1] hang: hashrate frozen at 500.0 GH/s, restarting miner
+2026-12-23 18:36:05,163 INFO bitaxe_autotune.config: Config loaded: 1 miner(s): t1
+2026-12-23 18:36:05,163 WARNING bitaxe_autotune.alerts: [t1] asic_freeze_zone: chip 64°C reached the ASIC freeze zone (>= 62°C): ascent frozen, holding 800 MHz / 1150 mV
+2026-12-23 18:36:05,165 INFO bitaxe_autotune.config: Config loaded: 1 miner(s): t1
+2026-12-23 18:36:05,166 INFO bitaxe_autotune.tuner: t1: 775 MHz / 1150 mV (soft power margin at 39.0 W)
+2026-12-23 18:36:05,166 WARNING bitaxe_autotune.alerts: [t1] overpower_margin: 39.0 W within 2 W of 40 W ceiling
+2026-12-23 18:36:05,167 INFO bitaxe_autotune.config: Config loaded: 1 miner(s): t1
+2026-12-23 18:36:05,169 INFO bitaxe_autotune.config: Config loaded: 1 miner(s): t1
+2026-12-23 18:36:05,170 WARNING bitaxe_autotune.alerts: [t1] vr_freeze_zone: VR 82°C reached the freeze zone (>= 82°C): ascent frozen, holding 800 MHz / 1150 mV
+2026-12-23 18:36:05,171 INFO bitaxe_autotune.config: Config loaded: 1 miner(s): t1
+2026-12-23 18:36:05,171 WARNING bitaxe_autotune.alerts: [t1] asic_freeze_zone: chip 64°C reached the ASIC freeze zone (>= 62°C): ascent frozen, holding 800 MHz / 1150 mV

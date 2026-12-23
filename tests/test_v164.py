@@ -154,7 +154,7 @@ class TestWindowedPerformanceController(unittest.TestCase):
         self.assertGreater(controller.last_result["max_ghs"],
                            controller.last_result["min_ghs"])
 
-    def test_lower_average_restores_best_then_latches(self):
+    def test_lower_average_restores_best_then_continues(self):
         controller = make_controller()
         baseline = (825, 1260)
         candidate = (850, 1260)
@@ -162,17 +162,21 @@ class TestWindowedPerformanceController(unittest.TestCase):
         start_candidate(controller, 31, baseline, candidate)
         decision = fill_window(controller, 100, candidate,
                                [1634, 1636, 1634])
-        self.assertEqual(decision.action, "restore")
+        # v2.1.2: an ordinary probe rejection is quiet. The conform point
+        # is restored and tuning simply continues: no hold, no
+        # manual-restart reason, and the rejected pair goes on cooldown.
+        self.assertEqual(decision.action, "restore_continue")
         self.assertEqual(decision.apply, baseline)
         self.assertAlmostEqual(decision.result["average_ghs"], 1634.666666,
                                places=5)
-        controller.note_apply(baseline, "restore", True)
+        self.assertFalse(controller.hold)
+        self.assertTrue(controller.is_on_cooldown(candidate, 101))
+        controller.note_apply(baseline, "restore_continue", True)
         restored = fill_window(controller, 200, baseline,
                                [1659, 1659, 1659])
         self.assertIsNone(restored.apply)
-        self.assertTrue(controller.hold)
+        self.assertFalse(controller.hold)
         self.assertEqual(controller.best_pair, baseline)
-        self.assertIn("manual", controller.hold_reason.lower())
 
     def test_new_vr_sequence_cannot_cycle_back_off_support_climb(self):
         controller = make_controller()

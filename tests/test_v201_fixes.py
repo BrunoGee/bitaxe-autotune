@@ -76,8 +76,11 @@ class TestBackoffAndRefine(unittest.TestCase):
         t.performance.best_pair = (850.0, 1280.0)
         t.performance.conform_pair = None
         t.performance.last_verdict = "non_conform"
-        pair = t._next_probe_pair(100000.0)
-        self.assertEqual(pair, (875.0, 1280.0))
+        # v2.1.2: even in-zone, a refinement never starts from a
+        # non-conform point; the zone point is held instead of climbing.
+        pair, kind = t._next_probe_pair(100000.0, {"vrTemp": 81, "temp": 55})
+        self.assertIsNone(pair)
+        self.assertIsNone(kind)
 
 
 if __name__ == "__main__":

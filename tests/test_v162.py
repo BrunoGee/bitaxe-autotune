@@ -401,9 +401,14 @@ class TestGenericEnvelopeAndStatus(unittest.TestCase):
         # stay above a lowered max_vr_temp, so it is clamped just under the
         # ceiling with a visible warning instead of rejecting the config.
         self.assertEqual(cfg["miners"][0]["regulation"]["vr_freeze"], 79.0)
-        self.assertEqual(len(cfg["warnings"]), 1)
+        # v2.1.2: the implicit regulation.vr_zone_low default (80 °C) is
+        # likewise clamped below the adjusted freeze zone.
+        self.assertEqual(cfg["miners"][0]["regulation"]["vr_zone_low"], 77.0)
+        self.assertEqual(len(cfg["warnings"]), 2)
         self.assertIn("regulation.vr_freeze lowered to 79 °C",
                       cfg["warnings"][0])
+        self.assertIn("regulation.vr_zone_low lowered to 77 °C",
+                      cfg["warnings"][1])
 
     def test_per_miner_maxima_above_generic_envelope_are_clamped(self):
         cfg = load_raw({"limits": {

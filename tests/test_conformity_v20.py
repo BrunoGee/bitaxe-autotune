@@ -119,9 +119,13 @@ class TestNonConformCandidate(unittest.TestCase):
                                [1590, 1600, 1592],
                                expected_hashrate=1683)
         self.assertEqual(controller.last_verdict, "non_conform")
-        self.assertEqual(decision.action, "restore")
+        # v2.1.2: a non-conform candidate is quietly rejected: restore to
+        # the conform point and continue, no hold, cooldown on the pair.
+        self.assertEqual(decision.action, "restore_continue")
         self.assertEqual(decision.apply, baseline)
         self.assertIn("performance_non_conform", codes(decision))
+        self.assertFalse(controller.hold)
+        self.assertTrue(controller.is_on_cooldown(candidate, 101))
         self.assertNotEqual(controller.best_pair, candidate)
 
     def test_conform_candidate_with_gain_is_accepted(self):
