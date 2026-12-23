@@ -1079,14 +1079,17 @@ class MinerTuner(threading.Thread):
         watchdogs still run.
         """
         self._margin_hold = True
-        # Latch on detection, not only when the dwell later permits the PATCH.
-        self._performance_protect(reason)
-        if self.efficiency is not None:
-            # Do not combine samples from before and after a thermal/rail/
-            # power margin, even when the actual backoff is still dwelling.
-            self._reset_efficiency()
+        # v2.1: soft margins are judged on the stabilized system, not on the
+        # transient right after a change.  During the settle dwell we only
+        # hold climbing (no incident, no efficiency reset); the protection is
+        # latched and the backoff applied once the pair has settled.
         if (time.monotonic() - self._last_climb
                 >= float(self.tuning.get("settle_s", 90))):
+            self._performance_protect(reason)
+            if self.efficiency is not None:
+                # Do not combine samples from before and after a thermal/rail/
+                # power margin, even when the actual backoff is still dwelling.
+                self._reset_efficiency()
             self._backoff_freq(reason)
             self.alerter.alert(self.cfg["name"], code, message, level="WARN")
             return True

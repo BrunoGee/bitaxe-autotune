@@ -76,9 +76,9 @@ DEFAULT_TUNING = {
     "sample_interval_s": 15,
     "freq_step": 25,
     "volt_step": 20,
-    "climb_interval_s": 300,
+    "climb_interval_s": 0,
     # v2.0: a candidate settles for 120 s before its verdict window starts.
-    "settle_s": 120,
+    "settle_s": 90,
     "max_ceiling_backoffs": 3,
     "stability_ratio": 0.92,
     # Measure the actual hashrate gain after every tuner-initiated frequency
@@ -116,10 +116,10 @@ DEFAULT_PERFORMANCE = {
     # smoothed-hashrate windows). The old "legacy" key is ignored and forced
     # to windowed for backward compatibility with older config files.
     "policy": "windowed",
-    "window_s": 300,
+    "window_s": 600,
     # v2.0 verdict window: at the default 15 s cadence this collects
     # ~20 samples over 300 s (the manual protocol used 10 x 30 s).
-    "min_samples": 10,
+    "min_samples": 40,
     # Zero accepts any strictly higher comparable mean. A positive value can
     # be used as a noise threshold, but is not a stability requirement.
     "min_gain_ratio": 0.0,
@@ -693,6 +693,10 @@ def build_config(raw):
                 or not isinstance(max_incidents, int) or max_incidents < 1):
             raise ValueError(
                 f"miners[{i}]: autonomy.max_incidents must be an integer >= 1")
+        if autonomy["enabled"] and safe_freq is None:
+            raise ValueError(
+                f"miners[{i}]: autonomy.enabled requires a validated "
+                "safe.frequency and safe.coreVoltage pair")
         cfg["miners"].append(entry)
 
     history_enabled = cfg["global"].get("history_enabled", True)
