@@ -9,8 +9,10 @@ Run on the machine that will host the daemon:
 
 Scans the network, lets you pick which Bitaxes to monitor, asks the few
 settings that matter per miner (mode, target temperature, optional target
-hashrate, power cap, optional J/TH ceiling), then writes config.json and runs
-its offline --dry-run validation. A target hashrate is translated into a
+hashrate, power cap, optional J/TH ceiling), then asks the global alert
+webhook (v2.3: Discord/Telegram URL + minimum severity) and writes
+config.json with 0600 permissions, followed by its offline --dry-run
+validation. A target hashrate is translated into a
 frequency ceiling (hashrate / gh_per_mhz, rounded to the frequency step).
 """
 
@@ -315,6 +317,48 @@ def default_entry_answers(ip, info):
     }
 
 
+def prompt_global(ask_fn=None):
+    """Global questions asked once, after the per-miner ones (v2.3).
+
+    The alert webhook is where the tuner sends its alerts (a Discord or
+    Telegram address); without it there are no phone notifications. The
+    minimum severity keeps progress messages (accepted steps) out of
+    the phone when only warnings/errors are wanted.
+    """
+    ask_fn = ask_fn or ask
+    webhook = None
+    while True:
+        raw = ask_fn("alert webhook URL (Discord/Telegram, empty = none)",
+                     "").strip()
+        if not raw:
+            break
+        if raw.lower().startswith(("http://", "https://")):
+            webhook = raw
+            break
+        print("  the URL must start with http:// or https://")
+    min_level = "warn"
+    if webhook:
+        while True:
+            raw = ask_fn(
+                "minimum severity sent to the webhook "
+                "(info / warn / error)", "warn").strip().lower()
+            if raw in ("info", "warn", "error"):
+                min_level = raw
+                break
+            print("  choose one of: info, warn, error")
+    return {"webhook_url": webhook, "min_level": min_level}
+
+
+def apply_global_answers(config, answers):
+    """Merge the global prompt answers into the generated config."""
+    if answers.get("webhook_url"):
+        config.setdefault("alert", {})["webhook_url"] = answers[
+            "webhook_url"]
+    if answers.get("min_level"):
+        config.setdefault("alert", {})["min_level"] = answers["min_level"]
+    return config
+
+
 # ------------------------------------------------------------------ main
 
 def _write_config(path, config):
@@ -399,6 +443,9 @@ def main(argv=None):
     config = _deep_merge(DEFAULT_GLOBAL, {})
     config.pop("miners", None)
     config["miners"] = miners
+    if not args.yes:
+        # v2.3: one global prompt round (alert webhook + severity).
+        apply_global_answers(config, prompt_global())
 
     _write_config(args.out, config)
     print(f"\nwrote {args.out} ({len(miners)} miner(s), permissions 0600)")

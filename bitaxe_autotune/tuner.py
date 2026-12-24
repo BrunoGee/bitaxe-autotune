@@ -25,6 +25,8 @@ import json
 import logging
 import math
 import os
+import re
+import subprocess
 import threading
 import time
 from collections import deque
@@ -246,6 +248,18 @@ class MinerTuner(threading.Thread):
         # can be applied. No frequency/voltage is invented by this controller.
         self._autonomy_was_holding = False
         self._autonomy_unstable_since = None
+        # v2.3 anticipative fan management. The firmware autofan keeps
+        # defending the ASIC on its own; the tuner only raises the
+        # minFanSpeed floor so the fan leads the climb instead of
+        # trailing it, and hands control back once the VR zone holds.
+        self._fan_active = bool(self.regulation.get("fan_enabled", True))
+        self._fan_floor = float(self.regulation.get("fan_floor_pct", 20))
+        self._fan_boosts_done = 0
+        self._fan_boost_armed_low = False
+        self._fan_boost_armed_high = False
+        self._fan_below_reads = 0
+        self._fan_pending = None      # staged floor awaiting a PATCH
+        self._fan_startup_done = False
 
     # ------------------------------------------------------------- helpers
 
@@ -374,6 +388,56 @@ class MinerTuner(threading.Thread):
             info, require_smoothed=self.performance.require_smoothed)
         return hashrate is not None and hashrate > 0
 
+    def _network_diagnostic(self):
+        """One-shot network diagnostic at the intervention point (v2.3).
+
+        Ping the miner and try a single API read. When the miner answers,
+        the WiFi quality (wifiRSSI / wifiStatus), latency and uptime join
+        the intervention alert and the logs, so a network root cause is
+        obvious immediately: the 24/12 cave incident looked like a dead
+        hash domain while the miner was simply sitting at -78 dBm. When
+        the miner stays silent, the alert says how many consecutive API
+        failures were seen. Read-only and deliberately NOT part of the
+        15 s loop; filtered fields only, never the full JSON.
+        """
+        parts = []
+        try:
+            proc = subprocess.run(
+                ["ping", "-n", "-c", "4", "-W", "2", str(self.cfg["ip"])],
+                capture_output=True, text=True, timeout=15)
+            out = proc.stdout + proc.stderr
+            loss = re.search(r"(\d+(?:[.,]\d+)?)\s*%", out)
+            avg = re.search(r"=\s*[\d.]+/([\d.]+)/", out)
+            if loss:
+                latency = f", avg {avg.group(1)} ms" if avg else ""
+                parts.append(f"ping {loss.group(1)}% loss{latency}")
+            else:
+                parts.append("ping failed (no answer)")
+        except FileNotFoundError:
+            pass  # no ping binary on this host: skip, say nothing
+        except (OSError, subprocess.SubprocessError) as err:
+            parts.append(f"ping failed ({err})")
+        try:
+            info = self.api.get_info()
+        except Exception:  # noqa: BLE001 - a diagnostic must never raise
+            info = None
+        if info:
+            rssi = info.get("wifiRSSI")
+            if _finite_number(rssi):
+                parts.append(f"WiFi {rssi} dBm ({info.get('wifiStatus')})")
+            uptime = info.get("uptimeSeconds")
+            if _finite_number(uptime):
+                parts.append(f"uptime {int(uptime)} s")
+        else:
+            outage = ""
+            if self._unreachable_since is not None:
+                seconds = int(time.monotonic() - self._unreachable_since)
+                outage = f", outage ~{seconds} s"
+            parts.append(f"API not answering "
+                         f"({self._api_failures} consecutive failures"
+                         f"{outage})")
+        return "network diagnostic: " + ", ".join(parts)
+
     def _autonomy_intervene(self, reason):
         self.autonomy.require_intervention(reason)
         if self.performance.hold:
@@ -382,9 +446,19 @@ class MinerTuner(threading.Thread):
         else:
             self.performance.protect(f"intervention required: {reason}")
             self.performance.hold_reason = f"intervention required: {reason}"
-        logger.error("%s: INTERVENTION REQUIRED: %s", self.cfg["name"], reason)
-        self.alerter.alert(self.cfg["name"], "autonomy_intervention", reason,
-                           level="ERROR")
+        # v2.3: the intervention alert carries the network diagnostic so
+        # the first thing read on the phone is whether the miner was even
+        # reachable (WiFi) or genuinely unstable.
+        try:
+            diag = self._network_diagnostic()
+        except Exception:  # noqa: BLE001 - never mask the intervention
+            logger.exception("%s: network diagnostic raised",
+                             self.cfg["name"])
+            diag = "network diagnostic: unavailable"
+        logger.error("%s: INTERVENTION REQUIRED: %s (%s)",
+                     self.cfg["name"], reason, diag)
+        self.alerter.alert(self.cfg["name"], "autonomy_intervention",
+                           f"{reason} ({diag})", level="ERROR")
 
     def _autonomy_update(self, info, acted, now):
         """Recover from a protective hold, or stop after repeated incidents."""
@@ -525,8 +599,13 @@ class MinerTuner(threading.Thread):
             self._best_climb_pair = pair
             self._best_climb_hashrate = float(hashrate)
 
-    def _apply(self, reason, from_efficiency=False):
-        """Apply current freq/volt targets (live, no reboot)."""
+    def _apply(self, reason, from_efficiency=False, extra=None):
+        """Apply current freq/volt targets (live, no reboot).
+
+        v2.3: `extra` merges fan fields into the SAME PATCH (a staged
+        anticipative floor bundled with a climb probe), so the miner
+        never sees two requests where one suffices.
+        """
         # Every adjustment invalidates partial legacy and windowed measurements.
         # The controller records the new candidate/restore state after the PATCH.
         self._climb_probe = None
@@ -545,10 +624,22 @@ class MinerTuner(threading.Thread):
             self._last_climb = time.monotonic()
             if self._post_restart_hold:
                 self._post_restart_target = (self.freq, self.volt)
-            logger.info("%s: [no-apply] would set %.0f MHz / %.0f mV (%s)",
-                        self.cfg["name"], self.freq, self.volt, reason)
+            suffix = f" + {extra}" if extra else ""
+            logger.info("%s: [no-apply] would set %.0f MHz / %.0f mV%s (%s)",
+                        self.cfg["name"], self.freq, self.volt, suffix,
+                        reason)
             return True
-        if self.api.patch_settings(self.volt, self.freq):
+        # v2.3: a staged fan floor rides along in the same PATCH when a
+        # probe and a boost land in the same cycle (frequency + fan, one
+        # request). extra is only passed when actually staged so the
+        # classic frequency/voltage call signature stays identical.
+        pending = extra if extra else self._fan_pop_pending()
+        if pending:
+            applied = self.api.patch_settings(self.volt, self.freq,
+                                              extra=pending)
+        else:
+            applied = self.api.patch_settings(self.volt, self.freq)
+        if applied:
             self._save_snapshot()
             self._last_climb = time.monotonic()
             if self._post_restart_hold:
@@ -1679,6 +1770,8 @@ class MinerTuner(threading.Thread):
         previous_pair = pair
         requested_pair = (float(decision.apply[0]), float(decision.apply[1]))
         self.freq, self.volt = requested_pair
+        # v2.3: _apply bundles any fan floor staged this cycle into the
+        # same PATCH (frequency + fan, one request).
         applied = self._apply(decision.reason)
         if applied:
             self.performance.note_apply(
@@ -1919,6 +2012,186 @@ class MinerTuner(threading.Thread):
 
     # ------------------------------------------------------------- status
 
+    # ---------------------------------------------- v2.3 fan management
+
+    def _fan_thresholds(self):
+        """ASIC temperatures (C) arming the first and second floor boost."""
+        zone = float(self.regulation.get("asic_zone_low", 60))
+        return (zone * float(self.regulation.get("fan_boost_ratio_low",
+                                                0.90)),
+                zone * float(self.regulation.get("fan_boost_ratio_high",
+                                                0.95)))
+
+    def _fan_startup_config(self):
+        """One-shot firmware fan alignment at tuner startup (v2.3).
+
+        PATCH autofanspeed=1, temptarget=asic_zone_low-1 and
+        minFanSpeed=fan_floor_pct so the firmware autofan defends the ASIC
+        one degree under the tuner's zone, then verify by re-reading. A
+        confirmed failure disables the floor boosts for this run: without
+        a writable minFanSpeed there is nothing to boost.
+        """
+        if self._fan_startup_done:
+            return
+        self._fan_startup_done = True
+        if (not self._fan_active
+                or not self.regulation.get("fan_startup_config", True)):
+            return
+        zone = float(self.regulation.get("asic_zone_low", 60))
+        floor = int(round(self._fan_floor))
+        # AxeOS exposes temptarget on a 35-66 C slider
+        target = int(max(35, min(66, round(zone - 1))))
+        fields = {"autofanspeed": 1, "temptarget": target,
+                  "minFanSpeed": floor}
+        if self.no_apply:
+            logger.info("%s: [no-apply] would set fan config %s",
+                        self.cfg["name"], fields)
+            return
+        if not self.api.patch_fields(fields):
+            logger.warning("%s: fan config PATCH failed; anticipative "
+                           "fan management disabled this run",
+                           self.cfg["name"])
+            self._fan_active = False
+            return
+        check = self.api.get_info() or {}
+        ok = (check.get("autofanspeed") == 1
+              and _finite_number(check.get("temptarget"))
+              and abs(float(check["temptarget"]) - target) < 0.5
+              and _finite_number(check.get("minFanSpeed"))
+              and abs(float(check["minFanSpeed"]) - floor) < 0.5)
+        if ok:
+            logger.info("%s: fan config applied: autofan on, temptarget "
+                        "%d C, minFanSpeed %d%% (verified by re-read)",
+                        self.cfg["name"], target, floor)
+        else:
+            logger.warning("%s: fan config not confirmed by the miner "
+                           "(read back autofanspeed=%r temptarget=%r "
+                           "minFanSpeed=%r); floor boosts disabled this "
+                           "run", self.cfg["name"], check.get("autofanspeed"),
+                           check.get("temptarget"), check.get("minFanSpeed"))
+            self._fan_active = False
+
+    def _fan_evaluate(self, info):
+        """Compute the anticipative fan floor for this cycle (v2.3).
+
+        Spec of 24/12/2026:
+        - boost: on the FIRST ASIC reading >= 0.90 x asic_zone_low, then
+          on the first >= 0.95 x, floor = fan_boost_ratio x the MEASURED
+          fanspeed, capped at fan_max_pct. Edge-triggered only (repeating
+          it every cycle would compose 20 -> 30 -> 45 -> 67 -> 89), at
+          most 2 boosts per climb episode.
+        - VR zone: while VR sits in [vr_zone_low, vr_freeze) the VR rule
+          PRIMES (validated by hivan): no new ASIC boost is armed and the
+          floor decays by fan_vr_decay per cycle until the measured
+          fanspeed rises above it again (the firmware autofan takes back
+          control), never below the starting floor.
+        - return: fan_return_reads consecutive ASIC readings back under
+          the first threshold reset the floor to the starting floor and
+          re-arm the boosts (new episode).
+
+        The staged floor lands in _fan_pending; a climb probe PATCH in
+        the same cycle bundles it (one request), else _fan_flush sends it
+        alone after the tuning step.
+        """
+        if not self._fan_active or self.cfg["mode"] not in ("climb",
+                                                            "thermal"):
+            return
+        temp = info.get("temp")
+        vr_raw = info.get("vrTemp")
+        if not _finite_number(temp) or temp <= 0:
+            return  # never act on a blind sensor
+        temp = float(temp)
+        vr = float(vr_raw) if _finite_number(vr_raw) else None
+        fanspeed_raw = info.get("fanspeed")
+        fanspeed = (float(fanspeed_raw) if _finite_number(fanspeed_raw)
+                    else None)
+        start_floor = float(self.regulation.get("fan_floor_pct", 20))
+        max_pct = float(self.regulation.get("fan_max_pct", 89))
+        ratio = float(self.regulation.get("fan_boost_ratio", 1.5))
+        decay = float(self.regulation.get("fan_vr_decay", 0.30))
+        th_low, th_high = self._fan_thresholds()
+        vr_zone_low = float(self.regulation.get("vr_zone_low", 80))
+        vr_freeze = float(self.regulation.get("vr_freeze", 82))
+        in_vr_zone = vr is not None and vr_zone_low <= vr < vr_freeze
+
+        new_floor = self._fan_floor
+        reason = ""
+        if in_vr_zone:
+            # VR rule primes: ASIC is ignored for the floor while the VR
+            # holds its zone; decay until the real fan speed overtakes
+            # the floor again, never below the starting floor.
+            if fanspeed is None or fanspeed <= self._fan_floor:
+                candidate = max(self._fan_floor * (1.0 - decay),
+                                start_floor)
+                if candidate < self._fan_floor - 0.5:
+                    new_floor = candidate
+                    reason = (f"VR {vr:.0f}C in target zone: floor "
+                              f"decays to {new_floor:.0f}%")
+        else:
+            armed = False
+            if (temp >= th_high and not self._fan_boost_armed_high
+                    and self._fan_boosts_done < 2):
+                threshold, armed = th_high, True
+                self._fan_boost_armed_high = True
+                self._fan_boost_armed_low = True
+            elif (temp >= th_low and not self._fan_boost_armed_low
+                    and self._fan_boosts_done < 2):
+                threshold, armed = th_low, True
+                self._fan_boost_armed_low = True
+            if armed:
+                base = fanspeed if fanspeed is not None else self._fan_floor
+                boosted = min(max(ratio * base, self._fan_floor), max_pct)
+                if boosted > self._fan_floor + 0.5:
+                    new_floor = boosted
+                    self._fan_boosts_done += 1
+                    reason = (f"ASIC {temp:.1f}C >= {threshold:.0f}C: boost "
+                              f"{self._fan_boosts_done}/2, floor "
+                              f"{new_floor:.0f}%")
+            if temp < th_low:
+                self._fan_below_reads += 1
+                if (self._fan_below_reads >= int(self.regulation.get(
+                        "fan_return_reads", 2))
+                        and self._fan_floor > start_floor + 0.5):
+                    new_floor = start_floor
+                    self._fan_boosts_done = 0
+                    self._fan_boost_armed_low = False
+                    self._fan_boost_armed_high = False
+                    reason = (f"ASIC back under {th_low:.0f}C: floor "
+                              f"returns to {start_floor:.0f}%")
+            else:
+                self._fan_below_reads = 0
+
+        if reason:
+            self._fan_floor = new_floor
+            self._fan_pending = {"minFanSpeed": int(round(new_floor))}
+            logger.info("%s: fan floor -> %.0f%% (%s; measured fanspeed "
+                        "%.1f%%, fanrpm %s, minFanSpeed %s)",
+                        self.cfg["name"], new_floor, reason,
+                        fanspeed if fanspeed is not None else -1,
+                        info.get("fanrpm"), info.get("minFanSpeed"))
+
+    def _fan_pop_pending(self):
+        """Hand the staged fan floor to a probe PATCH (bundled request)."""
+        pending = self._fan_pending
+        self._fan_pending = None
+        return pending
+
+    def _fan_flush(self):
+        """Send a staged floor that no probe PATCH absorbed (v2.3)."""
+        pending = self._fan_pop_pending()
+        if not pending:
+            return
+        if self.no_apply:
+            logger.info("%s: [no-apply] would set %s", self.cfg["name"],
+                        pending)
+            return
+        if self.api.patch_fields(pending):
+            logger.info("%s: fan PATCH applied: %s", self.cfg["name"],
+                        pending)
+        else:
+            logger.warning("%s: fan PATCH failed: %s", self.cfg["name"],
+                           pending)
+
     def _write_status(self, info, health=None):
         try:
             measured_jth = j_per_th(info.get("power"), pick_hashrate(info))
@@ -1984,6 +2257,15 @@ class MinerTuner(threading.Thread):
                 "rejected_pairs": (
                     None if self.performance is None
                     else sorted(self.performance.rejected_pairs)),
+            },
+            "fan_v23": {
+                "enabled": self._fan_active,
+                "floor_pct": int(round(self._fan_floor)),
+                "boosts_done": self._fan_boosts_done,
+                "fanspeed_pct": info.get("fanspeed"),
+                "fanrpm": info.get("fanrpm"),
+                "min_fan_speed": info.get("minFanSpeed"),
+                "temptarget": info.get("temptarget"),
             },
             "safe_mode": self._safe_mode_active,
             "safe_configured": bool(
@@ -2096,6 +2378,9 @@ class MinerTuner(threading.Thread):
 
         startup_info = self.api.get_info() or {}
         self._initialize_base(startup_info)
+        # v2.3: align the firmware fan once (autofan on, temptarget just
+        # under the ASIC zone, starting floor) before the loop starts.
+        self._fan_startup_config()
 
         sample_s = float(self.tuning.get("sample_interval_s", 15))
         self._state = "running"
@@ -2190,6 +2475,9 @@ class MinerTuner(threading.Thread):
                     acted = self._protective_checks(info)
                 if (not acted and not post_restart_blocked
                         and not efficiency_blocked):
+                    # v2.3: evaluate the anticipative fan floor first so
+                    # a probe PATCH in this same cycle can bundle it.
+                    self._fan_evaluate(info)
                     self._tuning_step(info)
                 elif acted and self.efficiency is not None:
                     # Any watchdog action, including a sensor freeze or a
@@ -2197,6 +2485,10 @@ class MinerTuner(threading.Thread):
                     # An efficiency_blocked pause has already been handled by
                     # _sync_efficiency_pair and must retain its PATCH marker.
                     self._reset_efficiency()
+                if not acted and not post_restart_blocked:
+                    # A staged floor that no probe PATCH absorbed is sent
+                    # as its own small PATCH (fan fields only).
+                    self._fan_flush()
                 acted = self._autonomy_update(info, acted, time.monotonic())
                 health = self.watcher.health() if self.watcher else None
                 self._write_status(info, health)

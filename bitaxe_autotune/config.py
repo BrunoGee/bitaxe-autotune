@@ -31,6 +31,11 @@ DEFAULT_GLOBAL = {
         "webhook_url": None,
         "command": None,
         "repeat_alert_s": 3600,
+        # v2.3: minimum severity sent to the webhook. "INFO" restores the
+        # pre-2.3 behaviour (progress messages included); "WARN" only sends
+        # warnings and errors; "ERROR" only errors. The log file and the
+        # per-miner status always keep every alert.
+        "min_level": "WARN",
     },
     # HTTP client behaviour towards the miners (all configurable so a slow
     # WiFi or a loaded miner can be accommodated without touching the code)
@@ -233,6 +238,36 @@ DEFAULT_REGULATION = {
     # collapse_ratio the hashrate collapse flags silent cores.
     "conform_min_ratio": 0.98,
     "collapse_ratio": 0.85,
+    # v2.3 anticipative fan management. The firmware autofan defends the
+    # ASIC on its own (temptarget); these keys only add a rising floor
+    # (minFanSpeed) so the fan leads the climb instead of trailing it.
+    #   fan_enabled        master switch for every fan PATCH below
+    #   fan_floor_pct      starting floor applied at startup (minFanSpeed)
+    #   fan_boost_ratio    boost formula: floor = fan_boost_ratio x the
+    #                      MEASURED fanspeed (never pulls the fan down)
+    #   fan_max_pct        hard cap of any floor (< 90: the firmware's own
+    #                      100% overheat mode stays in reserve)
+    #   fan_boost_ratio_low / _high: ASIC thresholds as a ratio of
+    #                      asic_zone_low (0.90 -> 54 C, 0.95 -> 57 C by
+    #                      default); each fires once per climb episode
+    #   fan_vr_decay       while VR sits in its target zone the floor is
+    #                      reduced by this ratio per cycle until the
+    #                      measured fanspeed is above it again (the
+    #                      firmware autofan takes back control)
+    #   fan_return_reads   consecutive ASIC readings back below the first
+    #                      threshold that reset the floor to fan_floor_pct
+    #   fan_startup_config PATCH autofanspeed=1, temptarget=
+    #                      asic_zone_low - 1 and minFanSpeed=fan_floor_pct
+    #                      once at tuner startup
+    "fan_enabled": True,
+    "fan_floor_pct": 20,
+    "fan_boost_ratio": 1.5,
+    "fan_max_pct": 89,
+    "fan_boost_ratio_low": 0.90,
+    "fan_boost_ratio_high": 0.95,
+    "fan_vr_decay": 0.30,
+    "fan_return_reads": 2,
+    "fan_startup_config": True,
 }
 
 MODES = ("climb", "hold", "thermal", "efficiency")
@@ -293,6 +328,18 @@ def build_config(raw):
         DEFAULT_GLOBAL, {k: v for k, v in raw.items() if k != "miners"}),
         "warnings": []}
     envelope = cfg["global"]["hard_envelope"]
+    # v2.3: normalize the webhook severity filter once at load time so the
+    # Alerter never has to guess. Accepted values (case-insensitive):
+    # info, warn/warning, error, critical.
+    alert_cfg = cfg["global"]["alert"]
+    raw_level = str(alert_cfg.get("min_level", "WARN")).strip().upper()
+    if raw_level == "WARNING":
+        raw_level = "WARN"
+    if raw_level not in ("INFO", "WARN", "ERROR", "CRITICAL"):
+        raise ValueError(
+            "alert.min_level must be one of: info, warn, error, critical "
+            f"(got {alert_cfg.get('min_level')!r})")
+    alert_cfg["min_level"] = raw_level
     if not isinstance(envelope, dict):
         raise ValueError("global.hard_envelope must be an object")
     for key in ("max_frequency", "max_core_voltage", "max_vr_temp"):
@@ -460,6 +507,32 @@ def build_config(raw):
         if reg["climb_volt_step"] < 1:
             raise ValueError(
                 f"miners[{i}]: regulation.climb_volt_step must be >= 1")
+        # v2.3 anticipative fan keys.
+        if not (0 <= reg["fan_floor_pct"] <= 99):
+            raise ValueError(
+                f"miners[{i}]: regulation.fan_floor_pct must lie "
+                "between 0 and 99")
+        if reg["fan_boost_ratio"] < 1:
+            raise ValueError(
+                f"miners[{i}]: regulation.fan_boost_ratio must be >= 1 "
+                "(a boost never pulls the fan down)")
+        if not (reg["fan_floor_pct"] <= reg["fan_max_pct"] <= 99):
+            raise ValueError(
+                f"miners[{i}]: regulation.fan_max_pct must lie between "
+                "fan_floor_pct and 99 (< 90 recommended so the firmware "
+                "keeps its 100% overheat mode in reserve)")
+        if not (0 < reg["fan_boost_ratio_low"]
+                <= reg["fan_boost_ratio_high"] < 1):
+            raise ValueError(
+                f"miners[{i}]: regulation fan boost ratios must satisfy "
+                "0 < fan_boost_ratio_low <= fan_boost_ratio_high < 1")
+        if not (0 < reg["fan_vr_decay"] < 1):
+            raise ValueError(
+                f"miners[{i}]: regulation.fan_vr_decay must lie strictly "
+                "between 0 and 1")
+        if reg["fan_return_reads"] < 1:
+            raise ValueError(
+                f"miners[{i}]: regulation.fan_return_reads must be >= 1")
         vr_target = entry["thermal"].get("vr_target_temp")
         if vr_target is not None and (not _finite_number(vr_target)
                                       or vr_target <= 0):

@@ -138,14 +138,16 @@ class TestResume(unittest.TestCase):
             self.assertEqual(t._vr_stable_since, 1000.0)
             self.assertTrue(t._vr_ascent_blocked())
 
-            # 29 minutes: still pending.
-            now.return_value = 1000.0 + 29 * 60
+            # v2.1.1: the default resume wait is the settle dwell
+            # (resume_stability_s = 90 s), not the 30 min of v2.0.
+            # 89 s: still pending.
+            now.return_value = 1000.0 + 89
             t._check_safety(readings(vrTemp=79))
             self.assertTrue(t._vr_resume_pending)
 
-            # 30 minutes: resume with a fresh baseline.
+            # 90 s: resume with a fresh baseline.
             t._best_climb_pair = (800.0, 1180.0)
-            now.return_value = 1000.0 + 30 * 60
+            now.return_value = 1000.0 + 90
             t._check_safety(readings(vrTemp=79))
             self.assertFalse(t._vr_resume_pending)
             self.assertFalse(t._vr_ascent_blocked())
@@ -160,12 +162,23 @@ class TestResume(unittest.TestCase):
             now.return_value = 1000.0
             t._check_safety(readings(vrTemp=79))
             self.assertEqual(t._vr_stable_since, 1000.0)
-            now.return_value = 1000.0 + 20 * 60
+            now.return_value = 1000.0 + 50
             t._check_safety(readings(vrTemp=79))
             # One orange reading restarts the whole wait.
             t._check_safety(readings(vrTemp=83))
             self.assertIsNone(t._vr_stable_since)
             self.assertTrue(t._vr_resume_pending)
+            # Green again: the timer starts over from scratch and the
+            # full 90 s must elapse uninterrupted.
+            now.return_value = 1000.0 + 60
+            t._check_safety(readings(vrTemp=79))
+            self.assertEqual(t._vr_stable_since, 1000.0 + 60)
+            now.return_value = 1000.0 + 60 + 89
+            t._check_safety(readings(vrTemp=79))
+            self.assertTrue(t._vr_resume_pending)
+            now.return_value = 1000.0 + 60 + 90
+            t._check_safety(readings(vrTemp=79))
+            self.assertFalse(t._vr_resume_pending)
 
     def test_invalid_vr_reading_does_not_count_as_green(self):
         t = make_tuner()

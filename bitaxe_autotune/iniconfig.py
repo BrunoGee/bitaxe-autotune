@@ -61,6 +61,7 @@ _GLOBAL_KEYS = {
     "webhook_url": (("alert", "webhook_url"), "n"),
     "alert_command": (("alert", "command"), "n"),
     "alert_repeat_s": (("alert", "repeat_alert_s"), "i"),
+    "alert_min_level": (("alert", "min_level"), "s"),
     "api_timeout_s": (("api", "timeout_s"), "f"),
     "api_retries": (("api", "retries"), "i"),
     "api_retry_sleep_s": (("api", "retry_sleep_s"), "f"),

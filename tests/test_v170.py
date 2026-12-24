@@ -290,7 +290,11 @@ class TestTunerAutonomy(unittest.TestCase):
         tuner._autonomy_update(info(850, 1260), False, 0)
         self.assertEqual(tuner.autonomy.state, "recovery")
         self.assertTrue(tuner.performance.hold)
-        tuner.api.patch_settings.assert_not_called()
+        # v2.1.1: without a static safe pair the fallback is derived at
+        # runtime from the learned curve (lowest confirmed frequency and
+        # its voltage). The curve is seeded with the start pair, so the
+        # recovery applies 525 MHz / 1150 mV exactly once.
+        tuner.api.patch_settings.assert_called_once_with(1150.0, 525.0)
 
     def test_no_apply_never_patches_during_recovery(self):
         tuner = autonomous_tuner(no_apply=True)

@@ -36,7 +36,11 @@ STATE = {"temp": 70.0, "hashRate": 1200.0, "patches": [], "restarts": 0,
          "expected_hashrate": None,
          "domains": [300, 300, 300, 300], "monitor": True,
          "domain_errors": 0, "miningPaused": False, "uptimeSeconds": 1000,
-         "sharesAccepted": 100, "sharesRejected": 0}
+         "sharesAccepted": 100, "sharesRejected": 0,
+         # v2.3 fan telemetry (the fake miner honours fan PATCHes)
+         "fanspeed": 20.0, "fanrpm": 3600, "minFanSpeed": 20,
+         "temptarget": 60, "autofanspeed": 1,
+         "wifiRSSI": -45, "wifiStatus": "Good"}
 
 
 class FakeAxeOS(BaseHTTPRequestHandler):
@@ -105,6 +109,12 @@ class FakeAxeOS(BaseHTTPRequestHandler):
                 "sharesRejected": STATE["sharesRejected"],
                 "miningPaused": STATE["miningPaused"],
                 "uptimeSeconds": STATE["uptimeSeconds"],
+                "fanspeed": STATE["fanspeed"], "fanrpm": STATE["fanrpm"],
+                "minFanSpeed": STATE["minFanSpeed"],
+                "temptarget": STATE["temptarget"],
+                "autofanspeed": STATE["autofanspeed"],
+                "wifiRSSI": STATE["wifiRSSI"],
+                "wifiStatus": STATE["wifiStatus"],
                 # Deliberately present in API responses: history must never
                 # copy these fields into its JSONL files.
                 "stratumURL": "stratum+tcp://private.invalid:3333",
@@ -128,9 +138,15 @@ class FakeAxeOS(BaseHTTPRequestHandler):
             record = dict(body)
             record["t"] = time.monotonic()
             STATE["patches"].append(record)
-            if STATE["track_patches"]:
+            if STATE["track_patches"] and "frequency" in body \
+                    and "coreVoltage" in body:
                 STATE["frequency"] = body["frequency"]
                 STATE["coreVoltage"] = body["coreVoltage"]
+            # v2.3: the fake miner also honours fan-only PATCHes
+            for key in ("minFanSpeed", "temptarget", "autofanspeed",
+                        "manualFanSpeed"):
+                if key in body:
+                    STATE[key] = body[key]
             self._json({"success": True})
         else:
             self._json({}, 404)
@@ -166,6 +182,10 @@ def main():
                        "hang_confirm_interval_s": 0.1},
             "corewatch": {"enabled": False},
             "limits": {"max_temp": 66},
+            # v2.3: fan management has its own dedicated phase (21); the
+            # other phases keep a PATCH stream free of fan-only records.
+            "regulation": {"fan_enabled": False,
+                           "fan_startup_config": False},
         }],
     }
     # the API client builds http://<ip>, so ip may carry the port
@@ -874,6 +894,98 @@ def main():
             "resumed baseline unexpectedly started another probe")
         stop_performance(perf)
         print("phase 20 OK: safe-pair recovery resumed after stable telemetry")
+
+        # Phase 21: v2.3 anticipative fan management. Startup alignment
+        # (autofan on, temptarget = zone - 1, starting floor), two
+        # edge-triggered boosts (1.5 x measured fanspeed, capped < 90),
+        # VR-zone decay with the VR rule taking priority, then return to
+        # the starting floor once the ASIC cools back down.
+        raw21 = json.loads(json.dumps(cfg_raw))
+        for key in ("status_dir", "snapshot_dir", "curve_dir",
+                    "history_dir"):
+            raw21[key] = tempfile.mkdtemp()
+        m21 = raw21["miners"][0]
+        m21.update({
+            "name": "fan", "mode": "climb",
+            "start": {"frequency": 600, "coreVoltage": 1150},
+            "corewatch": {"enabled": False},
+            "hashrate_watchdog": {"enabled": False,
+                                  "domains_enabled": False},
+            # huge verdict window: no frequency probe interferes with the
+            # fan PATCH stream in this phase
+            "performance": {"window_s": 3600, "min_samples": 40},
+            "regulation": {"fan_enabled": True},
+        })
+        m21["tuning"].update({"sample_interval_s": 0.1,
+                              "hang_identical_reads": 100000,
+                              "hang_restart_enabled": False})
+        with tempfile.NamedTemporaryFile("w", suffix=".json",
+                                         delete=False) as fh:
+            json.dump(raw21, fh)
+            path21 = fh.name
+        fan_cfg = load_config(path21)
+        os.unlink(path21)
+        STATE.update({"temp": 50.0, "vrTemp": 55.0, "fanspeed": 20.0,
+                      "minFanSpeed": 20, "temptarget": 60,
+                      "autofanspeed": 1, "track_patches": False})
+        before_fan = len(STATE["patches"])
+        fan_tuner = MinerTuner(fan_cfg["miners"][0], fan_cfg["global"],
+                               Alerter(fan_cfg["global"]["status_dir"]))
+        running_tuners.append(fan_tuner)
+        fan_tuner.start()
+        # startup alignment: one PATCH with the three firmware fields
+        wait_for(lambda: any(
+            "minFanSpeed" in p and p.get("temptarget") == 59
+            and p.get("autofanspeed") == 1
+            for p in STATE["patches"][before_fan:]),
+            "startup fan config PATCH (autofan/temptarget 59/floor 20) "
+            "missing")
+        # boost 1: first ASIC reading >= 54 with the fan at 20 -> floor 30
+        STATE["temp"] = 55.0
+        wait_for(lambda: any(p.get("minFanSpeed") == 30
+                             for p in STATE["patches"][before_fan:]),
+                 "first fan boost (1.5 x 20 = 30) missing")
+        time.sleep(0.5)
+        fan_only = [p for p in STATE["patches"][before_fan:]
+                    if "minFanSpeed" in p and "frequency" not in p]
+        assert all(p["minFanSpeed"] in (20, 30) for p in fan_only), fan_only
+        # boost 2: first ASIC reading >= 57 with the fan now at 30 -> 45
+        STATE["fanspeed"] = 30.0
+        STATE["temp"] = 58.0
+        wait_for(lambda: any(p.get("minFanSpeed") == 45
+                             for p in STATE["patches"][before_fan:]),
+                 "second fan boost (1.5 x 30 = 45) missing")
+        n45 = len([p for p in STATE["patches"] if p.get("minFanSpeed") == 45])
+        time.sleep(0.6)
+        assert len([p for p in STATE["patches"]
+                    if p.get("minFanSpeed") == 45]) == n45, (
+            "the boost formula composed across cycles "
+            f"{[p for p in STATE['patches'] if 'minFanSpeed' in p]}")
+        # VR zone: the VR rule primes, the floor decays 30 % per cycle
+        # while the real fan speed stays under it, then stops decaying
+        STATE["vrTemp"] = 81.0
+        STATE["fanspeed"] = 40.0
+        wait_for(lambda: any(
+            31 <= p.get("minFanSpeed", 0) <= 32
+            for p in STATE["patches"][before_fan:]),
+            "VR-zone decay (45 x 0.7) missing")
+        time.sleep(0.6)
+        decayed = [p["minFanSpeed"] for p in STATE["patches"]
+                   if "minFanSpeed" in p]
+        assert all(v in (20, 30, 45, 31, 32) for v in decayed), decayed
+        # return: two consecutive ASIC readings back under 54 reset the
+        # floor to the starting value (the LAST fan PATCH, not the
+        # startup one)
+        STATE["temp"] = 50.0
+        STATE["vrTemp"] = 55.0
+        wait_for(lambda: [p for p in STATE["patches"]
+                          if "minFanSpeed" in p][-1]["minFanSpeed"] == 20,
+                 "floor never returned to 20 after the ASIC cooled down")
+        fan_tuner.stop()
+        fan_tuner.join(timeout=5)
+        assert not fan_tuner.is_alive(), "fan tuner did not stop"
+        print("phase 21 OK: startup alignment + 2 bounded boosts + "
+              "VR-zone decay + return to the starting floor")
     finally:
         for item in running_tuners:
             item.stop()

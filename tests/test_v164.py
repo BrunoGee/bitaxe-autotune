@@ -389,7 +389,9 @@ class TestV164Config(unittest.TestCase):
             "10.0.0.1", {"frequency": 525, "coreVoltage": 1150},
             {"mode": "climb", "name": "wizard-test"})
         self.assertEqual(entry["performance"]["policy"], "windowed")
-        self.assertEqual(entry["performance"]["window_s"], 300)
+        # v2.1.1: the verdict window grew to 600 s / 40 samples
+        self.assertEqual(entry["performance"]["window_s"], 600)
+        self.assertEqual(entry["performance"]["min_samples"], 40)
         self.assertTrue(entry["performance"]["require_smoothed"])
 
     def test_shipped_example_is_valid_json_and_loads(self):

@@ -13,6 +13,12 @@ import urllib.request
 
 logger = logging.getLogger(__name__)
 
+# v2.3 webhook severity ranking. The log file and the per-miner status
+# always receive every alert; only the webhook delivery is filtered by
+# alert.min_level (info / warn / error / critical).
+LEVEL_ORDER = {"INFO": 0, "WARN": 1, "WARNING": 1,
+               "ALERT": 2, "ERROR": 2, "CRITICAL": 3}
+
 # Emoji per alert code, used for chat webhooks (Discord / Telegram) so an
 # alert is readable at a glance on a phone
 CODE_EMOJI = {
@@ -38,7 +44,7 @@ CODE_EMOJI = {
 
 class Alerter:
     def __init__(self, status_dir, webhook_url=None, command=None,
-                 repeat_alert_s=3600, dry_run=False):
+                 repeat_alert_s=3600, dry_run=False, min_level="WARN"):
         self.status_dir = status_dir
         self.webhook_url = webhook_url
         self.command = command
@@ -46,6 +52,17 @@ class Alerter:
         # dry_run (--no-apply): alerts are logged but nothing is sent out,
         # so a rehearsal never spams your webhook with unapplied decisions
         self.dry_run = dry_run
+        # v2.3: minimum severity delivered to the webhook. "INFO" restores
+        # the pre-2.3 all-or-nothing behaviour. Invalid values fall back
+        # to WARN with a log line (config.py already rejects bad values).
+        raw = str(min_level or "WARN").strip().upper()
+        if raw == "WARNING":
+            raw = "WARN"
+        if raw not in LEVEL_ORDER:
+            logger.warning("unknown alert min_level %r, using WARN",
+                           min_level)
+            raw = "WARN"
+        self.min_level = raw
         self._last_alert = {}  # miner -> {code: monotonic ts}
 
     def update_status(self, miner_name, payload):
@@ -124,17 +141,24 @@ class Alerter:
             return
 
         if self.webhook_url:
-            try:
-                url, payload = self._webhook_request(miner_name, code,
-                                                     message, data, level)
-                if url is not None:
-                    req = urllib.request.Request(
-                        url,
-                        data=json.dumps(payload).encode(),
-                        headers={"Content-Type": "application/json"})
-                    urllib.request.urlopen(req, timeout=10)
-            except OSError as err:
-                logger.warning("webhook failed: %s", err)
+            # v2.3 severity filter: below the configured minimum the alert
+            # is still logged and throttled above, but never delivered to
+            # the webhook (progress messages stay out of the phone).
+            below_min = (LEVEL_ORDER.get(str(level).upper(), 1)
+                         < LEVEL_ORDER.get(self.min_level, 1))
+            if not below_min:
+                try:
+                    url, payload = self._webhook_request(miner_name, code,
+                                                         message, data,
+                                                         level)
+                    if url is not None:
+                        req = urllib.request.Request(
+                            url,
+                            data=json.dumps(payload).encode(),
+                            headers={"Content-Type": "application/json"})
+                        urllib.request.urlopen(req, timeout=10)
+                except OSError as err:
+                    logger.warning("webhook failed: %s", err)
         if self.command:
             try:
                 subprocess.run(self.command, shell=True, timeout=30,

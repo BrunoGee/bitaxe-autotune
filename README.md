@@ -1,4 +1,4 @@
-# bitaxe-autotune 2.0.1
+# bitaxe-autotune 2.3.0
 
 Autonomous tuning daemon for Bitaxe Gamma (BM1370) miners running AxeOS /
 ESP-Miner v2.15.x. It continuously searches the best stable
@@ -55,6 +55,56 @@ cooldown: 800/1150 collapses -> 800/1170 -> 800/1190... capped by
 ceiling is reached the conform point simply holds. Rejections that are
 NOT under-voltage signatures (stable but not faster, failed refinement)
 keep the plain cooldown: more voltage would not help them.
+
+### What's new in v2.3.0
+
+**Webhook asked by the wizard + severity filter.** The configuration
+wizard now asks for the alert webhook URL (Discord/Telegram style,
+`http(s)://...`), so a regenerated config no longer silently loses the
+phone alerts. A new `alert.min_level` key (info, warn, error, critical,
+default **warn**) filters what the webhook sends: at warn, the routine
+`performance_accept` notices no longer spam the chat, while incidents and
+interventions still do. Setting it to `info` restores the old
+everything-goes behavior. Only the webhook is filtered: the log and the
+`--status` output always keep everything.
+
+**Network diagnostics on intervention.** When a card crosses into the
+intervention state, the tuner immediately pings it and tries its API: if
+the card answers, the alert and the log now carry `wifiRSSI`,
+`wifiStatus` and the ping latency; if it stays silent, they carry the
+number of consecutive failures and for how long. A degraded-WiFi
+intervention (like the Dec 24th one, RSSI -78 dBm) is now readable at a
+glance instead of looking like a chip fault.
+
+**Anticipative fan control.** The firmware's auto-fan only reacts once
+the chip is already hot; the tuner now raises the fan floor *before* the
+ASIC zone is reached:
+
+- at startup, each card is aligned once: `autofanspeed=1`,
+  `temptarget = asic_zone_low - 1` (59 °C with the default zones),
+  `minFanSpeed = fan_floor_pct` (20), verified by reading back; if the
+  read-back fails the boosts are disabled for the session and the
+  firmware's auto-fan stays in charge;
+- boost, edge-triggered: at the FIRST ASIC reading ≥ 0.90 ×
+  asic_zone_low (54 °C), then at the first ≥ 0.95 × (57 °C), the floor
+  becomes `fan_boost_ratio × the MEASURED fan speed` (1.5 × `fanspeed`),
+  capped at `fan_max_pct` (89, always < 90). Maximum 2 boosts per
+  episode, set only when entering the step, never composed across
+  cycles; when the probe PATCH and the fan floor fall in the same
+  cycle they are bundled into a single request;
+- VR zone first: while the VR sits in its target zone [80, 82), the
+  floor decays by `fan_vr_decay` (30 %) per cycle until the measured
+  speed rises back above the floor (auto-fan takes over), never below
+  the starting floor; no ASIC boost is armed while the VR is in zone;
+- return: `fan_return_reads` (2) consecutive ASIC readings below the
+  first threshold (54 °C) restore the starting floor and reset the
+  episode.
+
+The floor never pulls the fan down: it only raises the minimum, the
+firmware's auto-fan stays free to spin faster. `fanspeed`, `fanrpm` and
+`minFanSpeed` are logged so the effect can be judged. Everything lives
+in the `fan_*` keys of the `[miner.<name>.regulation]` section, and
+`fan_enabled = false` restores the pre-2.3 behavior.
 
 ### Conformity verdict
 
@@ -177,8 +227,8 @@ routine step.
 ### Tests
 
 ```bash
-python3 -m unittest discover -s tests -q   # 416 unit tests (21 legacy skips)
-python3 tools/sim_e2e.py                   # 20 end-to-end simulation phases
+python3 -m unittest discover -s tests -q   # 496 unit tests (21 legacy skips)
+python3 tools/sim_e2e.py                   # 21 end-to-end simulation phases
 ```
 
 All of these are offline/simulated validations, not a validation on a real
@@ -232,6 +282,58 @@ plafond est atteint le point conforme se tient simplement. Les rejets qui
 ne sont PAS des signatures de sous-tension (stable mais pas plus rapide,
 affinage échoué) gardent le cooldown simple : plus de tension n'y
 changerait rien.
+
+### Nouveautés v2.3.0
+
+**Webhook demandé par l'assistant + filtre de sévérité.** L'assistant de
+configuration demande maintenant l'URL du webhook d'alerte (style
+Discord/Telegram, `http(s)://...`) : une config régénérée ne perd plus
+silencieusement les alertes téléphone. Une nouvelle clé
+`alert.min_level` (info, warn, error, critical, défaut **warn**) filtre
+ce que le webhook envoie : à warn, les avis `performance_accept` de
+routine ne spamment plus le téléphone, les incidents et interventions
+partent toujours. La mettre à `info` restaure l'ancien comportement.
+Seul le webhook est filtré : le journal et le `--status` gardent tout.
+
+**Diagnostic réseau au passage en intervention.** Quand une carte bascule
+en intervention, le tuner la ping et interroge son API immédiatement :
+si la carte répond, l'alerte et le journal embarquent `wifiRSSI`,
+`wifiStatus` et la latence du ping ; si elle reste muette, le nombre
+d'échecs consécutifs et la durée. Une intervention due à un WiFi dégradé
+(comme celle du 24/12, RSSI -78 dBm) se lit désormais d'un coup d'œil au
+lieu de ressembler à une panne de puce.
+
+**Ventilation anticipative.** L'autofan du firmware ne réagit qu'une
+fois la puce déjà chaude ; le tuner pose maintenant un plancher de
+ventilateur AVANT que la zone ASIC soit atteinte :
+
+- au démarrage, alignement de chaque carte : `autofanspeed=1`,
+  `temptarget = asic_zone_low - 1` (59 °C avec les zones par défaut),
+  `minFanSpeed = fan_floor_pct` (20), vérifié par relecture ; si la
+  relecture échoue les boosts sont désactivés pour la session et
+  l'autofan du firmware reste maître ;
+- boost, déclenché au passage de seuil : à la PREMIÈRE lecture ASIC ≥
+  0,90 × asic_zone_low (54 °C), puis à la première ≥ 0,95 × (57 °C), le
+  plancher passe à `fan_boost_ratio × la vitesse MESURÉE` (1,5 ×
+  `fanspeed`), plafonné à `fan_max_pct` (89, toujours < 90). Maximum
+  2 boosts par épisode, posé à l'entrée de palier uniquement, jamais
+  composé entre cycles ; quand le PATCH de la sonde de montée et le
+  plancher tombent dans le même cycle ils partent en une seule requête ;
+- zone VR prioritaire : tant que le VR est dans sa zone cible [80, 82),
+  le plancher décroît de `fan_vr_decay` (30 %) par cycle jusqu'à ce que
+  la vitesse mesurée repasse au-dessus (l'autofan reprend la main),
+  jamais sous le plancher de départ ; aucun boost ASIC armé tant que le
+  VR est en zone ;
+- retour : `fan_return_reads` (2) lectures ASIC consécutives sous le
+  premier seuil (54 °C) rétablissent le plancher de départ et
+  réinitialisent l'épisode.
+
+Le plancher ne tire jamais le ventilateur vers le bas : il ne fait que
+monter le minimum, l'autofan du firmware reste libre d'aller plus vite.
+`fanspeed`, `fanrpm` et `minFanSpeed` sont journalisés pour juger de
+l'effet. Tout vit dans les clés `fan_*` de la section
+`[miner.<nom>.regulation]`, et `fan_enabled = false` restaure le
+comportement d'avant la 2.3.
 
 ### Verdict de conformité
 
@@ -359,8 +461,8 @@ pour une suspicion précise, pas une étape de routine.
 ### Tests
 
 ```bash
-python3 -m unittest discover -s tests -q   # 416 tests unitaires (21 skips legacy)
-python3 tools/sim_e2e.py                   # 20 phases de bout en bout
+python3 -m unittest discover -s tests -q   # 496 tests unitaires (21 skips legacy)
+python3 tools/sim_e2e.py                   # 21 phases de bout en bout
 ```
 
 Ce sont des validations hors ligne/simulées, pas une validation sur un

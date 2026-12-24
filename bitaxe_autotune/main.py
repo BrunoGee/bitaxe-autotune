@@ -184,6 +184,7 @@ def main(argv=None):
                       webhook_url=alert_cfg.get("webhook_url"),
                       command=alert_cfg.get("command"),
                       repeat_alert_s=alert_cfg.get("repeat_alert_s", 3600),
+                      min_level=alert_cfg.get("min_level", "WARN"),
                       dry_run=args.no_apply)
 
     tuners = [MinerTuner(m, cfg["global"], alerter,

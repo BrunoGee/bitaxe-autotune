@@ -87,17 +87,38 @@ class AxeOSClient:
         """Return /api/system/info as a dict, or None on failure."""
         return self._request("/api/system/info")
 
-    def patch_settings(self, core_voltage_mv, frequency_mhz):
+    def patch_settings(self, core_voltage_mv, frequency_mhz, extra=None):
         """Apply frequency/coreVoltage live (no reboot). True on success.
 
         2.0.1: only PATCH /api/system is attempted. A 404 or
         {"error":"unknown route"} is a firmware mismatch and fails loudly;
         there is no legacy-route fallback.
+
+        2.3: `extra` merges additional fields into the SAME request (e.g.
+        the anticipative fan floor bundled with a climb probe), so the
+        miner never sees two PATCHes where one suffices.
         """
         payload = {"coreVoltage": int(core_voltage_mv),
                    "frequency": int(frequency_mhz)}
+        if extra:
+            payload.update(extra)
         return self._request(SETTINGS_PATH, method="PATCH",
                              payload=payload) is not None
+
+    def patch_fields(self, payload):
+        """PATCH arbitrary settings fields (v2.3 fan management).
+
+        Used for fields that must NOT be confused with a tuning change:
+        unlike patch_settings this never touches frequency/coreVoltage and
+        the caller is responsible for building the payload (fan keys only:
+        autofanspeed, temptarget, minFanSpeed, ...). True on success.
+        """
+        clean = {k: v for k, v in (payload or {}).items()
+                 if k not in ("frequency", "coreVoltage")}
+        if not clean:
+            return False
+        return self._request(SETTINGS_PATH, method="PATCH",
+                             payload=clean) is not None
 
     def restart(self):
         """Ask the miner to restart. True on success."""

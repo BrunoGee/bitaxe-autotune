@@ -340,8 +340,10 @@ class TestProtectiveRestartRecovery(unittest.TestCase):
         def get_info():
             nonlocal calls
             calls += 1
-            if calls == 2:
+            if calls == 3:
                 # Enter one loop iteration, then leave after that iteration.
+                # v2.3: call #2 is the startup fan-config verification
+                # read, so the first loop iteration is call #3.
                 tuner._halt.set()
             return readings(frequency=525, coreVoltage=1150)
 
