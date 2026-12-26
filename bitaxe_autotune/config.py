@@ -4,6 +4,7 @@ import copy
 import json
 import logging
 import math
+import re
 
 from .envelope import VALIDATED_KEYS, pair_violation
 
@@ -38,12 +39,28 @@ DEFAULT_GLOBAL = {
         "min_level": "WARN",
     },
     # HTTP client behaviour towards the miners (all configurable so a slow
-    # WiFi or a loaded miner can be accommodated without touching the code)
+    # WiFi or a loaded miner can be accommodated without touching the code).
+    # v2.4: the endpoint paths themselves are configurable too, so the
+    # daemon is not tied to the AxeOS/ESP-Miner route layout: another miner
+    # firmware can expose its own paths in the INI.
     "api": {
         "timeout_s": 10,
         "retries": 3,
         "retry_sleep_s": 2.0,
+        "info_path": "/api/system/info",
+        "settings_path": "/api/system",
+        "restart_path": "/api/system/restart",
+        "ws_path": "/api/ws",
     },
+    # v2.4: the daemon writes a secret-free copy of its effective config to
+    # <status_dir>/config.public.json (mode 0644) so `status.sh` can be run
+    # without sudo. Set false to disable.
+    "status_public_config": True,
+    # v2.4: defaults for tools/export-history.sh (remote and base path, e.g.
+    # "gdrive" and "bitaxe"). null = the tool refuses to guess and requires
+    # explicit arguments.
+    "export_remote": None,
+    "export_base_path": None,
 }
 
 # A safe preset is deliberately opt-in: a frequency/voltage pair that is
@@ -268,6 +285,53 @@ DEFAULT_REGULATION = {
     "fan_vr_decay": 0.30,
     "fan_return_reads": 2,
     "fan_startup_config": True,
+    # v2.4 hysteresis on the fan floor return: the floor goes back to
+    # fan_floor_pct only when ASIC < fan_return_ratio x asic_zone_low
+    # (0.85 x 60 = 51 C by default), so a reading hovering at the boost
+    # threshold no longer flaps the floor up and down every cycle.
+    "fan_return_ratio": 0.85,
+    # v2.4 minimum dwell of the floor: a DECREASE of the floor is blocked
+    # while it was last changed less than fan_min_dwell_s ago (a boost may
+    # still raise it if the conditions demand it).
+    "fan_min_dwell_s": 300,
+    # v2.4 VR freeze hysteresis: the ascent freeze engages at vr_freeze
+    # (82 C) and only releases below vr_unfreeze (80 C), so a VR hovering
+    # at 81-83 C does not flap the freeze every cycle.
+    "vr_unfreeze": 80.0,
+    # v2.4 rail-limited memory (RAM only, reset on daemon restart and on
+    # miner restart): after a 5V-rail backoff (hard min_input_v or soft
+    # input_margin_v) the probed frequency is remembered with its rail
+    # drop; no frequency above it is probed while the entry is active.
+    # An entry expires after rail_cooldown_s, or early when the window
+    # minimum input voltage is back above min_input_v + drop + 0.02 V.
+    # A probe accepted at that frequency clears the entry.
+    "rail_cooldown_s": 3600,
+    # v2.4 share-rejection watchdog smoothing: reject_confirm_cycles
+    # consecutive intervals above reject_rate_warn_pct (min reject_min_shares
+    # shares) are required before the point is flagged unstable. An
+    # interval overlapping API failures is ignored: neither counted nor
+    # resetting.
+    "reject_confirm_cycles": 3,
+    # v2.4 per-couple probe backoff: a quietly rejected (freq, volt) pair
+    # is not probed again before this long (default 3600 s = 1 h). It does
+    # NOT block the v2.2.0 voltage staircase (+climb_volt_step on a
+    # frequency-probe rejection), which targets a different pair.
+    "probe_reject_cooldown_s": 3600,
+    # v2.4 performance_non_conform alert rate-limit: emitted on entering
+    # the non-conform state, at most once per performance_alert_repeat_s
+    # while it persists, and immediately if the conformity ratio worsens
+    # by at least performance_alert_worsen_pts points since the last alert.
+    # The current ratio is always visible in --status (last_conformity_ratio).
+    "performance_alert_repeat_s": 3600,
+    "performance_alert_worsen_pts": 3.0,
+    # v2.4 opt-in voltage exploration at the frequency cap (default OFF):
+    # when the miner sits at max_frequency, probe +explore_volt_step_mv mV
+    # (same 98% certification), but only if the window minimum input
+    # voltage is >= explore_voltage_gate_v (rail margin actually measured,
+    # e.g. a cold room). The hard min_input_v ceiling is unchanged.
+    "explore_voltage_at_cap": False,
+    "explore_voltage_gate_v": 4.90,
+    "explore_volt_step_mv": 10,
 }
 
 MODES = ("climb", "hold", "thermal", "efficiency")
@@ -533,6 +597,72 @@ def build_config(raw):
         if reg["fan_return_reads"] < 1:
             raise ValueError(
                 f"miners[{i}]: regulation.fan_return_reads must be >= 1")
+        # v2.4 new regulation keys.
+        if not (0 < reg["vr_unfreeze"] <= reg["vr_freeze"]):
+            if "vr_unfreeze" in user_regulation:
+                raise ValueError(
+                    f"miners[{i}]: regulation.vr_unfreeze must lie in "
+                    f"(0, regulation.vr_freeze] ({reg['vr_freeze']:g} C)")
+            reg["vr_unfreeze"] = reg["vr_freeze"]
+            cfg["warnings"].append(
+                f"miners[{i}] ({entry['name']}, {entry['ip']}): "
+                f"regulation.vr_unfreeze lowered to "
+                f"{reg['vr_unfreeze']:g} °C to stay below "
+                f"regulation.vr_freeze ({reg['vr_freeze']:g} C)")
+        if not (0 < reg["fan_return_ratio"] <= 1):
+            raise ValueError(
+                f"miners[{i}]: regulation.fan_return_ratio must lie "
+                "in (0, 1]")
+        if not _finite_number(reg["fan_min_dwell_s"]) or \
+                reg["fan_min_dwell_s"] < 0:
+            raise ValueError(
+                f"miners[{i}]: regulation.fan_min_dwell_s must be a "
+                "finite number >= 0")
+        if not _finite_number(reg["rail_cooldown_s"]) or \
+                reg["rail_cooldown_s"] < 0:
+            raise ValueError(
+                f"miners[{i}]: regulation.rail_cooldown_s must be a "
+                "finite number >= 0")
+        if int(reg["reject_confirm_cycles"]) < 1:
+            raise ValueError(
+                f"miners[{i}]: regulation.reject_confirm_cycles must be "
+                "a whole number >= 1")
+        if not _finite_number(reg["probe_reject_cooldown_s"]) or \
+                reg["probe_reject_cooldown_s"] < 0:
+            raise ValueError(
+                f"miners[{i}]: regulation.probe_reject_cooldown_s must be "
+                "a finite number >= 0")
+        if not _finite_number(reg["performance_alert_repeat_s"]) or \
+                reg["performance_alert_repeat_s"] < 0:
+            raise ValueError(
+                f"miners[{i}]: regulation.performance_alert_repeat_s must "
+                "be a finite number >= 0")
+        if not _finite_number(reg["performance_alert_worsen_pts"]) or \
+                not 0 < reg["performance_alert_worsen_pts"] <= 50:
+            raise ValueError(
+                f"miners[{i}]: regulation.performance_alert_worsen_pts "
+                "must lie in (0, 50]")
+        if not isinstance(reg["explore_voltage_at_cap"], bool):
+            raise ValueError(
+                f"miners[{i}]: regulation.explore_voltage_at_cap must be "
+                "true or false")
+        if not _finite_number(reg["explore_voltage_gate_v"]) or \
+                not 0 < reg["explore_voltage_gate_v"] < 6:
+            raise ValueError(
+                f"miners[{i}]: regulation.explore_voltage_gate_v must be "
+                "a number in (0, 6) V")
+        if int(reg["explore_volt_step_mv"]) < 1:
+            raise ValueError(
+                f"miners[{i}]: regulation.explore_volt_step_mv must be "
+                "a whole number >= 1")
+        api_paths = cfg["global"]["api"]
+        for key in ("info_path", "settings_path", "restart_path",
+                    "ws_path"):
+            value = api_paths.get(key)
+            if (not isinstance(value, str) or not value.startswith("/")):
+                raise ValueError(
+                    f"global.api.{key} must be an absolute path "
+                    f"(starting with /), got {value!r}")
         vr_target = entry["thermal"].get("vr_target_temp")
         if vr_target is not None and (not _finite_number(vr_target)
                                       or vr_target <= 0):
@@ -866,3 +996,60 @@ def build_config(raw):
                 len(cfg["miners"]),
                 ", ".join(m["name"] for m in cfg["miners"]))
     return cfg
+
+
+# v2.4: keys that must never land in the public status copy of the config.
+# Matched case-insensitively on the key name; anything looking like a
+# credential is stripped, never renamed or masked.
+_SECRET_KEY_RE = re.compile(
+    r"(password|passwd|secret|token|wallet|credential|api[_-]?key"
+    r"|webhook|command)",
+    re.IGNORECASE)
+
+
+def _strip_secrets(node):
+    """Recursively remove every key whose name looks like a credential."""
+    if isinstance(node, dict):
+        return {k: _strip_secrets(v) for k, v in node.items()
+                if not _SECRET_KEY_RE.search(str(k))}
+    if isinstance(node, list):
+        return [_strip_secrets(v) for v in node]
+    return node
+
+
+def public_config_copy(cfg):
+    """Return a secret-free copy of a built config, writable as JSON.
+
+    Used for <status_dir>/config.public.json so `status.sh` can run without
+    sudo: the copy is a fully valid config (all defaults merged), minus
+    every credential-looking key (webhook_url, command, password, ...).
+    """
+    return {
+        "global": _strip_secrets(cfg["global"]),
+        "miners": [_strip_secrets(m) for m in cfg["miners"]],
+    }
+
+
+def write_public_config(cfg, status_dir, filename="config.public.json"):
+    """Write the sanitized config copy (mode 0644) next to the status files.
+
+    Returns the path written, or None when disabled/too risky. The copy is
+    regenerated by the daemon at every start, so it never goes stale.
+    """
+    import json as _json
+    import os as _os
+    if not cfg["global"].get("status_public_config", True):
+        return None
+    try:
+        _os.makedirs(status_dir, exist_ok=True)
+        path = _os.path.join(status_dir, filename)
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            _json.dump(public_config_copy(cfg), fh, indent=2,
+                       ensure_ascii=False)
+        _os.chmod(tmp, 0o644)
+        _os.replace(tmp, path)
+        return path
+    except OSError as err:
+        logger.warning("cannot write public config copy: %s", err)
+        return None

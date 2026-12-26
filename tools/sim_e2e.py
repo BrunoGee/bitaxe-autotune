@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """End-to-end simulation: fake AxeOS server + real MinerTuner thread.
 
-The twenty phases cover the safety/watchdog scenarios plus the v1.6.4/2.x
+The twenty-two phases cover the safety/watchdog scenarios plus the v1.6.4/2.x
 windowed-policy scenarios and one v1.7.0 autonomous-recovery scenario:
 higher-average acceptance, lower-average restore/hold, the New 81 °C VR latch
 after cooldown, Old rejected shares with no 1210 mV support, windowed
@@ -834,10 +834,15 @@ def main():
             "perf-old", (900, 1190), {"default": 1684}, expected=1836)
         wait_for(lambda: len(perf.performance.window.samples) >= 1,
                  "Old baseline never sampled")
+        # v2.4: reject_confirm_cycles=3 by default, so three consecutive
+        # bad intervals are needed before the point is flagged unstable.
         STATE["sharesAccepted"] = 100
-        STATE["sharesRejected"] = 10
+        for _ in range(3):
+            STATE["sharesRejected"] += 10
+            time.sleep(0.25)
         wait_for(lambda: perf.performance.hold,
-                 "Old rejected-share point did not latch")
+                 "Old rejected-share point did not latch after 3 bad "
+                 "intervals")
         time.sleep(0.3)
         patches = STATE["patches"][before[0]:]
         assert not patches, f"Old unstable point triggered PATCHes: {patches}"
@@ -914,7 +919,10 @@ def main():
             # huge verdict window: no frequency probe interferes with the
             # fan PATCH stream in this phase
             "performance": {"window_s": 3600, "min_samples": 40},
-            "regulation": {"fan_enabled": True},
+            # v2.4 fan_min_dwell_s (300 s default) would block the decay
+            # and the return below; this phase tests the v2.3 mechanics,
+            # the dwell itself is covered by the unit tests (test_v240).
+            "regulation": {"fan_enabled": True, "fan_min_dwell_s": 0},
         })
         m21["tuning"].update({"sample_interval_s": 0.1,
                               "hang_identical_reads": 100000,
@@ -986,6 +994,60 @@ def main():
         assert not fan_tuner.is_alive(), "fan tuner did not stop"
         print("phase 21 OK: startup alignment + 2 bounded boosts + "
               "VR-zone decay + return to the starting floor")
+
+        # Phase 22: v2.4 reject watchdog smoothing (reject_confirm_cycles=3
+        # by default). Two consecutive bad intervals must NOT flag the
+        # point, the third one must, an interval overlapping an API outage
+        # is ignored (neither counted nor resetting), a clean interval
+        # resets the counter, and the count is visible in the status JSON.
+        perf, perf_cfg, before = start_performance(
+            "perf-reject", (825, 1260), {"default": 1600})
+        wait_for(lambda: len(perf.performance.window.samples) >= 2,
+                 "reject phase never sampled")
+        # interval 1: 10 rejected of 100 new shares (10 % >> 1.5 %)
+        STATE["sharesAccepted"] += 90
+        STATE["sharesRejected"] += 10
+        wait_for(lambda: perf._reject_confirm_count == 1,
+                 "first bad interval was not counted")
+        assert not perf._rejects_unstable
+        # interval 2: still bad, but below the 3-cycle threshold
+        STATE["sharesAccepted"] += 90
+        STATE["sharesRejected"] += 10
+        wait_for(lambda: perf._reject_confirm_count == 2,
+                 "second bad interval was not counted")
+        time.sleep(0.35)
+        assert not perf._rejects_unstable, (
+            "two bad intervals flagged the point (threshold is 3)")
+        # an interval overlapping an API outage is ignored: neither counted
+        # nor resetting
+        perf._reject_outage_pending = True
+        STATE["sharesAccepted"] += 90
+        STATE["sharesRejected"] += 10
+        time.sleep(0.35)
+        assert perf._reject_confirm_count == 2, (
+            "outage-overlapping interval changed the confirmation count")
+        assert not perf._rejects_unstable
+        # interval 3: the threshold is reached, the point is flagged
+        STATE["sharesAccepted"] += 90
+        STATE["sharesRejected"] += 10
+        wait_for(lambda: perf._reject_confirm_count >= 3
+                 and perf._rejects_unstable,
+                 "third consecutive bad interval did not flag the point")
+        with open(os.path.join(perf_cfg["global"]["status_dir"],
+                               "perf-reject.json"), encoding="utf-8") as fh:
+            reject_status = json.load(fh)
+        assert reject_status["reject_confirm"]["cycles_required"] == 3
+        assert reject_status["reject_confirm"]["count"] >= 3, reject_status
+        # a clean interval resets the counter and the flag
+        STATE["sharesAccepted"] += 100
+        STATE["sharesRejected"] += 1
+        wait_for(lambda: perf._reject_confirm_count == 0,
+                 "clean interval did not reset the confirmation counter")
+        time.sleep(0.2)
+        assert not perf._rejects_unstable
+        stop_performance(perf)
+        print("phase 22 OK: reject_confirm_cycles=3, outage interval "
+              "ignored, count in status, clean interval resets")
     finally:
         for item in running_tuners:
             item.stop()

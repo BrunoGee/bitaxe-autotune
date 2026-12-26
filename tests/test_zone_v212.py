@@ -266,9 +266,10 @@ class TestQuietRejections(unittest.TestCase):
         pair, kind = t._next_probe_pair(
             now, {"vrTemp": 50, "temp": 50})
         self.assertEqual(pair, (725.0, 1240.0))
-        # After probe_retry_s the original pair may be probed again.
+        # After probe_reject_cooldown_s (v2.4 default 3600, fallback
+        # probe_retry_s) the original pair may be probed again.
         t.performance.rejected_pairs[(725.0, 1200.0)] = (
-            now - 1800.0 - 1.0)
+            now - 3600.0 - 1.0)
         t.performance.rejected_pairs.pop((725.0, 1220.0), None)
         t.performance.rejected_pairs.pop((725.0, 1240.0), None)
         t.performance.stair_pairs.pop((725.0, 1220.0), None)

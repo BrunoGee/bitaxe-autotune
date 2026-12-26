@@ -49,9 +49,21 @@ class TestExampleIniLoads(unittest.TestCase):
         cfg = load_ini_config(EXAMPLE)
         reg = cfg["miners"][0]["regulation"]
         self.assertEqual(reg["vr_freeze"], 82)
-        self.assertEqual(reg["resume_stability_s"], 1800)
+        self.assertEqual(reg["resume_stability_s"], 90)
         self.assertEqual(reg["refine_freq_step"], 10)
         self.assertEqual(reg["conform_min_ratio"], 0.98)
+        # v2.4 keys shipped in the example (hivan's real values)
+        self.assertEqual(reg["vr_unfreeze"], 80)
+        self.assertEqual(reg["fan_return_ratio"], 0.85)
+        self.assertEqual(reg["fan_min_dwell_s"], 300)
+        self.assertEqual(reg["rail_cooldown_s"], 3600)
+        self.assertEqual(reg["reject_confirm_cycles"], 3)
+        self.assertEqual(reg["probe_reject_cooldown_s"], 3600)
+        self.assertEqual(reg["performance_alert_repeat_s"], 3600)
+        self.assertEqual(reg["performance_alert_worsen_pts"], 3)
+        self.assertTrue(reg["explore_voltage_at_cap"])
+        self.assertEqual(reg["explore_voltage_gate_v"], 4.90)
+        self.assertEqual(reg["explore_volt_step_mv"], 10)
 
     def test_example_has_no_warnings(self):
         cfg = load_ini_config(EXAMPLE)

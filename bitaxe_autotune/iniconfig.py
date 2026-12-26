@@ -65,6 +65,18 @@ _GLOBAL_KEYS = {
     "api_timeout_s": (("api", "timeout_s"), "f"),
     "api_retries": (("api", "retries"), "i"),
     "api_retry_sleep_s": (("api", "retry_sleep_s"), "f"),
+    # v2.4: endpoint paths are configurable so the daemon is not tied to
+    # the AxeOS/ESP-Miner route layout (other miners = other paths).
+    "api_info_path": (("api", "info_path"), "s"),
+    "api_settings_path": (("api", "settings_path"), "s"),
+    "api_restart_path": (("api", "restart_path"), "s"),
+    "api_ws_path": (("api", "ws_path"), "s"),
+    # v2.4: daemon writes a secret-free config copy for passwordless status.
+    "status_public_config": ("status_public_config", "b"),
+    # v2.4: defaults for tools/export-history.sh (null = the tool refuses
+    # to guess and requires explicit arguments).
+    "export_remote": ("export_remote", "n"),
+    "export_base_path": ("export_base_path", "n"),
     "envelope_max_frequency": (("hard_envelope", "max_frequency"), "i"),
     "envelope_max_core_voltage": (("hard_envelope", "max_core_voltage"), "i"),
     "envelope_max_vr_temp": (("hard_envelope", "max_vr_temp"), "i"),

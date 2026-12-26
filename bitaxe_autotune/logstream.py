@@ -30,12 +30,13 @@ class LogStream(threading.Thread):
     """Streams /api/ws log lines and reports per-core hits."""
 
     def __init__(self, ip, password=None, on_result=None,
-                 reconnect_s=5.0, name="logstream"):
+                 reconnect_s=5.0, name="logstream", ws_path="/api/ws"):
         super().__init__(name=name, daemon=True)
         self.ip = ip
         self.password = password
         self.on_result = on_result
         self.reconnect_s = reconnect_s
+        self.ws_path = ws_path  # v2.4: configurable from global.api.ws_path
         self.connected_at = None
         self._halt = threading.Event()
 
@@ -59,7 +60,7 @@ class LogStream(threading.Thread):
 
         while not self._halt.is_set():
             try:
-                url = f"ws://{self.ip}/api/ws"
+                url = f"ws://{self.ip}{self.ws_path}"
                 ws = websocket.WebSocketApp(
                     url,
                     header=headers,

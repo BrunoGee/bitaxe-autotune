@@ -344,7 +344,9 @@ class TestRejectRate(unittest.TestCase):
         self.assertEqual(t.volt, 1180)  # support bump
 
     def test_healthy_rate_clears_the_flag(self):
-        t = make_tuner()
+        # reject_confirm_cycles=1 : sémantique legacy "1 intervalle suffit"
+        # (le défaut v2.4 = 3 est couvert dans test_v240.py)
+        t = make_tuner({"regulation": {"reject_confirm_cycles": 1}})
         t._check_rejects(readings(sharesAccepted=100, sharesRejected=0))
         t._check_rejects(readings(sharesAccepted=190, sharesRejected=10))
         self.assertTrue(t._rejects_unstable)

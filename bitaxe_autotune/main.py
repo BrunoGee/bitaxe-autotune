@@ -12,7 +12,7 @@ from logging.handlers import RotatingFileHandler
 
 from . import __version__
 from .alerts import Alerter
-from .config import load_config
+from .config import load_config, write_public_config
 from .status import format_simple_status
 from .tuner import MinerTuner
 
@@ -178,6 +178,13 @@ def main(argv=None):
     _setup_logging(cfg["global"])
     logger = logging.getLogger("main")
     _log_config_warnings(cfg)
+
+    # v2.4: write the secret-free config copy (status/config.public.json,
+    # mode 0644) so `status.sh` can be run without sudo; regenerated at
+    # every daemon start, so it never goes stale.
+    public_path = write_public_config(cfg, cfg["global"]["status_dir"])
+    if public_path:
+        logger.info("public config copy (no secrets): %s", public_path)
 
     alert_cfg = cfg["global"].get("alert", {})
     alerter = Alerter(cfg["global"]["status_dir"],

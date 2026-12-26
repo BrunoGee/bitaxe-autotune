@@ -88,12 +88,20 @@ class MinerTuner(threading.Thread):
         # nothing is sent to the miner (no PATCH, no restart, no snapshot)
         self.no_apply = bool(no_apply)
         api_cfg = global_cfg.get("api", {})
+        # v2.4: endpoint paths come from the config, not from the code, so
+        # the daemon is not tied to one miner firmware's route layout.
         self.api = AxeOSClient(miner_cfg["ip"],
                                password=miner_cfg.get("password"),
                                timeout=float(api_cfg.get("timeout_s", 10)),
                                retries=int(api_cfg.get("retries", 3)),
                                retry_sleep=float(
-                                   api_cfg.get("retry_sleep_s", 2.0)))
+                                   api_cfg.get("retry_sleep_s", 2.0)),
+                               info_path=str(api_cfg.get(
+                                   "info_path", "/api/system/info")),
+                               settings_path=str(api_cfg.get(
+                                   "settings_path", "/api/system")),
+                               restart_path=str(api_cfg.get(
+                                   "restart_path", "/api/system/restart")))
         self.limits = miner_cfg["limits"]
         self.validated = miner_cfg.get("validated")
         self.tuning = miner_cfg["tuning"]
@@ -125,7 +133,14 @@ class MinerTuner(threading.Thread):
             refine_tolerance=float(
                 self.regulation.get("refine_tolerance", 0.01)),
             probe_retry_s=float(
-                self.regulation.get("probe_retry_s", 1800)))
+                self.regulation.get("probe_retry_s", 1800)),
+            probe_reject_cooldown_s=(
+                None if self.regulation.get("probe_reject_cooldown_s") is None
+                else float(self.regulation["probe_reject_cooldown_s"])),
+            alert_repeat_s=float(
+                self.regulation.get("performance_alert_repeat_s", 3600)),
+            alert_worsen_pts=float(
+                self.regulation.get("performance_alert_worsen_pts", 3.0)))
         self.autonomy = AutonomyController(miner_cfg.get("autonomy", {}))
         if self.performance is not None:
             self.performance.automatic_recovery = self.autonomy.enabled
@@ -260,6 +275,18 @@ class MinerTuner(threading.Thread):
         self._fan_below_reads = 0
         self._fan_pending = None      # staged floor awaiting a PATCH
         self._fan_startup_done = False
+        # v2.4: floor dwell timer for fan_min_dwell_s (blocks decreases only)
+        self._fan_floor_since = _NEVER
+        # v2.4 rail-limited memory (RAM only): freq -> {"ts":, "chute":}.
+        # Reset on daemon restart (in-memory) and on miner restart (detected
+        # by a drop in uptimeSeconds in the run loop).
+        self._rail_limited = {}
+        self._prev_input_v = None
+        self._rail_window_min = None   # min input_v of the current window
+        self._last_uptime = None
+        # v2.4 reject-confirmation state (reject_confirm_cycles)
+        self._reject_confirm_count = 0
+        self._reject_outage_pending = False
 
     # ------------------------------------------------------------- helpers
 
@@ -588,6 +615,8 @@ class MinerTuner(threading.Thread):
     def _performance_reset(self):
         if self.performance is not None:
             self.performance.reset_measurement()
+        # v2.4: a fresh measurement window restarts the rail-window minimum
+        self._rail_window_min = None
 
     def _remember_best_climb(self, hashrate):
         """Remember the highest-hashrate settled, stable pair this run."""
@@ -610,6 +639,8 @@ class MinerTuner(threading.Thread):
         # The controller records the new candidate/restore state after the PATCH.
         self._climb_probe = None
         self._performance_invalidate("frequency/voltage adjustment")
+        # v2.4: the rail-window minimum restarts with the new pair
+        self._rail_window_min = None
         if self.efficiency is not None and not from_efficiency:
             # Safety actions, safe presets and legacy tuning invalidate the
             # current efficiency baseline and all of its measurement windows.
@@ -1145,8 +1176,12 @@ class MinerTuner(threading.Thread):
         """Track the green/orange boundary and the post-red resume timer.
 
         Called once per safety cycle with a valid VR reading (0 = unknown).
+        v2.4 hysteresis: the freeze engages at vr_freeze and only releases
+        below vr_unfreeze, so a VR hovering at the boundary (81-83 °C)
+        does not flap the freeze and its alert every cycle.
         """
         freeze = float(self.regulation.get("vr_freeze", 82))
+        unfreeze = float(self.regulation.get("vr_unfreeze", 80))
         if vr_temp <= 0:
             # Unknown VR reading: never let it count as stable green.
             self._vr_stable_since = None
@@ -1162,6 +1197,11 @@ class MinerTuner(threading.Thread):
                     level="WARN")
             self._vr_freeze_hold = True
             # Any orange or red reading restarts the resume timer.
+            self._vr_stable_since = None
+            return
+        if self._vr_freeze_hold and vr_temp >= unfreeze:
+            # v2.4 hysteresis band [vr_unfreeze, vr_freeze): the freeze
+            # stays engaged; no alert, no resume-timer progress.
             self._vr_stable_since = None
             return
         self._vr_zone = "green"
@@ -1185,6 +1225,67 @@ class MinerTuner(threading.Thread):
                 level="INFO")
 
     # ------------------------------------------------------------- checks
+
+    def _track_rail_window(self, voltage_in):
+        """v2.4: maintain the min input voltage of the current window and
+        the previous-cycle reading (for the rail-drop measurement)."""
+        if voltage_in > 0:
+            if self._rail_window_min is None:
+                self._rail_window_min = voltage_in
+            else:
+                self._rail_window_min = min(self._rail_window_min, voltage_in)
+            self._prev_input_v = voltage_in
+
+    def _note_rail_limit(self, voltage_in):
+        """v2.4: record the current frequency as rail-limited (RAM only).
+
+        The stored drop is the difference between the previous cycle's
+        rail and the current one, so the early-release test knows how much
+        margin the rail needs to recover.
+        """
+        if not voltage_in or not self._prev_input_v:
+            chute = 0.0
+        else:
+            chute = max(0.0, self._prev_input_v - voltage_in)
+        prev = self._rail_limited.get(float(self.freq))
+        if prev is not None:
+            chute = max(prev["chute"], chute)
+        self._rail_limited[float(self.freq)] = {
+            "ts": time.monotonic(), "chute": chute,
+            "rail_v": voltage_in,
+        }
+        logger.info(
+            "%s: rail-limited memory: %.0f MHz limited (drop %.3f V, "
+            "rail %.3f V), cooldown %.0f s",
+            self.cfg["name"], self.freq, chute, voltage_in,
+            float(self.regulation.get("rail_cooldown_s", 3600)))
+
+    def _rail_cap(self, now):
+        """v2.4: highest frequency still rail-limited, or None.
+
+        An entry is active while its cooldown runs, unless the window
+        minimum input voltage has recovered above min_input_v + drop + 0.02 V
+        (early release). Expired/released entries are dropped here.
+        """
+        min_v = float(self.limits["min_input_v"])
+        cooldown = float(self.regulation.get("rail_cooldown_s", 3600))
+        cap = None
+        for freq in sorted(self._rail_limited):
+            rec = self._rail_limited[freq]
+            recovered = (self._rail_window_min is not None
+                         and self._rail_window_min
+                         >= min_v + rec["chute"] + 0.02)
+            if recovered or now - rec["ts"] >= cooldown:
+                del self._rail_limited[freq]
+                if recovered:
+                    logger.info(
+                        "%s: rail-limited entry for %.0f MHz released "
+                        "early (window min rail %.3f V)",
+                        self.cfg["name"], freq, self._rail_window_min)
+                continue
+            if cap is None or freq > cap:
+                cap = freq
+        return cap
 
     def _margin_backoff(self, code, message, reason):
         """Back off in a soft margin, at most once per settle_s.
@@ -1246,9 +1347,13 @@ class MinerTuner(threading.Thread):
         power = float(power) if _finite_number(power) else 0.0
         voltage_in = (float(voltage_raw) / 1000.0  # mV -> V
                       if _finite_number(voltage_raw) else 0.0)
+        self._track_rail_window(voltage_in)
 
         if voltage_in and (voltage_in < self.limits["min_input_v"] or
                            voltage_in > self.limits["max_input_v"]):
+            if voltage_in < self.limits["min_input_v"]:
+                # v2.4: remember this frequency as rail-limited (RAM only).
+                self._note_rail_limit(voltage_in)
             self._backoff_freq(
                 f"5V rail {voltage_in:.3f} V outside "
                 f"{self.limits['min_input_v']:g}-{self.limits['max_input_v']:g} V")
@@ -1289,11 +1394,28 @@ class MinerTuner(threading.Thread):
         input_margin = float(self.limits.get("input_margin_v", 0))
         if (input_margin > 0 and voltage_in and
                 voltage_in < self.limits["min_input_v"] + input_margin):
-            return self._margin_backoff(
-                "input_voltage_margin",
-                f"5V rail {voltage_in:.3f} V within {input_margin:g} V of "
-                f"the {self.limits['min_input_v']:g} V minimum",
-                f"soft input-voltage margin at {voltage_in:.3f} V")
+            # v2.4 (décision 24/12, point 4): the soft input margin is a
+            # SILENT protective backoff - restore the last conform pair and
+            # re-baseline, no lock, no incident - exactly like a hard-rail
+            # backoff, plus the rail-limited memory. PIÈGE documenté dans
+            # config.example.ini : une marge élevée (ex. 5 V) fait reculer
+            # silencieusement sans alerte de verrou ; le plafond dur
+            # min_input_v reste le vrai seuil de protection.
+            self._note_rail_limit(voltage_in)
+            if (time.monotonic() - self._last_climb
+                    >= float(self.tuning.get("settle_s", 90))):
+                self._performance_reset()
+                self._backoff_freq(
+                    f"soft 5V rail margin at {voltage_in:.3f} V")
+                self.alerter.alert(
+                    self.cfg["name"], "input_voltage_margin",
+                    f"5V rail {voltage_in:.3f} V within {input_margin:g} V "
+                    f"of the {self.limits['min_input_v']:g} V minimum, "
+                    "backing off frequency (silent margin)",
+                    level="WARN")
+                return True
+            self._margin_hold = True
+            return False
         # v2.1.2: the old ASIC soft margin (temp_margin_c -> backoff at
         # max_temp - 3 C) is REPLACED by the explicit target zone. Between
         # asic_zone_low and asic_zone_high the point is held (no climb,
@@ -1466,19 +1588,26 @@ class MinerTuner(threading.Thread):
         return flat
 
     def _check_rejects(self, info):
-        """Watch the interval share-rejection rate.
+        """Watch the interval share-rejection rate (v2.4 lissé).
 
         A high rejection rate means the chip computes invalid hashes at
         the current frequency/voltage (typically undervolted for that
-        clock): shares are submitted but refused by the pool. The flag is
-        a protective signal only: it makes candidate windows untrusted
+        clock). v2.4: reject_confirm_cycles consecutive qualifying
+        intervals are required before the point is flagged unstable, so a
+        single noisy interval cannot trip the watchdog. An interval that
+        overlaps API failures is ignored: neither counted nor resetting
+        (the shares counters may span an outage). The flag is a protective
+        signal only: it makes candidate windows untrusted
         (rejects_unstable) and can latch the performance controller in
-        non-climb modes; a `reject_rate` alert is emitted (deduplicated
-        by the alerter). Returns False: this is a signal, not an action.
+        non-climb modes; a `reject_rate` alert is emitted once the count
+        reaches the threshold (deduplicated by the alerter). The current
+        count is visible in --status (reject_confirm.count).
+        Returns False: this is a signal, not an action.
         """
         self._rejects_unstable = False
         threshold = float(self.tuning.get("reject_rate_warn_pct", 1.5))
         if threshold <= 0:
+            self._reject_confirm_count = 0
             return False
         accepted = info.get("sharesAccepted")
         rejected = info.get("sharesRejected")
@@ -1491,15 +1620,26 @@ class MinerTuner(threading.Thread):
             # first sample, or the cumulative counter went backwards
             # (miner reboot): re-baseline silently
             self._last_shares = (accepted, rejected)
+            self._reject_confirm_count = 0
             return False
         d_acc = accepted - self._last_shares[0]
         d_rej = rejected - self._last_shares[1]
         self._last_shares = (accepted, rejected)
+        if self._reject_outage_pending:
+            # interval overlapping an API outage: ignored, not counted,
+            # and it does NOT reset the confirmation counter
+            self._reject_outage_pending = False
+            return False
         total = d_acc + d_rej
         if total < max(int(self.tuning.get("reject_min_shares", 5)), 1):
             return False  # too few shares in the interval to judge
         rate = d_rej * 100.0 / total
         if rate <= threshold:
+            self._reject_confirm_count = 0
+            return False
+        self._reject_confirm_count += 1
+        if self._reject_confirm_count < int(self.regulation.get(
+                "reject_confirm_cycles", 3)):
             return False
         self._rejects_unstable = True
         if (self.performance is not None
@@ -1509,8 +1649,9 @@ class MinerTuner(threading.Thread):
                 f"{self.volt:.0f} mV")
         self.alerter.alert(
             self.cfg["name"], "reject_rate",
-            f"{rate:.1f}% of shares rejected in the last interval "
-            f"({d_rej}/{total}), chip likely undervolted for "
+            f"{rate:.1f}% of shares rejected over "
+            f"{self._reject_confirm_count} consecutive intervals "
+            f"(last {d_rej}/{total}), chip likely undervolted for "
             f"{self.freq:.0f} MHz", level="WARN")
         return False
 
@@ -1778,6 +1919,9 @@ class MinerTuner(threading.Thread):
                 requested_pair, decision.action, True)
             if decision.action == "candidate":
                 self._ceiling_backoffs = 0
+                # v2.4: a probe ACCEPTED at a rail-limited frequency clears
+                # the rail-limited entry for that frequency.
+                self._rail_limited.pop(float(requested_pair[0]), None)
             return
         self.freq, self.volt = previous_pair
         self.performance.note_apply(
@@ -1894,7 +2038,30 @@ class MinerTuner(threading.Thread):
         else:
             step = explore_step
         new_freq = min(self.freq + step, max_freq)
+        # v2.4 rail-limited memory: while a frequency is rail-limited, no
+        # probe above it is proposed and the voltage staircase is not armed.
+        rail_cap = self._rail_cap(now)
+        if rail_cap is not None and new_freq > rail_cap:
+            new_freq = min(new_freq, rail_cap)
         if new_freq <= self.freq:
+            # v2.4 opt-in: at the frequency cap, explore the voltage upward
+            # (+explore_volt_step_mv) but only with a measured rail margin
+            # (window min input_v >= explore_voltage_gate_v) and never
+            # above max_core_voltage. Same 98% certification as any probe.
+            if (bool(self.regulation.get("explore_voltage_at_cap", False))
+                    and self.cfg["mode"] == "climb"
+                    and not self._vr_ascent_blocked()
+                    and self.volt + int(self.regulation.get(
+                        "explore_volt_step_mv", 10))
+                    <= self._limit("max_core_voltage")
+                    and self._rail_window_min is not None
+                    and self._rail_window_min >= float(self.regulation.get(
+                        "explore_voltage_gate_v", 4.90))):
+                cap_pair = (float(self.freq),
+                            float(self.volt + int(self.regulation.get(
+                                "explore_volt_step_mv", 10))))
+                if not self.performance.is_on_cooldown(cap_pair, now):
+                    return cap_pair, "cap_volt"
             return None, None
         new_volt = self.volt
         if self.curve is not None:
@@ -1915,7 +2082,11 @@ class MinerTuner(threading.Thread):
             # Gain-only and refinement rejections do not arm the stairs:
             # more voltage would not make a stable-but-slower point any
             # faster, so they keep the plain cooldown.
-            if self._stair_armed(candidate, now):
+            # v2.4: while the current frequency is rail-limited the
+            # staircase stays disarmed (raising voltage on a starved rail
+            # would only deepen the drop).
+            if (self._stair_armed(candidate, now)
+                    and not (rail_cap is not None and self.freq >= rail_cap)):
                 candidate = self._staircase_candidate(new_freq, new_volt,
                                                        now)
                 if candidate is None:
@@ -2113,6 +2284,16 @@ class MinerTuner(threading.Thread):
         vr_zone_low = float(self.regulation.get("vr_zone_low", 80))
         vr_freeze = float(self.regulation.get("vr_freeze", 82))
         in_vr_zone = vr is not None and vr_zone_low <= vr < vr_freeze
+        # v2.4: the floor returns to start only when ASIC < fan_return_ratio
+        # x asic_zone_low (0.85 x 60 = 51 C), not at the boost threshold
+        # (54 C): hysteresis so a hovering ASIC does not flap the floor.
+        zone_low = float(self.regulation.get("asic_zone_low", 60))
+        ret_th = (float(self.regulation.get("fan_return_ratio", 0.85))
+                  * zone_low)
+        # v2.4: fan_min_dwell_s blocks DECREASES of the floor for this long
+        # after the last change (a boost can still raise it meanwhile).
+        dwell = float(self.regulation.get("fan_min_dwell_s", 300))
+        now = time.monotonic()
 
         new_floor = self._fan_floor
         reason = ""
@@ -2147,7 +2328,7 @@ class MinerTuner(threading.Thread):
                     reason = (f"ASIC {temp:.1f}C >= {threshold:.0f}C: boost "
                               f"{self._fan_boosts_done}/2, floor "
                               f"{new_floor:.0f}%")
-            if temp < th_low:
+            if temp < ret_th:
                 self._fan_below_reads += 1
                 if (self._fan_below_reads >= int(self.regulation.get(
                         "fan_return_reads", 2))
@@ -2156,17 +2337,26 @@ class MinerTuner(threading.Thread):
                     self._fan_boosts_done = 0
                     self._fan_boost_armed_low = False
                     self._fan_boost_armed_high = False
-                    reason = (f"ASIC back under {th_low:.0f}C: floor "
+                    reason = (f"ASIC back under {ret_th:.0f}C: floor "
                               f"returns to {start_floor:.0f}%")
             else:
                 self._fan_below_reads = 0
 
+        # v2.4 fan_min_dwell_s: a floor decrease is blocked while the last
+        # change is younger than the dwell; increases (boosts) are exempt.
+        if (new_floor < self._fan_floor - 0.5
+                and now - self._fan_floor_since < dwell):
+            new_floor = self._fan_floor
+            reason = ""
+
         if reason:
             self._fan_floor = new_floor
+            self._fan_floor_since = now
             self._fan_pending = {"minFanSpeed": int(round(new_floor))}
-            logger.info("%s: fan floor -> %.0f%% (%s; measured fanspeed "
-                        "%.1f%%, fanrpm %s, minFanSpeed %s)",
+            logger.info("%s: fan floor -> %.0f%% (%s; VR %s C, measured "
+                        "fanspeed %.1f%%, fanrpm %s, minFanSpeed %s)",
                         self.cfg["name"], new_floor, reason,
+                        f"{vr:.0f}" if vr is not None else "?",
                         fanspeed if fanspeed is not None else -1,
                         info.get("fanrpm"), info.get("minFanSpeed"))
 
@@ -2234,6 +2424,8 @@ class MinerTuner(threading.Thread):
             "vr_regulation": {
                 "zone": self._vr_zone,
                 "vr_freeze_c": float(self.regulation.get("vr_freeze", 82)),
+                "vr_unfreeze_c": float(
+                    self.regulation.get("vr_unfreeze", 80)),
                 "ascent_blocked": self._vr_ascent_blocked(),
                 "resume_pending": self._vr_resume_pending,
                 "stability_s": (
@@ -2241,6 +2433,20 @@ class MinerTuner(threading.Thread):
                     else round(time.monotonic() - self._vr_stable_since)),
                 "cooldown_remaining_s": max(
                     0, int(self._vr_cooldown_until - time.monotonic())),
+            },
+            # v2.4: rail-limited memory (RAM only) and reject confirmation
+            "rail_limited": [
+                {"frequency_mhz": freq,
+                 "since_s": round(time.monotonic() - rec["ts"]),
+                 "rail_drop_v": round(rec["chute"], 3),
+                 "rail_v": round(rec["rail_v"], 3)}
+                for freq, rec in sorted(self._rail_limited.items())
+            ],
+            "rail_window_min_v": self._rail_window_min,
+            "reject_confirm": {
+                "count": self._reject_confirm_count,
+                "cycles_required": int(
+                    self.regulation.get("reject_confirm_cycles", 3)),
             },
             "zones_v212": {
                 "vr_zone_c": [
@@ -2266,6 +2472,14 @@ class MinerTuner(threading.Thread):
                 "fanrpm": info.get("fanrpm"),
                 "min_fan_speed": info.get("minFanSpeed"),
                 "temptarget": info.get("temptarget"),
+                # v2.4
+                "return_ratio": float(
+                    self.regulation.get("fan_return_ratio", 0.85)),
+                "min_dwell_s": float(
+                    self.regulation.get("fan_min_dwell_s", 300)),
+                "floor_age_s": (None if self._fan_floor_since == _NEVER
+                                else round(time.monotonic()
+                                           - self._fan_floor_since)),
             },
             "safe_mode": self._safe_mode_active,
             "safe_configured": bool(
@@ -2373,7 +2587,9 @@ class MinerTuner(threading.Thread):
                 self.cfg["ip"], password=self.cfg.get("password"),
                 on_result=lambda asic, core, sub: self.watcher.add(
                     core, asic_id=asic),
-                name=f"log-{self.cfg['name']}")
+                name=f"log-{self.cfg['name']}",
+                ws_path=str(self.global_cfg.get("api", {}).get(
+                    "ws_path", "/api/ws")))
             self.stream.start()
 
         startup_info = self.api.get_info() or {}
@@ -2388,6 +2604,9 @@ class MinerTuner(threading.Thread):
             info = self.api.get_info()
             if info is None:
                 self._api_failures += 1
+                # v2.4: the next reject interval overlaps this outage and
+                # must be ignored by the reject-confirmation counter
+                self._reject_outage_pending = True
                 now = time.monotonic()
                 if self.efficiency is not None:
                     # Never average samples across an API outage.
@@ -2433,6 +2652,20 @@ class MinerTuner(threading.Thread):
                                 self.cfg["name"])
                 self._state = "running"
                 self._api_failures = 0
+                # v2.4: a drop in uptimeSeconds means the miner rebooted;
+                # RAM-only memories (rail-limited) reset with it
+                uptime = info.get("uptimeSeconds")
+                if _finite_number(uptime):
+                    uptime = float(uptime)
+                    if (self._last_uptime is not None
+                            and uptime < self._last_uptime):
+                        if self._rail_limited:
+                            logger.info(
+                                "%s: miner restarted (uptime %.0f s < "
+                                "%.0f s): rail-limited memory cleared",
+                                self.cfg["name"], uptime, self._last_uptime)
+                        self._rail_limited.clear()
+                    self._last_uptime = uptime
                 self._maybe_autodetect_cores(info)
                 self._bind_curve_identity(info)
                 # A protective restart always returns to the configured start

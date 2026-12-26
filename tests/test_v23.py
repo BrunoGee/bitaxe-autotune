@@ -263,9 +263,9 @@ class TestFanVrRule(unittest.TestCase):
         t._fan_startup_done = True
         t._fan_floor = 45.0
         t._fan_boosts_done = 2
-        t._fan_evaluate(readings(temp=53.0, fanspeed=40.0))
+        t._fan_evaluate(readings(temp=50.0, fanspeed=40.0))  # < 0.85 x 60 = 51 C (v2.4)
         self.assertEqual(t._fan_floor, 45.0)  # one reading is not enough
-        t._fan_evaluate(readings(temp=53.0, fanspeed=40.0))
+        t._fan_evaluate(readings(temp=50.0, fanspeed=40.0))  # < 0.85 x 60 = 51 C (v2.4)
         self.assertEqual(t._fan_floor, 20.0)
         self.assertEqual(t._fan_boosts_done, 0)
         self.assertEqual(t._fan_pending, {"minFanSpeed": 20})
@@ -278,9 +278,9 @@ class TestFanVrRule(unittest.TestCase):
         t._fan_boosts_done = 2
         t._fan_boost_armed_low = True
         t._fan_boost_armed_high = True
-        t._fan_evaluate(readings(temp=53.0, fanspeed=40.0))
+        t._fan_evaluate(readings(temp=50.0, fanspeed=40.0))  # < 0.85 x 60 = 51 C (v2.4)
         t._fan_evaluate(readings(temp=55.0, fanspeed=40.0))
-        t._fan_evaluate(readings(temp=53.0, fanspeed=40.0))
+        t._fan_evaluate(readings(temp=50.0, fanspeed=40.0))  # < 0.85 x 60 = 51 C (v2.4)
         self.assertEqual(t._fan_floor, 45.0)
 
     def test_status_publishes_the_fan_state(self):

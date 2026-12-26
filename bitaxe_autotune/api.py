@@ -25,18 +25,29 @@ import urllib.request
 
 logger = logging.getLogger(__name__)
 
-SETTINGS_PATH = "/api/system"
+# v2.4: default AxeOS paths; every instance can override them from the
+# config (global.api.*_path) so other miner firmwares are supported.
+DEFAULT_INFO_PATH = "/api/system/info"
+DEFAULT_SETTINGS_PATH = "/api/system"
+DEFAULT_RESTART_PATH = "/api/system/restart"
+# backward-compatible alias (tests and older scripts import it)
+SETTINGS_PATH = DEFAULT_SETTINGS_PATH
 
 
 class AxeOSClient:
-    """Small retrying HTTP client for one Bitaxe."""
+    """Small retrying HTTP client for one miner."""
 
     def __init__(self, ip, password=None, timeout=10, retries=3,
-                 retry_sleep=2.0):
+                 retry_sleep=2.0, info_path=DEFAULT_INFO_PATH,
+                 settings_path=DEFAULT_SETTINGS_PATH,
+                 restart_path=DEFAULT_RESTART_PATH):
         self.base = f"http://{ip}"
         self.timeout = timeout
         self.retries = retries
         self.retry_sleep = retry_sleep
+        self.info_path = info_path
+        self.settings_path = settings_path
+        self.restart_path = restart_path
         self.headers = {"Content-Type": "application/json"}
         self._last_unknown_route = False
         if password:
@@ -84,8 +95,8 @@ class AxeOSClient:
         return None
 
     def get_info(self):
-        """Return /api/system/info as a dict, or None on failure."""
-        return self._request("/api/system/info")
+        """Return the configured info endpoint as a dict, or None."""
+        return self._request(self.info_path)
 
     def patch_settings(self, core_voltage_mv, frequency_mhz, extra=None):
         """Apply frequency/coreVoltage live (no reboot). True on success.
@@ -102,7 +113,7 @@ class AxeOSClient:
                    "frequency": int(frequency_mhz)}
         if extra:
             payload.update(extra)
-        return self._request(SETTINGS_PATH, method="PATCH",
+        return self._request(self.settings_path, method="PATCH",
                              payload=payload) is not None
 
     def patch_fields(self, payload):
@@ -117,9 +128,9 @@ class AxeOSClient:
                  if k not in ("frequency", "coreVoltage")}
         if not clean:
             return False
-        return self._request(SETTINGS_PATH, method="PATCH",
+        return self._request(self.settings_path, method="PATCH",
                              payload=clean) is not None
 
     def restart(self):
         """Ask the miner to restart. True on success."""
-        return self._request("/api/system/restart", method="POST") is not None
+        return self._request(self.restart_path, method="POST") is not None

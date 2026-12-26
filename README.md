@@ -1,4 +1,4 @@
-# bitaxe-autotune 2.3.0
+# bitaxe-autotune 2.4.0
 
 Autonomous tuning daemon for Bitaxe Gamma (BM1370) miners running AxeOS /
 ESP-Miner v2.15.x. It continuously searches the best stable
@@ -55,6 +55,74 @@ cooldown: 800/1150 collapses -> 800/1170 -> 800/1190... capped by
 ceiling is reached the conform point simply holds. Rejections that are
 NOT under-voltage signatures (stable but not faster, failed refinement)
 keep the plain cooldown: more voltage would not help them.
+
+### What's new in v2.4.0
+
+**Generic by design.** The daemon is no longer Bitaxe/Pi-specific in code:
+no value is hardcoded anymore, everything lives in the commented INI
+(`config.example.ini`), and the API endpoints themselves are configurable
+(`api_info_path`, `api_settings_path`, `api_restart_path`, `api_ws_path`),
+so another firmware with other routes, or another host, works unchanged.
+The values shipped in the example INI are a real, validated config.
+
+**Rail-limited memory (RAM only).** When the 5 V rail drops under
+`min_input_v` (or into the soft `input_margin_v` band), the current
+frequency is remembered as rail-limited: no probe above it and no voltage
+staircase while the entry is active. The memory lives in RAM only, resets
+on daemon restart AND on miner restart (detected via `uptimeSeconds`),
+expires after `rail_cooldown_s` (1 h), releases early when the window
+minimum rail recovers above `min_input_v + drop + 0.02 V`, and is cleared
+by any probe accepted at that frequency. Visible in `--status`
+(`rail_limited`, `rail_window_min_v`).
+
+**Hysteresis everywhere a sensor hovers.** VR freeze now releases only
+below `vr_unfreeze` (80 °C) instead of at the freeze threshold (82 °C), so
+a VR oscillating at 81-83 °C no longer flaps the freeze and its alert
+every cycle. The fan floor returns to its start value only when the ASIC
+drops under `fan_return_ratio x asic_zone_low` (0.85 x 60 = 51 °C, not the
+54 °C boost threshold), and `fan_min_dwell_s` (300 s) blocks floor
+*decreases* for that long after the last change (boosts can still raise
+it). The `vrTemp` is now in every fan log line.
+
+**Smoothed rejection watchdog.** `reject_confirm_cycles` (3) consecutive
+intervals above `reject_rate_warn_pct` (min `reject_min_shares` shares)
+are required before a point is flagged unstable; an interval overlapping
+an API outage is ignored (neither counted nor resetting). The counter is
+in `--status` (`reject_confirm.count`).
+
+**Per-rejected-couple cooldown.** `probe_reject_cooldown_s` (1 h): a
+rejected (frequency, voltage) pair is not probed again before the delay.
+The mrv777 voltage staircase (+`climb_volt_step`) is NOT blocked: it moves
+to a different couple.
+
+**Rate-limited non-conform alerts.** `performance_non_conform` is emitted
+on entering the state, then at most once per `performance_alert_repeat_s`
+(1 h), and immediately if the conformity ratio worsens by at least
+`performance_alert_worsen_pts` (3 pts). The verdict itself is never gated;
+the current ratio is always in `--status`
+(`performance.last_conformity_ratio`).
+
+**Opt-in voltage exploration at the frequency cap.**
+`explore_voltage_at_cap` (off in code, enabled for Bitaxe in the shipped
+INI): when the miner sits at `max_frequency`, probe
+`+explore_volt_step_mv` (10 mV), but only if the window minimum rail is at
+least `explore_voltage_gate_v` (4.90 V, i.e. a really measured margin,
+e.g. a cool room). Same 98 % certification, hard 4.8 V ceiling unchanged.
+
+**`status.sh` without sudo.** The daemon writes a sanitized copy of the
+config (`status/config.public.json`, mode 0644, every credential-looking
+key stripped: passwords, webhook URLs, alert commands, tokens, wallets)
+that `status.sh` falls back to when the real config is not readable.
+
+**Generic history export.** `tools/export-history.sh` takes the remote and
+base path as an argument or from the INI (`export_remote` /
+`export_base_path`) and refuses to run when neither is set: no hardcoded
+`gdrive:bitaxe` anymore, any rclone remote works.
+
+**Documented trap.** `input_margin_v > 0` is a SILENT backoff (no lock, no
+incident, just a WARN alert and the rail-limited memory): a 5 V margin
+would silently back off from 9.8 V. The hard ceiling stays `min_input_v`.
+This trap is documented in the INI and here.
 
 ### What's new in v2.3.0
 
@@ -227,8 +295,8 @@ routine step.
 ### Tests
 
 ```bash
-python3 -m unittest discover -s tests -q   # 496 unit tests (21 legacy skips)
-python3 tools/sim_e2e.py                   # 21 end-to-end simulation phases
+python3 -m unittest discover -s tests -q   # 536 unit tests (21 legacy skips)
+python3 tools/sim_e2e.py                   # 22 end-to-end simulation phases
 ```
 
 All of these are offline/simulated validations, not a validation on a real
@@ -282,6 +350,80 @@ plafond est atteint le point conforme se tient simplement. Les rejets qui
 ne sont PAS des signatures de sous-tension (stable mais pas plus rapide,
 affinage échoué) gardent le cooldown simple : plus de tension n'y
 changerait rien.
+
+### Nouveautés v2.4.0
+
+**Générique par conception.** Le daemon n'a plus de valeurs en dur dans
+le code : tout passe par l'INI commentée (`config.example.ini`), et même
+les endpoints de l'API sont configurables (`api_info_path`,
+`api_settings_path`, `api_restart_path`, `api_ws_path`) : un autre
+firmware avec d'autres routes, ou une autre machine, fonctionne sans
+changer le code. Les valeurs livrées dans l'exemple sont une vraie config
+validée.
+
+**Mémoire rail-limited (RAM seule).** Quand le rail 5 V passe sous
+`min_input_v` (ou dans la bande souple `input_margin_v`), la fréquence
+courante est mémorisée comme rail-limitée : aucune sonde au-dessus, aucun
+escalier de tension tant que l'entrée est active. La mémoire est
+seulement en RAM, remise à zéro au restart du daemon ET au restart du
+mineur (détecté via `uptimeSeconds`), expire après `rail_cooldown_s`
+(1 h), levée anticipée quand le min du rail sur la fenêtre remonte au-dessus
+de `min_input_v + chute + 0,02 V`, et effacée par toute sonde acceptée à
+cette fréquence. Visible dans `--status` (`rail_limited`,
+`rail_window_min_v`).
+
+**Hystérésis partout où un capteur oscille.** Le gel VR ne se lève plus
+qu'en dessous de `vr_unfreeze` (80 °C) au lieu du seuil de gel (82 °C) :
+un VR qui oscille à 81-83 °C ne fait plus battre le gel et son alerte à
+chaque cycle. Le plancher ventilateur ne revient à sa valeur de départ que
+quand l'ASIC passe sous `fan_return_ratio x asic_zone_low`
+(0,85 x 60 = 51 °C, pas le seuil de boost 54 °C), et `fan_min_dwell_s`
+(300 s) bloque les *baisses* du plancher pendant ce temps après le dernier
+changement (un boost peut encore le monter entre-temps). Le `vrTemp` est
+maintenant dans chaque ligne de log ventilateur.
+
+**Watchdog de rejets lissé.** `reject_confirm_cycles` (3) intervalles
+consécutifs au-dessus de `reject_rate_warn_pct` (min `reject_min_shares`
+shares) sont requis avant de flaguer un point instable ; un intervalle
+chevauchant une panne API est ignoré (ni compté ni remis à zéro). Le
+compteur est dans `--status` (`reject_confirm.count`).
+
+**Cooldown par couple rejeté.** `probe_reject_cooldown_s` (1 h) : un
+couple (fréquence, tension) refusé n'est plus re-sondé avant ce délai.
+L'escalier de tension mrv777 (+`climb_volt_step`) n'est PAS bloqué : il
+passe à un couple différent.
+
+**Alertes non-conformes cadencées.** `performance_non_conform` est émise
+à l'entrée dans l'état, puis au plus une fois par
+`performance_alert_repeat_s` (1 h), et immédiatement si le ratio de
+conformité baisse d'au moins `performance_alert_worsen_pts` (3 points).
+Le verdict lui-même n'est jamais filtré ; le ratio courant est toujours
+dans `--status` (`performance.last_conformity_ratio`).
+
+**Exploration de tension au plafond de fréquence (opt-in).**
+`explore_voltage_at_cap` (off dans le code, activée pour les Bitaxe dans
+l'INI livrée) : quand le mineur est à `max_frequency`, sonde de
+`+explore_volt_step_mv` (10 mV), mais seulement si le min du rail sur la
+fenêtre est au moins `explore_voltage_gate_v` (4,90 V, donc une marge
+réellement mesurée, ex. pièce fraîche). Certification 98 % identique,
+plafond dur 4,8 V inchangé.
+
+**`status.sh` sans sudo.** Le daemon écrit une copie sanitizée de la
+config (`status/config.public.json`, mode 0644, toutes les clés
+ressemblant à un secret retirées : mots de passe, URLs de webhook,
+commandes d'alerte, tokens, wallets) que `status.sh` utilise en repli
+quand la vraie config n'est pas lisible.
+
+**Export d'historique générique.** `tools/export-history.sh` prend le
+remote et le chemin de base en argument ou depuis l'INI (`export_remote` /
+`export_base_path`) et refuse de tourner si aucun des deux n'est renseigné
+: plus de `gdrive:bitaxe` en dur, tout remote rclone fonctionne.
+
+**Piège documenté.** `input_margin_v > 0` est un recul SILENCIEUX (pas de
+verrou, pas d'incident, juste une alerte WARN et la mémoire rail-limited)
+: une marge de 5 V ferait reculer silencieusement dès 9,8 V. Le vrai
+plafond de protection reste `min_input_v`. Ce piège est documenté dans
+l'INI et ici.
 
 ### Nouveautés v2.3.0
 
@@ -461,8 +603,8 @@ pour une suspicion précise, pas une étape de routine.
 ### Tests
 
 ```bash
-python3 -m unittest discover -s tests -q   # 496 tests unitaires (21 skips legacy)
-python3 tools/sim_e2e.py                   # 21 phases de bout en bout
+python3 -m unittest discover -s tests -q   # 536 tests unitaires (21 skips legacy)
+python3 tools/sim_e2e.py                   # 22 phases de bout en bout
 ```
 
 Ce sont des validations hors ligne/simulées, pas une validation sur un

@@ -191,7 +191,10 @@ class HashrateController:
                  conform_min_ratio: float = 0.98,
                  collapse_ratio: float = 0.85,
                  refine_tolerance: float = 0.01,
-                 probe_retry_s: float = 1800):
+                 probe_retry_s: float = 1800,
+                 probe_reject_cooldown_s: Optional[float] = None,
+                 alert_repeat_s: float = 3600,
+                 alert_worsen_pts: float = 3.0):
         self.window_s = float(window_s)
         self.min_samples = int(min_samples)
         self.min_gain_ratio = float(min_gain_ratio)
@@ -210,6 +213,17 @@ class HashrateController:
         # v2.1.2: quietly rejected probe pairs wait out this cooldown
         # before they may be probed again.
         self.probe_retry_s = float(probe_retry_s)
+        # v2.4: dedicated per-rejected-couple cooldown (probe_reject_cooldown_s);
+        # when null, probe_retry_s is used (backward compatible).
+        self.probe_reject_cooldown_s = (None if probe_reject_cooldown_s is None
+                                        else float(probe_reject_cooldown_s))
+        # v2.4: performance_non_conform alert rate-limit state
+        self.alert_repeat_s = float(alert_repeat_s)
+        self.alert_worsen_pts = float(alert_worsen_pts)
+        self._nc_was_non_conform = False
+        self._nc_last_alert_ratio: Optional[float] = None
+        self._nc_last_alert_ts: Optional[float] = None
+        self.last_conformity_ratio: Optional[float] = None
         self.rejected_pairs: Dict[Pair, float] = {}
         # v2.2.0: pairs rejected for under-voltage (collapse or
         # non-conformity) arm the mrv777 voltage staircase; gain-only
@@ -277,10 +291,43 @@ class HashrateController:
 
     def is_on_cooldown(self, pair: Pair, now: float) -> bool:
         """v2.1.2: a quietly rejected pair is not probed again until its
-        cooldown expires."""
+        cooldown expires. v2.4: the cooldown duration is
+        probe_reject_cooldown_s when set, else probe_retry_s."""
         pair = (float(pair[0]), float(pair[1]))
         t = self.rejected_pairs.get(pair)
-        return t is not None and (now - t) < self.probe_retry_s
+        if t is None:
+            return False
+        cooldown = (self.probe_reject_cooldown_s
+                    if self.probe_reject_cooldown_s is not None
+                    else self.probe_retry_s)
+        return (now - t) < cooldown
+
+    def nc_gate(self, ratio: float, now: float) -> bool:
+        """v2.4: should a performance_non_conform alert be emitted now?
+
+        Emitted on entering the non-conform state, at most once per
+        alert_repeat_s while it persists, and immediately when the ratio
+        worsens by at least alert_worsen_pts points since the last alert.
+        The verdict itself is NOT gated: non-conform windows are never
+        certified, whatever the alert policy.
+        """
+        non_conform = ratio < self.conform_min_ratio
+        emit = False
+        if non_conform:
+            if not self._nc_was_non_conform:
+                emit = True  # state change: conform -> non_conform
+            elif (self._nc_last_alert_ts is None
+                    or now - self._nc_last_alert_ts >= self.alert_repeat_s):
+                emit = True  # periodic reminder while it persists
+            elif (self._nc_last_alert_ratio is not None
+                    and ratio <= self._nc_last_alert_ratio
+                    - self.alert_worsen_pts / 100.0):
+                emit = True  # significant worsening since the last alert
+        if emit:
+            self._nc_last_alert_ratio = ratio
+            self._nc_last_alert_ts = now
+        self._nc_was_non_conform = non_conform
+        return emit
 
     def resume(self) -> None:
         """Release an autonomous hold and start a fresh baseline.
@@ -377,10 +424,16 @@ class HashrateController:
                          event_level: Optional[str] = None,
                          quiet: bool = False,
                          now: Optional[float] = None,
-                         stair: bool = False) -> Decision:
+                         stair: bool = False,
+                         nc_ratio: Optional[float] = None) -> Decision:
         pair = (float(pair[0]), float(pair[1]))
         if unstable:
             self.unstable_pair = pair
+        # v2.4: rate-limit the performance_non_conform alert (state change,
+        # 1/h, worsening >= alert_worsen_pts). The verdict is unchanged.
+        if (event_code == "performance_non_conform" and nc_ratio is not None
+                and not self.nc_gate(nc_ratio, now if now is not None else 0.0)):
+            event_code = None
         # v2.1.2 quiet path: an ordinary probe rejection is not an
         # incident. The rejected pair goes on cooldown, the conform point
         # is restored and tuning simply continues - no hold, no autonomy
@@ -391,8 +444,8 @@ class HashrateController:
                 if stair:
                     self.stair_pairs[pair] = float(now)
             self.evaluation_kind = None
-            event = Event(
-                event_code or "performance_reject",
+            event = None if event_code is None else Event(
+                event_code,
                 f"{pair[0]:.0f} MHz / {pair[1]:.0f} mV: {reason}",
                 event_level or "INFO",
                 {"result": result.to_dict(),
@@ -411,7 +464,8 @@ class HashrateController:
                 return Decision(
                     apply=target, action="restore_continue",
                     reason=f"restore last conform pair after {reason}",
-                    message=message, events=[event],
+                    message=message,
+                    events=[event] if event is not None else [],
                     result=result.to_dict(),
                     unstable_pair=pair if unstable else None)
             # Nothing better to restore to: stay on the measured pair and
@@ -420,7 +474,8 @@ class HashrateController:
             self.evaluation_pair = None
             return Decision(message=f"{pair[0]:.0f} MHz / {pair[1]:.0f} mV: "
                                      f"{reason}; continuing at measured pair",
-                            events=[event], result=result.to_dict(),
+                            events=[event] if event is not None else [],
+                            result=result.to_dict(),
                             unstable_pair=pair if unstable else None)
         full_reason = self._manual_reason(
             f"{pair[0]:.0f} MHz / {pair[1]:.0f} mV: {reason}")
@@ -480,7 +535,7 @@ class HashrateController:
             return self._restore_or_hold(
                 pair, reason, result, unstable=False,
                 event_code="performance_non_conform", event_level="WARN",
-                quiet=True, now=now, stair=True)
+                quiet=True, now=now, stair=True, nc_ratio=ratio)
         previous = self.best_average_ghs
         kind = self.evaluation_kind or "coarse"
         # v2.1.2 verdicts by probe kind:
@@ -602,6 +657,8 @@ class HashrateController:
         # v2.0 conformity verdict against the firmware's expectedHashrate.
         verdict, ratio = self._conformity(result)
         self.last_verdict = verdict
+        # v2.4: always tracked, shown in --status even when no alert fires
+        self.last_conformity_ratio = ratio
         # 2.0.1: certification is not sticky. If the point that was trusted
         # just measured non_conform/collapse, drop it as a restore target.
         if (verdict in ("non_conform", "collapse")
@@ -641,7 +698,7 @@ class HashrateController:
                              result.to_dict())]
             if verdict == "conform":
                 self._note_conform(pair, result)
-            elif verdict == "non_conform":
+            elif verdict == "non_conform" and self.nc_gate(ratio, now):
                 events.append(Event(
                     "performance_non_conform",
                     f"baseline median {result.median_ghs:.1f} GH/s is "
@@ -671,7 +728,7 @@ class HashrateController:
             events: List[Event] = []
             if verdict == "conform":
                 self._note_conform(pair, result)
-            elif verdict == "non_conform":
+            elif verdict == "non_conform" and self.nc_gate(ratio, now):
                 events.append(Event(
                     "performance_non_conform",
                     f"reference median {result.median_ghs:.1f} GH/s is "
@@ -711,6 +768,8 @@ class HashrateController:
             "conform_min_ratio": self.conform_min_ratio,
             "collapse_ratio": self.collapse_ratio,
             "last_verdict": self.last_verdict,
+            # v2.4: current conformity ratio, always visible in --status
+            "last_conformity_ratio": self.last_conformity_ratio,
             "conform_pair": self.conform_pair,
             "manual_restart_required": (
                 self.hold and (not self.automatic_recovery
@@ -733,6 +792,7 @@ class HashrateController:
             "rejected_pairs": sorted(self.rejected_pairs),
             "stair_pairs": sorted(self.stair_pairs),
             "probe_retry_s": self.probe_retry_s,
+            "probe_reject_cooldown_s": self.probe_reject_cooldown_s,
             "refine_tolerance": self.refine_tolerance,
             "unstable_pair": self.unstable_pair,
             "last_result": self.last_result,
