@@ -37,6 +37,12 @@ DEFAULT_GLOBAL = {
         # warnings and errors; "ERROR" only errors. The log file and the
         # per-miner status always keep every alert.
         "min_level": "WARN",
+        # v2.4.1: alerting overhaul defaults (see alerts.py, messages_*.py).
+        "language": "fr",
+        "show_code": True,
+        "show_hint": True,
+        "notify_on_start": True,
+        "zombie_after_s": 600,
     },
     # HTTP client behaviour towards the miners (all configurable so a slow
     # WiFi or a loaded miner can be accommodated without touching the code).
@@ -446,6 +452,7 @@ def build_config(raw):
             "ip": miner["ip"],
             "password": miner.get("password"),
             "mode": miner.get("mode", "climb"),
+            "alert_prefix": miner.get("alert_prefix"),
             "start": {
                 "frequency": int(miner.get("start", {}).get("frequency", 525)),
                 "coreVoltage": int(miner.get("start", {}).get("coreVoltage", 1150)),
