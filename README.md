@@ -117,9 +117,10 @@ curve profile, probe bands). The miner sections of the example are symmetric:
 keep them symmetric, an automated test enforces it.
 
 
-Alternative: the bilingual wizard `python -m bitaxe_autotune.wizard --lang en` (or `--lang fr`) scans the network, detects your Bitaxes and writes `config.json` (the daemon also accepts JSON).
-
-### Thresholds and protections
+Alternative: the wizard `python -m bitaxe_autotune.wizard` scans the
+network, detects your Bitaxes, asks the language (fr/en, English by
+default; `--lang fr` preselects French) and writes `config.json` (the
+daemon also accepts JSON).
 
 | Parameter | Default | Description |
 |---|---|---|

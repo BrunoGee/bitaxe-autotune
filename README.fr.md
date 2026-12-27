@@ -122,9 +122,10 @@ l'exemple sont symétriques : gardez-les symétriques, un test automatique
 l'exige.
 
 
-Alternative : l'assistant bilingue `python -m bitaxe_autotune.wizard --lang fr` (ou `--lang en`) scanne le réseau, détecte vos Bitaxe et écrit `config.json` (le démon accepte aussi le JSON).
-
-### Seuils et protections
+Alternative : l'assistant `python -m bitaxe_autotune.wizard` scanne le
+réseau, détecte vos Bitaxe, demande la langue (fr/en, anglais par défaut ;
+`--lang fr` pré-sélectionne le français) et écrit `config.json` (le démon
+accepte aussi le JSON).
 
 | Paramètre | Défaut | Description |
 |---|---|---|

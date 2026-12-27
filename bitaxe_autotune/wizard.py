@@ -1,6 +1,7 @@
 """Configuration wizard: scan the LAN for Bitaxes, build a config file.
 
-Bilingual (fr/en, --lang) since v2.4.1.
+Bilingual since v2.4.1: asks the language at startup (fr/en, English by
+default); --lang fr|en only preselects the default answer.
 
 Run on the machine that will host the daemon:
 
@@ -39,7 +40,7 @@ PROBE_PATH = "/api/system/info"
 PROBE_TIMEOUT = 0.8
 SCAN_WORKERS = 64
 
-LANG = "fr"
+LANG = "en"
 
 STRINGS = {
     "required": {"en": "a value is required",
@@ -153,8 +154,8 @@ STRINGS = {
                          "defaults",
                  "fr": "non interactif : inclut tous les mineurs, accepte "
                        "tous les défauts"},
-    "help_lang": {"en": "wizard language: fr or en (default fr)",
-                  "fr": "langue de l'assistant : fr ou en (défaut fr)"},
+    "help_lang": {"en": "preselect the language asked at startup: fr or en (default en)",
+                  "fr": "pré-sélectionne la langue demandée au démarrage : fr ou en (défaut en)"},
 }
 
 
@@ -521,9 +522,9 @@ def run_dry_run(path):
 
 def main(argv=None):
     global LANG
-    LANG = _lang_from_argv(argv) or "fr"
+    LANG = _lang_from_argv(argv) or "en"
     if LANG not in ("fr", "en"):
-        LANG = "fr"
+        LANG = "en"
     parser = argparse.ArgumentParser(
         prog="bitaxe-autotune-wizard",
         description=t("parser_desc"))
@@ -544,10 +545,13 @@ def main(argv=None):
     args = parser.parse_args(argv)
 
     if args.lang:
+        # --lang preselects the default answer of the language question
+        # below; it does not skip it, so the README commands stay testable.
         LANG = args.lang
-    elif not args.yes and sys.stdin.isatty():
-        # v2.4.1: interactive language choice (fr/en), default fr.
-        LANG = ask_choice(t("lang_prompt"), ("fr", "en"), "fr")
+    if not args.yes and sys.stdin.isatty():
+        # v2.4.1: interactive language choice (fr/en), English by default,
+        # or the --lang value when given.
+        LANG = ask_choice(t("lang_prompt"), ("fr", "en"), LANG)
 
     cidr = args.cidr or local_cidr()
     print(t("scan_header", cidr=cidr, port=args.port))
