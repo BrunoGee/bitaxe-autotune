@@ -45,6 +45,9 @@ the fleet and the webhook; each `[miner.<name>]` defines one board (address,
 curve profile, probe bands). The miner sections of the example are symmetric:
 keep them symmetric, an automated test enforces it.
 
+
+Alternative: the bilingual wizard `python -m bitaxe_autotune.wizard --lang en` (or `--lang fr`) scans the network, detects your Bitaxes and writes `config.json` (the daemon also accepts JSON).
+
 ### Thresholds and protections
 
 | Parameter | Default | Description |

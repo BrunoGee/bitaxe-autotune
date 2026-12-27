@@ -48,6 +48,9 @@ carte (adresse, profil de courbe, bandes de sondes). Les sections mineurs de
 l'exemple sont symétriques : gardez-les symétriques, un test automatique
 l'exige.
 
+
+Alternative : l'assistant bilingue `python -m bitaxe_autotune.wizard --lang fr` (ou `--lang en`) scanne le réseau, détecte vos Bitaxe et écrit `config.json` (le démon accepte aussi le JSON).
+
 ### Seuils et protections
 
 | Paramètre | Défaut | Description |

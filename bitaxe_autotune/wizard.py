@@ -1,8 +1,11 @@
-"""Configuration wizard: scan the LAN for Bitaxes, build config.json.
+"""Configuration wizard: scan the LAN for Bitaxes, build a config file.
+
+Bilingual (fr/en, --lang) since v2.4.1.
 
 Run on the machine that will host the daemon:
 
     python -m bitaxe_autotune.wizard                 # scan local /24
+    python -m bitaxe_autotune.wizard --lang en       # English prompts
     python -m bitaxe_autotune.wizard --cidr 192.168.1.0/24
     python -m bitaxe_autotune.wizard --scan-only     # just detect miners
     python -m bitaxe_autotune.wizard --yes           # non-interactive
@@ -35,6 +38,141 @@ from .corewatcher import cores_for_model
 PROBE_PATH = "/api/system/info"
 PROBE_TIMEOUT = 0.8
 SCAN_WORKERS = 64
+
+LANG = "fr"
+
+STRINGS = {
+    "required": {"en": "a value is required",
+                 "fr": "une valeur est requise"},
+    "whole_number": {"en": "enter a whole number",
+                     "fr": "entrez un nombre entier"},
+    "between": {"en": "must be between {lo} and {hi}",
+                "fr": "doit être entre {lo} et {hi}"},
+    "number": {"en": "enter a number",
+               "fr": "entrez un nombre"},
+    "finite": {"en": "enter a finite number",
+               "fr": "entrez un nombre fini"},
+    "choose_one_of": {"en": "choose one of: {choices}",
+                      "fr": "choisissez parmi : {choices}"},
+    "include": {"en": "include {name} ({ip})?",
+                "fr": "inclure {name} ({ip}) ?"},
+    "skipped": {"en": "skipped {ip}",
+                "fr": "{ip} ignoré"},
+    "scan_header": {"en": "scanning {cidr} (port {port}) for Bitaxes ...",
+                    "fr": "scan de {cidr} (port {port}) à la recherche de Bitaxe ..."},
+    "found": {"en": "found: {desc}",
+              "fr": "trouvé : {desc}"},
+    "none_found": {"en": "no Bitaxe found. Check they are powered on and on "
+                         "the same network, or pass --cidr.",
+                   "fr": "aucune Bitaxe trouvée. Vérifiez qu'elles sont "
+                         "allumées et sur le même réseau, ou passez --cidr."},
+    "detected": {"en": "{count} miner(s) detected:",
+                 "fr": "{count} mineur(s) détecté(s) :"},
+    "select_miners": {"en": "select the miners to monitor:",
+                      "fr": "sélectionnez les mineurs à surveiller :"},
+    "none_selected": {"en": "no miner selected, nothing to write.",
+                      "fr": "aucun mineur sélectionné, rien à écrire."},
+    "invalid_settings": {"en": "invalid settings for {ip}: {err}",
+                         "fr": "réglages invalides pour {ip} : {err}"},
+    "wrote": {"en": "wrote {out} ({count} miner(s), permissions 0600)",
+              "fr": "{out} écrit ({count} mineur(s), permissions 0600)"},
+    "dry_warn": {"en": "WARNING: generated config failed validation; "
+                       "see the dry-run error above.",
+                 "fr": "ATTENTION : la config générée a échoué la validation ; "
+                       "voir l'erreur ci-dessus."},
+    "validated": {"en": "config validated. Next steps:",
+                  "fr": "config validée. Prochaines étapes :"},
+    "step1": {"en": "1. review/edit {out} if needed",
+              "fr": "1. relisez/éditez {out} si besoin"},
+    "step2": {"en": "2. pip install -r requirements.txt (websocket-client)",
+              "fr": "2. pip install -r requirements.txt (websocket-client)"},
+    "step3": {"en": "3. after any edit, rerun: python -m bitaxe_autotune.main "
+                      "-c {out} --dry-run",
+              "fr": "3. après toute édition, relancez : python -m "
+                    "bitaxe_autotune.main -c {out} --dry-run"},
+    "step4": {"en": "4. rehearse without changes: python -m "
+                      "bitaxe_autotune.main -c {out} --no-apply",
+              "fr": "4. répétition sans appliquer : python -m "
+                    "bitaxe_autotune.main -c {out} --no-apply"},
+    "step5": {"en": "5. install the systemd unit (see README) and start the "
+                      "daemon",
+              "fr": "5. installez l'unité systemd (voir README) et démarrez "
+                    "le démon"},
+    "miner_header": {"en": "--- {desc} ---",
+                     "fr": "--- {desc} ---"},
+    "name": {"en": "name",
+             "fr": "nom"},
+    "mode": {"en": "mode (climb / thermal / hold / efficiency)",
+             "fr": "mode (climb / thermal / hold / efficiency)"},
+    "target_temp": {"en": "target chip temperature (°C)",
+                    "fr": "température cible de la puce (°C)"},
+    "max_j_per_th": {"en": "maximum J/TH (efficiency ceiling, empty = no "
+                             "ceiling)",
+                     "fr": "J/TH max (plafond d'efficacité, vide = aucun "
+                           "plafond)"},
+    "target_hashrate": {"en": "target hashrate (GH/s, caps the frequency; "
+                                "empty = no cap)",
+                        "fr": "hashrate cible (GH/s, plafonne la fréquence ; "
+                              "vide = aucun plafond)"},
+    "max_power": {"en": "max power (W)",
+                  "fr": "puissance max (W)"},
+    "password": {"en": "AxeOS web password (empty = none)",
+                 "fr": "mot de passe web AxeOS (vide = aucun)"},
+    "webhook": {"en": "alert webhook URL (Discord/Telegram, empty = none)",
+                "fr": "URL du webhook d'alertes (Discord/Telegram, vide = "
+                      "aucune)"},
+    "url_scheme": {"en": "the URL must start with http:// or https://",
+                   "fr": "l'URL doit commencer par http:// ou https://"},
+    "min_level": {"en": "minimum severity sent to the webhook "
+                          "(info / warn / error)",
+                  "fr": "sévérité minimale envoyée au webhook "
+                        "(info / warn / error)"},
+    "choose_level": {"en": "choose one of: info, warn, error",
+                     "fr": "choisissez parmi : info, warn, error"},
+    "lang_prompt": {"en": "wizard language (fr / en)",
+                    "fr": "langue de l'assistant (fr / en)"},
+    "parser_desc": {"en": "Scan the LAN for Bitaxes and build a config file.",
+                    "fr": "Scanne le LAN à la recherche de Bitaxe et génère "
+                          "un fichier de config."},
+    "help_cidr": {"en": "network to scan (default: local /24)",
+                  "fr": "réseau à scanner (défaut : /24 local)"},
+    "help_port": {"en": "AxeOS port (default 80)",
+                  "fr": "port AxeOS (défaut 80)"},
+    "help_probe_timeout": {"en": "seconds to wait for each probe (default "
+                                   "{d}); raise it on a slow/loaded WiFi so "
+                                   "miners are not missed",
+                           "fr": "secondes d'attente par sonde (défaut {d}) ; "
+                                 "augmentez sur un WiFi lent ou chargé pour "
+                                 "ne rien manquer"},
+    "help_scan_only": {"en": "only list detected miners, write nothing",
+                       "fr": "liste seulement les mineurs détectés, n'écrit "
+                             "rien"},
+    "help_out": {"en": "output config file (default config.json)",
+                 "fr": "fichier de config de sortie (défaut config.json)"},
+    "help_yes": {"en": "non-interactive: include all miners, accept all "
+                         "defaults",
+                 "fr": "non interactif : inclut tous les mineurs, accepte "
+                       "tous les défauts"},
+    "help_lang": {"en": "wizard language: fr or en (default fr)",
+                  "fr": "langue de l'assistant : fr ou en (défaut fr)"},
+}
+
+
+def t(key, **kw):
+    """Translate a wizard string into the current LANG and format it."""
+    s = STRINGS[key][LANG]
+    return s.format(**kw) if kw else s
+
+
+def _lang_from_argv(argv):
+    """Peek --lang before argparse so --help is already localized."""
+    argv = sys.argv[1:] if argv is None else argv
+    for i, a in enumerate(argv):
+        if a == "--lang" and i + 1 < len(argv):
+            return argv[i + 1]
+        if a.startswith("--lang="):
+            return a.split("=", 1)[1]
+    return None
 
 
 # ------------------------------------------------------------------ scanning
@@ -118,7 +256,7 @@ def ask(prompt, default=None):
             return raw
         if default is not None:
             return str(default)
-        print("  a value is required")
+        print("  " + t("required"))
 
 
 def ask_int(prompt, default, lo=None, hi=None, optional=False):
@@ -129,10 +267,10 @@ def ask_int(prompt, default, lo=None, hi=None, optional=False):
         try:
             value = int(float(raw))
         except ValueError:
-            print("  enter a whole number")
+            print("  " + t("whole_number"))
             continue
         if (lo is not None and value < lo) or (hi is not None and value > hi):
-            print(f"  must be between {lo} and {hi}")
+            print("  " + t("between", lo=lo, hi=hi))
             continue
         return value
 
@@ -145,13 +283,13 @@ def ask_float(prompt, default, lo=None, hi=None, optional=False):
         try:
             value = float(raw)
         except ValueError:
-            print("  enter a number")
+            print("  " + t("number"))
             continue
         if not math.isfinite(value):
-            print("  enter a finite number")
+            print("  " + t("finite"))
             continue
         if (lo is not None and value < lo) or (hi is not None and value > hi):
-            print(f"  must be between {lo} and {hi}")
+            print("  " + t("between", lo=lo, hi=hi))
             continue
         return value
 
@@ -161,7 +299,7 @@ def ask_choice(prompt, choices, default):
         raw = ask(prompt, default).lower()
         if raw in choices:
             return raw
-        print(f"  choose one of: {', '.join(choices)}")
+        print("  " + t("choose_one_of", choices=", ".join(choices)))
 
 
 # ------------------------------------------------------------------ building
@@ -257,43 +395,42 @@ def select_miners(found, interactive=True, answer_fn=None):
     if not interactive:
         return found
     ask_fn = answer_fn or (lambda ip, info: ask(
-        f"include {info.get('hostname') or 'bitaxe-' + ip} ({ip})?", "y"))
+        t("include", name=info.get("hostname") or "bitaxe-" + ip, ip=ip), "y"))
     selected = []
     for ip, info in found:
-        if str(ask_fn(ip, info)).strip().lower() in ("y", "yes", ""):
+        if str(ask_fn(ip, info)).strip().lower() in ("y", "yes", "o", "oui", ""):
             selected.append((ip, info))
         else:
-            print(f"  skipped {ip}")
+            print("  " + t("skipped", ip=ip))
     return selected
 
 
 def prompt_entry(ip, info):
     """Interactive questions for one selected miner."""
     print()
-    print(f"--- {describe(ip, info)} ---")
+    print(t("miner_header", desc=describe(ip, info)))
     default_name = info.get("hostname") or f"bitaxe-{ip}"
     answers = {
-        "name": ask("name", default_name),
-        "mode": ask_choice("mode (climb / thermal / hold / efficiency)",
+        "name": ask(t("name"), default_name),
+        "mode": ask_choice(t("mode"),
                            ("climb", "thermal", "hold", "efficiency"),
                            "climb"),
     }
     if answers["mode"] == "thermal":
         answers["target_temp"] = ask_int(
-            "target chip temperature (°C)", 58, lo=40, hi=70)
+            t("target_temp"), 58, lo=40, hi=70)
     if answers["mode"] == "efficiency":
         answers["max_j_per_th"] = ask_float(
-            "maximum J/TH (efficiency ceiling, empty = no ceiling)", None,
+            t("max_j_per_th"), None,
             lo=0.001, hi=10000, optional=True)
     answers["target_hashrate"] = ask_int(
-        "target hashrate (GH/s, caps the frequency; empty = no cap)",
-        None, lo=100, hi=3000, optional=True)
-    answers["max_power"] = ask_int("max power (W)", 40, lo=5, hi=60)
+        t("target_hashrate"), None, lo=100, hi=3000, optional=True)
+    answers["max_power"] = ask_int(t("max_power"), 40, lo=5, hi=60)
     # v2.1: no safe pair is asked anymore.  The fallback pair is learned
     # from the tested curve at runtime (see MinerTuner._autonomy_safe_pair),
     # so it always follows the proven settings instead of a static value.
 
-    answers["password"] = ask("AxeOS web password (empty = none)", "")
+    answers["password"] = ask(t("password"), "")
     return answers
 
 
@@ -322,30 +459,27 @@ def prompt_global(ask_fn=None):
 
     The alert webhook is where the tuner sends its alerts (a Discord or
     Telegram address); without it there are no phone notifications. The
-    minimum severity keeps progress messages (accepted steps) out of
-    the phone when only warnings/errors are wanted.
+    minimum severity keeps progress messages (accepted steps) out of the
+    phone when only warnings/errors are wanted.
     """
     ask_fn = ask_fn or ask
     webhook = None
     while True:
-        raw = ask_fn("alert webhook URL (Discord/Telegram, empty = none)",
-                     "").strip()
+        raw = ask_fn(t("webhook"), "").strip()
         if not raw:
             break
         if raw.lower().startswith(("http://", "https://")):
             webhook = raw
             break
-        print("  the URL must start with http:// or https://")
+        print("  " + t("url_scheme"))
     min_level = "warn"
     if webhook:
         while True:
-            raw = ask_fn(
-                "minimum severity sent to the webhook "
-                "(info / warn / error)", "warn").strip().lower()
+            raw = ask_fn(t("min_level"), "warn").strip().lower()
             if raw in ("info", "warn", "error"):
                 min_level = raw
                 break
-            print("  choose one of: info, warn, error")
+            print("  " + t("choose_level"))
     return {"webhook_url": webhook, "min_level": min_level}
 
 
@@ -386,37 +520,46 @@ def run_dry_run(path):
 
 
 def main(argv=None):
+    global LANG
+    LANG = _lang_from_argv(argv) or "fr"
+    if LANG not in ("fr", "en"):
+        LANG = "fr"
     parser = argparse.ArgumentParser(
         prog="bitaxe-autotune-wizard",
-        description="Scan the LAN for Bitaxes and build a config.json.")
+        description=t("parser_desc"))
     parser.add_argument("--cidr", default=None,
-                        help="network to scan (default: local /24)")
+                        help=t("help_cidr"))
     parser.add_argument("--port", type=int, default=80,
-                        help="AxeOS port (default 80)")
+                        help=t("help_port"))
     parser.add_argument("--probe-timeout", type=float, default=PROBE_TIMEOUT,
-                        help=f"seconds to wait for each probe (default "
-                             f"{PROBE_TIMEOUT}); raise it on a slow/loaded "
-                             "WiFi so miners are not missed")
+                        help=t("help_probe_timeout", d=PROBE_TIMEOUT))
     parser.add_argument("--scan-only", action="store_true",
-                        help="only list detected miners, write nothing")
+                        help=t("help_scan_only"))
     parser.add_argument("--out", default="config.json",
-                        help="output config file (default config.json)")
+                        help=t("help_out"))
     parser.add_argument("--yes", action="store_true",
-                        help="non-interactive: include all miners, "
-                             "accept all defaults")
+                        help=t("help_yes"))
+    parser.add_argument("--lang", choices=("fr", "en"), default=None,
+                        help=t("help_lang"))
     args = parser.parse_args(argv)
 
+    if args.lang:
+        LANG = args.lang
+    elif not args.yes and sys.stdin.isatty():
+        # v2.4.1: interactive language choice (fr/en), default fr.
+        LANG = ask_choice(t("lang_prompt"), ("fr", "en"), "fr")
+
     cidr = args.cidr or local_cidr()
-    print(f"scanning {cidr} (port {args.port}) for Bitaxes ...")
+    print(t("scan_header", cidr=cidr, port=args.port))
     found = scan(cidr, port=args.port, timeout=args.probe_timeout,
-                 on_found=lambda ip, info: print(f"  found: {describe(ip, info)}"))
+                 on_found=lambda ip, info: print(
+                     "  " + t("found", desc=describe(ip, info))))
 
     if not found:
-        print("no Bitaxe found. Check they are powered on and on the same "
-              "network, or pass --cidr.")
+        print(t("none_found"))
         return 1
 
-    print(f"\n{len(found)} miner(s) detected:")
+    print(f"\n{t('detected', count=len(found))}")
     for ip, info in found:
         print(f"  {describe(ip, info)}")
 
@@ -424,10 +567,10 @@ def main(argv=None):
         return 0
 
     if not args.yes:
-        print("\nselect the miners to monitor:")
+        print("\n" + t("select_miners"))
         found = select_miners(found, interactive=True)
         if not found:
-            print("no miner selected, nothing to write.")
+            print(t("none_selected"))
             return 1
 
     miners = []
@@ -437,7 +580,7 @@ def main(argv=None):
         try:
             miners.append(build_entry(ip, info, answers))
         except ValueError as err:
-            print(f"invalid settings for {ip}: {err}", file=sys.stderr)
+            print(t("invalid_settings", ip=ip, err=err), file=sys.stderr)
             return 2
 
     config = _deep_merge(DEFAULT_GLOBAL, {})
@@ -448,24 +591,21 @@ def main(argv=None):
         apply_global_answers(config, prompt_global())
 
     _write_config(args.out, config)
-    print(f"\nwrote {args.out} ({len(miners)} miner(s), permissions 0600)")
+    print(f"\n{t('wrote', out=args.out, count=len(miners))}")
 
     # Run the same offline check as `python -m bitaxe_autotune.main ...`.
     # --dry-run returns before any API client or tuner thread is created.
     dry_run_status = run_dry_run(args.out)
     if dry_run_status != 0:
-        print("WARNING: generated config failed validation; "
-              "see the dry-run error above.", file=sys.stderr)
+        print(t("dry_warn"), file=sys.stderr)
         return dry_run_status
 
-    print("config validated. Next steps:")
-    print(f"  1. review/edit {args.out} if needed")
-    print("  2. pip install -r requirements.txt (websocket-client)")
-    print("  3. after any edit, rerun: python -m bitaxe_autotune.main -c "
-          f"{args.out} --dry-run")
-    print("  4. rehearse without changes: python -m bitaxe_autotune.main -c "
-          f"{args.out} --no-apply")
-    print("  5. install the systemd unit (see README) and start the daemon")
+    print(t("validated"))
+    print("  " + t("step1", out=args.out))
+    print("  " + t("step2"))
+    print("  " + t("step3", out=args.out))
+    print("  " + t("step4", out=args.out))
+    print("  " + t("step5"))
     return 0
 
 
