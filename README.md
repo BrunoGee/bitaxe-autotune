@@ -29,14 +29,85 @@ review the thresholds before climbing.
 
 ## Installation
 
+One-shot install on an Ubuntu server (a Raspberry Pi works too). Requires
+Python 3.9+, `git`, and network access from the server to the miners
+(default port 80):
+
 ```bash
-git clone https://github.com/BrunoGee/bitaxe-autotune.git
-cd bitaxe-autotune
-python3 -m venv venv && venv/bin/pip install -r requirements.txt
+# 1. dedicated unprivileged user + clone the public repository
+sudo apt install -y git python3-venv
+sudo useradd --system --shell /usr/sbin/nologin bitaxe
+sudo git clone https://github.com/BrunoGee/bitaxe-autotune.git /opt/bitaxe-autotune
+
+# 2. virtualenv + the single optional dependency (websocket-client)
+sudo python3 -m venv /opt/bitaxe-autotune/venv
+sudo /opt/bitaxe-autotune/venv/bin/pip install -r /opt/bitaxe-autotune/requirements.txt
+
+# 3. hand the directory to the service user (it writes log/status/curves/history there)
+sudo chown -R bitaxe:bitaxe /opt/bitaxe-autotune
+
+# 4. configuration: scan the LAN and generate a config, or copy the example
+cd /opt/bitaxe-autotune
+sudo -u bitaxe HOME=/opt/bitaxe-autotune venv/bin/python -m bitaxe_autotune.wizard --lang en --out config.json
+#    full v2.0 feature set: use the INI instead
+#    sudo cp config.example.ini config.ini    # then edit it (Old/New examples inside)
+#    the unit below points at config.json: either keep a JSON config (still loads)
+#    or change its -c path to /opt/bitaxe-autotune/config.ini
+
+# 5. install + start the systemd service
 sudo cp systemd/bitaxe-autotune.service /etc/systemd/system/
 sudo systemctl daemon-reload
 sudo systemctl enable --now bitaxe-autotune
+journalctl -u bitaxe-autotune -f
 ```
+
+Updating later:
+
+```bash
+sudo -u bitaxe git -C /opt/bitaxe-autotune pull
+sudo systemctl restart bitaxe-autotune
+```
+
+The daemon runs as the unprivileged `bitaxe` user and writes
+`bitaxe-autotune.log`, `status/`, `snapshots/`, `curves/` and `history/` in
+its working directory, hence the `chown` in step 3. Those runtime files
+are gitignored: never commit them. Settings are applied with
+`PATCH /api/system` on ESP-Miner v2.15.x; re-test after any firmware update.
+The config file can hold pool or wallet credentials: keep it out of git
+(`config.json` is gitignored) and never paste it with its secrets.
+
+### The three usage modes
+
+1. **`--dry-run`, offline validation**:
+   `python3 -m bitaxe_autotune.main -c config.ini --dry-run`
+   Loads and validates the config, prints every effective value with its
+   origin (file, default, clamped) plus the effective limits. It never
+   contacts the miners. Rerun it after every manual edit, before anything
+   else.
+2. **`--no-apply`, rehearsal on the real miners**:
+   `python3 -m bitaxe_autotune.main -c config.ini --no-apply`
+   Reads the real miners and logs every decision, but sends no PATCH, no
+   restart, no webhook and no snapshot. Nothing is changed. Ctrl+C to stop.
+3. **Active run**: `python3 -m bitaxe_autotune.main -c config.ini`, or the
+   installed service via `./start.sh` (it refuses to start a second daemon
+   while a manual one runs). This is the only mode that changes the miners.
+
+Read-only, safe at any time: `--status` (short French summary built from
+the last status files, no miner contact), `--status-json` (full JSON),
+`./status.sh`. `./start.sh` and `./stop.sh` manage only the systemd
+service; stopping leaves the current Bitaxe settings unchanged.
+`--core-test IP` is a one-off diagnostic for a specific suspicion, not a
+routine step.
+
+### Tests
+
+```bash
+python3 -m unittest discover -s tests -q   # 35 unit tests
+python3 tools/sim_e2e.py                   # 22 end-to-end simulation phases
+```
+
+All of these are offline/simulated validations, not a validation on a real
+BM1370.
 
 ## Configuration
 

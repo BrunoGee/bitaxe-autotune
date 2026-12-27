@@ -31,14 +31,87 @@ compatibilité de l'API et révisez les seuils avant toute montée.
 
 ## Installation
 
+Installation en une fois sur un serveur Ubuntu (un Raspberry Pi convient).
+Prérequis : Python 3.9+, `git`, et un accès réseau du serveur vers les
+mineurs (port 80 par défaut) :
+
 ```bash
-git clone https://github.com/BrunoGee/bitaxe-autotune.git
-cd bitaxe-autotune
-python3 -m venv venv && venv/bin/pip install -r requirements.txt
+# 1. utilisateur dédié non privilégié + clone du dépôt public
+sudo apt install -y git python3-venv
+sudo useradd --system --shell /usr/sbin/nologin bitaxe
+sudo git clone https://github.com/BrunoGee/bitaxe-autotune.git /opt/bitaxe-autotune
+
+# 2. virtualenv + la seule dépendance optionnelle (websocket-client)
+sudo python3 -m venv /opt/bitaxe-autotune/venv
+sudo /opt/bitaxe-autotune/venv/bin/pip install -r /opt/bitaxe-autotune/requirements.txt
+
+# 3. rendre le répertoire à l'utilisateur du service (il y écrit log/status/curves/history)
+sudo chown -R bitaxe:bitaxe /opt/bitaxe-autotune
+
+# 4. configuration : scan du LAN et génération, ou copie de l'exemple
+cd /opt/bitaxe-autotune
+sudo -u bitaxe HOME=/opt/bitaxe-autotune venv/bin/python -m bitaxe_autotune.wizard --lang fr --out config.json
+#    ensemble complet des fonctions 2.0 : utiliser plutôt l'INI
+#    sudo cp config.example.ini config.ini    # puis éditez-la (exemples Old/New inclus)
+#    l'unité ci-dessous pointe sur config.json : garder une config JSON (toujours lue)
+#    ou changer son chemin -c en /opt/bitaxe-autotune/config.ini
+
+# 5. installer + démarrer le service systemd
 sudo cp systemd/bitaxe-autotune.service /etc/systemd/system/
 sudo systemctl daemon-reload
 sudo systemctl enable --now bitaxe-autotune
+journalctl -u bitaxe-autotune -f
 ```
+
+Mise à jour ensuite :
+
+```bash
+sudo -u bitaxe git -C /opt/bitaxe-autotune pull
+sudo systemctl restart bitaxe-autotune
+```
+
+Le daemon tourne sous l'utilisateur non privilégié `bitaxe` et écrit
+`bitaxe-autotune.log`, `status/`, `snapshots/`, `curves/` et `history/` dans
+son répertoire de travail, d'où le `chown` de l'étape 3. Ces fichiers
+d'exécution sont gitignorés : ne jamais les committer. Les réglages sont
+appliqués par `PATCH /api/system` sur ESP-Miner v2.15.x ; re-tester après
+toute mise à jour du firmware. Le fichier de config peut contenir des
+identifiants pool ou wallet : le garder hors de git (`config.json` est
+gitignoré) et ne jamais le coller avec ses secrets.
+
+### Les 3 modes d'utilisation
+
+1. **`--dry-run`, validation hors ligne** :
+   `python3 -m bitaxe_autotune.main -c config.ini --dry-run`
+   Charge et valide la config, affiche chaque valeur effective avec son
+   origine (fichier, défaut, plafonnée) et les limites effectives. Ne
+   contacte jamais les mineurs. À relancer après chaque édition manuelle,
+   avant toute autre chose.
+2. **`--no-apply`, répétition sur les vrais mineurs** :
+   `python3 -m bitaxe_autotune.main -c config.ini --no-apply`
+   Lit les vrais mineurs et journalise chaque décision, mais n'envoie aucun
+   PATCH, aucun redémarrage, aucun webhook, aucun snapshot. Rien n'est
+   changé. Ctrl+C pour arrêter.
+3. **Lancement actif** : `python3 -m bitaxe_autotune.main -c config.ini`, ou
+   le service installé via `./start.sh` (il refuse de lancer un second
+   daemon tant qu'un manuel tourne). Seul ce mode modifie les mineurs.
+
+Lecture seule, sans danger à tout moment : `--status` (résumé court en
+français depuis les derniers fichiers de statut, sans contacter les
+mineurs), `--status-json` (JSON complet), `./status.sh`. `./start.sh` et
+`./stop.sh` ne gèrent que le service systemd ; arrêter laisse les réglages
+actuels des Bitaxe inchangés. `--core-test IP` est un diagnostic ponctuel
+pour une suspicion précise, pas une étape de routine.
+
+### Tests
+
+```bash
+python3 -m unittest discover -s tests -q   # 35 tests
+python3 tools/sim_e2e.py                   # 22 phases de bout en bout
+```
+
+Ce sont des validations hors ligne/simulées, pas une validation sur un
+vrai BM1370.
 
 ## Configuration
 
