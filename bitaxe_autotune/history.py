@@ -91,6 +91,12 @@ def build_record(info, status, now):
                               if isinstance(info.get("miningPaused"), bool)
                               else None),
         },
+        "fan": {
+            "fanspeed_pct": _number(info.get("fanspeed")),
+            "fanrpm": _number(info.get("fanrpm")),
+            "min_fan_speed_pct": _number(info.get("minFanSpeed")),
+            "temptarget_c": _number(info.get("temptarget")),
+        },
         "hashrate_monitor": _monitor_whitelist(info),
         "corewatch": {
             "ok": corewatch.get("ok"),

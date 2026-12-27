@@ -104,6 +104,7 @@ UI = {
     "setting_prefix": "{miner} prefix: {prefix} — key `alert_prefix` in [miner.{miner}]",
     "setting_repeat": "Anti-spam: minimum repeat of the same alert: {value} s — key `alert_repeat_s`",
     "setting_zombie": "Zombie threshold: {value} s — key `zombie_after_s`",
+    "alert_setup": "⚙️ Setup: {freq} MHz / {volt} mV | {ghs} GH/s | ASIC {asic} °C | VR {vr} °C | {power} W | rail {vin} V | {rej} rejected",
     "startup_line": "bitaxe-autotune {version} started — {count} miners monitored",
     "startup_miner": "{prefix} : {freq} MHz / {volt} mV, mode {mode}",
     "on": "shown", "off": "hidden", "enabled": "enabled", "disabled": "disabled",

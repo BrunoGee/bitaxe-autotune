@@ -528,7 +528,8 @@ class HashrateController:
         verdict, ratio = self._conformity(result)
         if verdict == "non_conform":
             reason = (
-                f"candidate median {result.median_ghs:.1f} GH/s is "
+                f"candidate {pair[0]:.0f} MHz / {pair[1]:.0f} mV: "
+                f"median {result.median_ghs:.1f} GH/s is "
                 f"{ratio * 100:.1f}% of expected "
                 f"{result.expected_average_ghs:.1f} GH/s (required >= "
                 f"{self.conform_min_ratio * 100:.0f}%): not certified")
@@ -667,6 +668,7 @@ class HashrateController:
             self.conform_result = None
         if verdict == "collapse":
             reason = (
+                f"{pair[0]:.0f} MHz / {pair[1]:.0f} mV: "
                 f"median {result.median_ghs:.1f} GH/s is {ratio * 100:.0f}% "
                 f"of expected {result.expected_average_ghs:.1f} GH/s without "
                 "share rejects: silent cores or undervolt suspected, pair "
@@ -701,7 +703,8 @@ class HashrateController:
             elif verdict == "non_conform" and self.nc_gate(ratio, now):
                 events.append(Event(
                     "performance_non_conform",
-                    f"baseline median {result.median_ghs:.1f} GH/s is "
+                    f"baseline {pair[0]:.0f} MHz / {pair[1]:.0f} mV: "
+                    f"median {result.median_ghs:.1f} GH/s is "
                     f"{ratio * 100:.1f}% of expected "
                     f"{result.expected_average_ghs:.1f} GH/s "
                     f"(required >= {self.conform_min_ratio * 100:.0f}%): "
@@ -731,7 +734,8 @@ class HashrateController:
             elif verdict == "non_conform" and self.nc_gate(ratio, now):
                 events.append(Event(
                     "performance_non_conform",
-                    f"reference median {result.median_ghs:.1f} GH/s is "
+                    f"reference {pair[0]:.0f} MHz / {pair[1]:.0f} mV: "
+                    f"median {result.median_ghs:.1f} GH/s is "
                     f"{ratio * 100:.1f}% of expected "
                     f"{result.expected_average_ghs:.1f} GH/s",
                     "WARN", result.to_dict()))

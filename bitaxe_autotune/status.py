@@ -111,10 +111,10 @@ def format_simple_status(payload, lang="fr", alerts_state=None):
             fails = wh.get("fail_streak", 0)
             last_ok = wh.get("last_success_ts")
             if fails >= 5:
-                lines.append("  " + ui.get("status_webhook_bad", "Webhook : DÉFAILLANT ({f} échecs consécutifs)").format(f=fails))
+                lines.append("  " + ui.get("status_webhook_bad", "Webhook : DÉFAILLANT ({fails} échecs consécutifs)").format(fails=fails))
             elif last_ok:
                 age = max(0, int(time.time() - last_ok))
-                lines.append("  " + ui.get("status_webhook_ok", "Webhook : OK (dernier envoi réussi il y a {a})").format(a=age))
+                lines.append("  " + ui.get("status_webhook_ok", "Webhook : OK (dernier envoi réussi il y a {age})").format(age=age))
             else:
                 lines.append("  " + ui.get("status_webhook_never", "Webhook : aucun envoi réussi pour l'instant"))
     return "\n".join(lines)

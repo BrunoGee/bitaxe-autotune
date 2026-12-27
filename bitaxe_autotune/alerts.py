@@ -39,7 +39,7 @@ LEVEL_ORDER = {"INFO": 0, "WARN": 1, "WARNING": 1,
 
 # Auto-assigned prefixes when `alert_prefix` is not set in the INI: colored
 # circles in this order, then the miner name as fallback.
-PREFIX_CIRCLES = ["🔴", "🟠", "🟡", "🟢", "🔵", "🟣", "🟤", "⚫", "⚪"]
+PREFIX_CIRCLES = ["🟠", "🟣", "🔴", "🟡", "🟢", "🔵", "🟤", "⚫", "⚪"]
 
 WEBHOOK_FAIL_STREAK_LIMIT = 5
 
@@ -121,6 +121,7 @@ class Alerter:
         self.show_hint = bool(show_hint)
         self.prefixes = dict(prefixes or {})
         self.zombie_after_s = float(zombie_after_s or 600)
+        self._last_payload = {}      # miner -> last status payload (for the Setup line)
         self._last_alert = {}       # miner -> {code: monotonic ts}
         self._active = {}           # miner -> {code: level}
         self._active_since = {}     # miner -> {code: monotonic ts}
@@ -176,6 +177,7 @@ class Alerter:
         os.makedirs(self.status_dir, exist_ok=True)
         path = f"{self.status_dir}/{miner_name}.json"
         tmp = path + ".tmp"
+        self._last_payload[miner_name] = payload
         try:
             # atomic write so a concurrent `--status` never reads a
             # half-written file
@@ -188,6 +190,34 @@ class Alerter:
     # ------------------------------------------------------------- formatting
     def _prefix(self, miner_name):
         return self.prefixes.get(miner_name, miner_name)
+
+    def _setup_line(self, miner_name):
+        """Spec v2.4.1 line 2: live card state at alert time (applied pair,
+        1-min hashrate, ASIC/VR temps, power, input rail, rejected shares),
+        from the last status payload. Missing values render as '?'."""
+        payload = self._last_payload.get(miner_name) or {}
+        target = payload.get("target") or {}
+        measured = payload.get("measured") or {}
+        def num(v, digits=1):
+            return (f"{v:.{digits}f}"
+                    if isinstance(v, (int, float)) and not isinstance(v, bool)
+                    else "?")
+        values = {
+            "freq": num(target.get("frequency_mhz"), 0),
+            "volt": num(target.get("core_voltage_mv", target.get("coreVoltage")), 0),
+            "ghs": num(measured.get("hashrate_ghs"), 0),
+            "asic": num(measured.get("chip_temp_c"), 0),
+            "vr": num(measured.get("vr_temp_c"), 0),
+            "power": num(measured.get("power_w")),
+            "vin": num(measured.get("input_v"), 2),
+            "rej": num(measured.get("rejected_shares"), 0),
+        }
+        if all(v == "?" for v in values.values()):
+            return ""
+        return self.catalog.UI.get(
+            "alert_setup",
+            "⚙️ Setup: {freq} MHz / {volt} mV | {ghs} GH/s | ASIC {asic} °C | VR {vr} °C | {power} W | rail {vin} V | {rej} rejected",
+        ).format(**values)
 
     def _hint(self, code):
         entry = self.catalog.CODES.get(code) or messages_en.CODES.get(code) or {}
@@ -212,10 +242,13 @@ class Alerter:
         text = f"{emoji} {self._prefix(miner_name)} — {message}"
         if self.show_code:
             text += f" [{code}]"
+        setup = self._setup_line(miner_name)
+        if setup:
+            text += "\n" + setup
         if self.show_hint and LEVEL_ORDER.get(lvl, 1) >= LEVEL_ORDER["WARN"]:
             hint = self._hint(code)
             if hint:
-                text += f"\n→ {hint}"
+                text += f"\n💡 {hint}"
         return text
 
     # --------------------------------------------------------------- webhook
