@@ -34,13 +34,16 @@ class TestDiscordWebhook(unittest.TestCase):
         self.assertIn("bitaxe-old", body["content"])
         self.assertIn("chip 70C", body["content"])
         self.assertIn("overtemp", body["content"])
-        self.assertTrue(body["content"].startswith("🔥"))  # overtemp emoji
+        # v2.4.1: one emoji per LEVEL; overtemp is CRITICAL -> 🚨
+        self.assertTrue(body["content"].startswith("🚨"))
 
     def test_discord_info_emoji(self):
-        _, body = send(self.alerter,
+        # v2.4.1: cores_recovered is reclassified INFO -> ℹ️, needs min_level=INFO
+        alerter = Alerter(tempfile.mkdtemp(), min_level="INFO")
+        _, body = send(alerter,
                        "https://discord.com/api/webhooks/123/abc",
                        code="cores_recovered", message="all cores active")
-        self.assertTrue(body["content"].startswith("✅"))
+        self.assertTrue(body["content"].startswith("ℹ️"))
 
     def test_discordapp_domain_also_supported(self):
         req, body = send(self.alerter,

@@ -11,7 +11,7 @@ import time
 from logging.handlers import RotatingFileHandler
 
 from . import __version__
-from .alerts import Alerter
+from .alerts import Alerter, assign_prefixes, read_alerts_state
 from .config import load_config, write_public_config
 from .status import format_simple_status
 from .tuner import MinerTuner
@@ -157,6 +157,8 @@ def main(argv=None):
 
     if args.status or args.status_json:
         status_dir = cfg["global"]["status_dir"]
+        lang = cfg["global"].get("alert", {}).get("language", "fr")
+        alerts_state = read_alerts_state(status_dir)
         for m in cfg["miners"]:
             path = os.path.join(status_dir, f"{m['name']}.json")
             payload = None
@@ -168,11 +170,11 @@ def main(argv=None):
                     print(f"{m['name']}: unreadable status file ({err})",
                           file=sys.stderr)
             if payload is None:
-                print(f"{m['name']} : AUCUN STATUT DISPONIBLE")
+                print(f"{m['name']} : " + alerts_state.get("ui_no_status", "AUCUN STATUT DISPONIBLE"))
             elif args.status_json:
                 print(json.dumps(payload, indent=2, ensure_ascii=False))
             else:
-                print(format_simple_status(payload))
+                print(format_simple_status(payload, lang=lang, alerts_state=alerts_state))
         return 0
 
     _setup_logging(cfg["global"])
@@ -187,12 +189,26 @@ def main(argv=None):
         logger.info("public config copy (no secrets): %s", public_path)
 
     alert_cfg = cfg["global"].get("alert", {})
+    prefixes, dup_prefixes = assign_prefixes(cfg["miners"])
+    for name, pref in prefixes.items():
+        logger.info("alert prefix %s: %s", name, pref)
+    if dup_prefixes:
+        logger.warning("duplicate alert prefixes (non-blocking): %s",
+                       ", ".join(dup_prefixes))
     alerter = Alerter(cfg["global"]["status_dir"],
                       webhook_url=alert_cfg.get("webhook_url"),
                       command=alert_cfg.get("command"),
                       repeat_alert_s=alert_cfg.get("repeat_alert_s", 3600),
                       min_level=alert_cfg.get("min_level", "WARN"),
-                      dry_run=args.no_apply)
+                      dry_run=args.no_apply,
+                      language=alert_cfg.get("language", "fr"),
+                      show_code=alert_cfg.get("show_code", True),
+                      show_hint=alert_cfg.get("show_hint", True),
+                      prefixes=prefixes,
+                      zombie_after_s=alert_cfg.get("zombie_after_s", 600))
+    # if the webhook is down at startup, the welcome message is retried on
+    # the first successful delivery (see Alerter.alert)
+    alerter.welcome_args = (cfg["miners"], __version__, alert_cfg)
 
     tuners = [MinerTuner(m, cfg["global"], alerter,
                          no_apply=args.no_apply) for m in cfg["miners"]]
@@ -213,6 +229,17 @@ def main(argv=None):
 
     logger.info("bitaxe-autotune %s running: %d miner(s)",
                 __version__, len(tuners))
+    startup_miners = []
+    for m in cfg["miners"]:
+        startup_miners.append({
+            "name": m["name"],
+            "freq": m.get("start", {}).get("frequency", "?"),
+            "volt": m.get("start", {}).get("coreVoltage", "?"),
+            "mode": m.get("mode", "?"),
+        })
+    alerter.send_startup(startup_miners, __version__, alert_cfg,
+                         duplicates=dup_prefixes)
+    alerter.maybe_send_welcome(cfg["miners"], __version__, alert_cfg)
     dead_reported = set()
     exit_code = 0
     while not stop.is_set():
@@ -235,6 +262,7 @@ def main(argv=None):
             logger.error("all tuner threads dead, stopping")
             exit_code = 1
             stop.set()
+        alerter.check_zombies()
         stop.wait(5)
 
     for tuner in tuners:
@@ -247,6 +275,7 @@ def main(argv=None):
             logger.error("%s: tuner did not stop within 45s",
                          tuner.cfg["name"])
             exit_code = 1
+    alerter.flush_state()
     logger.info("bye")
     return exit_code
 

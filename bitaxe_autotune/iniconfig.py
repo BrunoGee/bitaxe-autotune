@@ -62,6 +62,12 @@ _GLOBAL_KEYS = {
     "alert_command": (("alert", "command"), "n"),
     "alert_repeat_s": (("alert", "repeat_alert_s"), "i"),
     "alert_min_level": (("alert", "min_level"), "s"),
+    # v2.4.1: i18n + message model + startup + zombie threshold.
+    "alert_language": (("alert", "language"), "s"),
+    "alert_show_code": (("alert", "show_code"), "b"),
+    "alert_show_hint": (("alert", "show_hint"), "b"),
+    "notify_on_start": (("alert", "notify_on_start"), "b"),
+    "zombie_after_s": (("alert", "zombie_after_s"), "i"),
     "api_timeout_s": (("api", "timeout_s"), "f"),
     "api_retries": (("api", "retries"), "i"),
     "api_retry_sleep_s": (("api", "retry_sleep_s"), "f"),
@@ -104,6 +110,9 @@ _MINER_KEYS = {
     "start_frequency": (("start", "frequency"), "i"),
     "start_coreVoltage": (("start", "coreVoltage"), "i"),
     "start_core_voltage": (("start", "coreVoltage"), "i"),
+    # v2.4.1: per-miner alert prefix (emoji + label); auto colored circle
+    # when absent (see alerts.assign_prefixes).
+    "alert_prefix": ("alert_prefix", "n"),
 }
 
 _TRUE_WORDS = {"true", "yes", "oui", "vrai", "1"}

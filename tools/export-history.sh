@@ -1,17 +1,26 @@
 #!/usr/bin/env bash
 # export-history.sh - export a local directory to a remote (rclone), safely.
 #
-# v2.4 generic tool: nothing is hardcoded. Usage:
-#   tools/export-history.sh <local-dir> <dest-name> [remote:base-path] [--check]
-#   tools/export-history.sh <local-dir> <dest-name> -c <config.ini|json> [--check]
+# v2.4.1: every refusal is explicit (cause + action), exit codes are
+# meaningful (0 = OK, 1 = safety guard refused, 2 = tool/config error),
+# and `--force` bypasses the daemon guard on purpose only.
+#
+# Usage:
+#   tools/export-history.sh <local-dir> <dest-name> [remote:base-path] [--check] [--force]
+#   tools/export-history.sh <local-dir> <dest-name> -c <config.ini|json> [--check] [--force]
 #
 # The remote and base path come, in order of priority, from:
 #   1. the 3rd argument (remote:base-path),
 #   2. the config file (-c, default: config.ini then config.json in the
 #      install dir): global keys export_remote / export_base_path.
 # If neither is set, the script REFUSES to run rather than guessing a
-# destination. A destination on another host (another user, another
-# account, S3, ...) therefore works unchanged.
+# destination. Any rclone-supported provider works (Google Drive, Dropbox,
+# pCloud, S3...): only the remote name changes.
+#
+# RULE: run this script as the user who owns the rclone config
+# (~/.config/rclone/rclone.conf). Running it as another user (root, the
+# daemon user...) fails the rclone guard below on purpose, and a config
+# pointing at ANOTHER account's Drive cannot be detected: keep one user.
 #
 # Safety rules baked in:
 #   - set -euo pipefail, the full destination is built in ONE variable
@@ -22,24 +31,28 @@
 #   - rclone copy, then rclone ls verification of the destination,
 #     optional rclone check with --check,
 #   - NOTHING is ever deleted on the remote before the copy is verified,
-#   - rclone 1.60 compatible: `listremotes` with `list remotes` fallback.
+#   - the daemon must be stopped (its history files are being written);
+#     --force skips this guard explicitly.
 #
 # Example (hivan's setup, also pre-filled in config.example.ini):
-#   tools/export-history.sh status/history Historique-2026-12-26 gdrive:bitaxe
-#   tools/export-history.sh /tmp/bench Benchmark-2026-12-25 --check
+#   sudo systemctl stop bitaxe-autotune
+#   tools/export-history.sh status/history Historique-2026-12-27 gdrive:bitaxe --check
+#   sudo systemctl start bitaxe-autotune
 set -euo pipefail
 
 usage() {
-    sed -n '2,30p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,40p' "$0" | sed 's/^# \{0,1\}//'
     exit "${1:-0}"
 }
 
 CHECK=0
+FORCE=0
 CONFIG=""
 ARGS=()
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --check) CHECK=1; shift ;;
+        --force) FORCE=1; shift ;;
         -c|--config) CONFIG="${2:?missing value for $1}"; shift 2 ;;
         -h|--help) usage 0 ;;
         *) ARGS+=("$1"); shift ;;
@@ -57,7 +70,18 @@ fi
 
 cd "$(dirname "$0")/.."
 
-[[ -d "$SRC_DIR" ]] || { echo "error: local directory not found: $SRC_DIR" >&2; exit 2; }
+[[ -d "$SRC_DIR" ]] || { echo "erreur : répertoire local introuvable : $SRC_DIR" >&2; exit 2; }
+
+# --- guard: the daemon must be stopped (history files are being written) -----
+if [[ "$FORCE" -eq 0 ]] && pgrep -f "bitaxe_autotune.main" >/dev/null 2>&1; then
+    echo "Refusé (garde-fou, code 1) : le daemon bitaxe-autotune est actif," >&2
+    echo "  les fichiers d'historique sont en cours d'écriture et l'archive" >&2
+    echo "  pourrait être tronquée." >&2
+    echo "  Action : sudo systemctl stop bitaxe-autotune, relancez l'export," >&2
+    echo "  puis sudo systemctl start bitaxe-autotune. Ou --force si vous" >&2
+    echo "  acceptez le risque." >&2
+    exit 1
+fi
 
 # --- resolve remote:base-path ------------------------------------------------
 REMOTE=""
@@ -103,9 +127,10 @@ PYEOF
     fi
 fi
 if [[ -z "$REMOTE" ]]; then
-    echo "error: no remote configured." >&2
-    echo "  pass it as 3rd argument (remote:base-path) or set export_remote /" >&2
-    echo "  export_base_path in [global] of the config (-c). Refusing to guess." >&2
+    echo "erreur (code 2) : aucun remote configuré." >&2
+    echo "  Action : passez remote:base-path en 3e argument, ou renseignez" >&2
+    echo "  export_remote / export_base_path dans [global] de la config (-c)." >&2
+    echo "  Le script refuse de deviner une destination." >&2
     exit 2
 fi
 # the FULL destination in one single variable (anti copy-paste error)
@@ -115,15 +140,35 @@ else
     DEST="${REMOTE}:${DEST_NAME}"
 fi
 
-# --- rclone present, 1.60-compatible remote listing ---------------------------
-command -v rclone >/dev/null 2>&1 || { echo "error: rclone not found in PATH" >&2; exit 2; }
+# --- guard: rclone present, config owned by THIS user, remote answers --------
+command -v rclone >/dev/null 2>&1 || {
+    echo "erreur (code 2) : rclone introuvable dans le PATH." >&2
+    echo "  Action : installez rclone (https://rclone.org/install/)." >&2
+    exit 2
+}
+RCONF="${RCLONE_CONFIG:-$HOME/.config/rclone/rclone.conf}"
+if [[ ! -r "$RCONF" ]]; then
+    echo "Refusé (garde-fou, code 1) : pas de config rclone pour l'utilisateur" >&2
+    echo "  courant ($USER, fichier attendu : $RCONF)." >&2
+    echo "  Action : exécutez le script sous l'utilisateur propriétaire de la" >&2
+    echo "  config rclone, ou configurez-la : rclone config." >&2
+    exit 1
+fi
 if rclone listremotes 2>/dev/null | grep -qx "${REMOTE}:"; then
     :
 elif rclone list remotes 2>/dev/null | grep -qx "${REMOTE}:"; then
     :
 else
-    echo "error: rclone remote '${REMOTE}:' is not configured (rclone listremotes)" >&2
-    exit 2
+    echo "Refusé (garde-fou, code 1) : le remote rclone '${REMOTE}:' n'existe pas" >&2
+    echo "  pour cet utilisateur (rclone listremotes)." >&2
+    echo "  Action : rclone config, ou corrigez export_remote dans la config." >&2
+    exit 1
+fi
+if ! rclone about "${REMOTE}:" >/dev/null 2>&1; then
+    echo "Refusé (garde-fou, code 1) : le remote '${REMOTE}:' ne répond pas" >&2
+    echo "  (rclone about). Compte verrouillé, jeton expiré, ou réseau coupé." >&2
+    echo "  Action : rclone config reconnect (OAuth), ou vérifiez le réseau." >&2
+    exit 1
 fi
 
 # --- staging owned by the invoking user ---------------------------------------
@@ -143,4 +188,4 @@ if [[ "$CHECK" -eq 1 ]]; then
     rclone check "$STAGE/$DEST_NAME" "$DEST"
 fi
 
-echo "OK: exported to $DEST (nothing was deleted on the remote)"
+echo "OK: exporté vers $DEST (rien n'a été supprimé sur le remote)"
