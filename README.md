@@ -1,6 +1,6 @@
 # bitaxe-autotune
 
-<!-- Version française : [README.fr.md](README.fr.md) -->
+🇫🇷 **[Version française](README.fr.md)**
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 

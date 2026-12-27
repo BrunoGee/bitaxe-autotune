@@ -1,6 +1,6 @@
 # bitaxe-autotune
 
-<!-- English version: [README.md](README.md) -->
+🇬🇧 **[English version](README.md)**
 
 [![Licence : MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
