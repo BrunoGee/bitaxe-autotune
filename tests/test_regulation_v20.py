@@ -104,14 +104,17 @@ class TestZones(unittest.TestCase):
         # v2.1.2: the cascade still cuts -25 MHz per step while the VR stays
         # over the ceiling, but successive steps are spaced by settle_s so
         # the temperature can stabilise between two cuts.
-        self.assertTrue(t._check_safety(readings(vrTemp=86)))
+        # v2.4.3: the telemetry frequency must match the internal target
+        # here so this test keeps exercising the cascade SPACING; the
+        # divergence case (reported < internal) has its own v2.4.3 tests.
+        self.assertTrue(t._check_safety(readings(vrTemp=86, frequency=850)))
         self.assertEqual(t.freq, 825.0)
         # Inside the stabilisation pause: watchdog keeps firing, no cut.
-        self.assertTrue(t._check_safety(readings(vrTemp=86)))
+        self.assertTrue(t._check_safety(readings(vrTemp=86, frequency=825)))
         self.assertEqual(t.freq, 825.0)
         # Once the pause has elapsed: the next cascade step fires.
         t._last_hard_backoff -= 10**6
-        self.assertTrue(t._check_safety(readings(vrTemp=86)))
+        self.assertTrue(t._check_safety(readings(vrTemp=86, frequency=825)))
         self.assertEqual(t.freq, 800.0)
 
     def test_red_never_raises_voltage(self):

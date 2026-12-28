@@ -910,6 +910,14 @@ def build_config(raw):
         if int(cw["max_backoffs"]) < 0:
             raise ValueError(f"miners[{i}]: corewatch.max_backoffs must be "
                              ">= 0")
+        # v2.4.3 (issue #1): a protective backoff subtracts this step from
+        # the current frequency; zero would make every backoff a no-op and
+        # a negative value would RAISE the frequency during a protection.
+        bfs = cw["backoff_freq_step"]
+        if (not _finite_number(bfs) or float(bfs) <= 0):
+            raise ValueError(f"miners[{i}]: corewatch.backoff_freq_step "
+                             "must be > 0")
+        cw["backoff_freq_step"] = float(bfs)
         # Soft safety margins are numeric and must leave a positive band
         # between the soft threshold and zero.  A zero margin disables it.
         for key in ("temp_margin_c", "vr_temp_margin_c", "power_margin_w",

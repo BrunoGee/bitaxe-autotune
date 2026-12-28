@@ -20,6 +20,10 @@ review the thresholds before climbing.
   with a baseline and restore-to-last-conform behavior.
 - **Cascading protections**: immediate backoff on temperature or rail breach,
   never above the hard limits.
+- **Confirmed protective writes** (v2.4.3): a failed PATCH is treated as
+  unconfirmed (target restored, cooldown not armed, retry on the next
+  reading), backoffs are computed from the frequency the miner REPORTS, and
+  fan boosts are never consumed by a write that did not land.
 - **Webhook alerts**: Telegram, Discord, Slack, ntfy, Gotify... any service
   accepting an HTTP POST. Levels ℹ️ INFO / ⚠️ WARN / ❌ ERROR / 🚨 CRITICAL,
   one emoji per level, per-miner prefix, actionable hints.
@@ -107,7 +111,7 @@ routine step.
 ### Tests
 
 ```bash
-python3 -m unittest discover -s tests -q   # 627 unit tests
+python3 -m unittest discover -s tests -q   # 639 unit tests
 python3 tools/sim_e2e.py                   # 22 end-to-end simulation phases
 ```
 

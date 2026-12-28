@@ -274,6 +274,9 @@ class MinerTuner(threading.Thread):
         self._fan_boost_armed_high = False
         self._fan_below_reads = 0
         self._fan_pending = None      # staged floor awaiting a PATCH
+        # v2.4.3 (issue #1): snapshot of the pre-change fan state, used to
+        # roll back a floor whose PATCH failed so the boost is not consumed.
+        self._fan_undo = None
         self._fan_startup_done = False
         # v2.4: floor dwell timer for fan_min_dwell_s (blocks decreases only)
         self._fan_floor_since = _NEVER
@@ -673,6 +676,9 @@ class MinerTuner(threading.Thread):
         if applied:
             self._save_snapshot()
             self._last_climb = time.monotonic()
+            if pending:
+                # v2.4.3 (issue #1): the bundled fan floor is confirmed.
+                self._fan_undo = None
             if self._post_restart_hold:
                 # A safety backoff during the hold lowers the recovery target;
                 # a later mismatch must reapply this safe pair, not raise the
@@ -681,6 +687,10 @@ class MinerTuner(threading.Thread):
             logger.info("%s: %.0f MHz / %.0f mV (%s)",
                         self.cfg["name"], self.freq, self.volt, reason)
             return True
+        if pending:
+            # v2.4.3 (issue #1): the bundled fan change died with the probe
+            # PATCH: roll the floor back so the boost is not consumed.
+            self._fan_rollback()
         return False
 
     def _apply_safe(self, reason, level="WARN"):
@@ -1100,7 +1110,7 @@ class MinerTuner(threading.Thread):
             self.watcher.set_num_cores(detected)
             self.watcher.reset()
 
-    def _backoff_freq(self, reason):
+    def _backoff_freq(self, reason, info=None):
         # v2.1.2: a protective backoff is no longer a tuning incident: no
         # hold, no autonomy escalation, no safe-pair reset. The card stays
         # in its region and the measurement is reset so the new pair gets a
@@ -1112,11 +1122,19 @@ class MinerTuner(threading.Thread):
             # Still inside the stabilisation pause of a previous step:
             # hold the line, the ceiling watchdog re-fires afterwards.
             return False
-        self._last_hard_backoff = now
-        self._performance_reset()
+        # v2.4.3 (issue #1): a protective reduction is computed from the
+        # frequency the miner REPORTS, never from the internal target alone.
+        # After a failed write (or an external change in climb mode) the
+        # internal value can sit above the real one; min(internal, reported)
+        # guarantees a backoff can never raise the actual frequency.
+        base_freq = self.freq
+        if info is not None:
+            reported = info.get("frequency")
+            if _finite_number(reported) and float(reported) > 0:
+                base_freq = min(base_freq, float(reported))
         step = float(self.cw_cfg.get("backoff_freq_step",
                                      self.tuning["freq_step"]))
-        new_freq = max(self._limit("min_frequency"), self.freq - step)
+        new_freq = max(self._limit("min_frequency"), base_freq - step)
         # Bring the voltage down with the frequency: an inherited overvolt
         # at a reduced frequency is wasteful and can itself destabilise
         # the chip. If the curve has a confirmed-stable voltage for the
@@ -1129,14 +1147,31 @@ class MinerTuner(threading.Thread):
         if curve_volt is not None and curve_volt < old_volt:
             # 2.0.1 decision: during a protective backoff the voltage may only
             # follow the learned curve downward, never increase.
-            self.volt = max(curve_volt, start_volt)
+            new_volt = max(curve_volt, start_volt)
         elif old_volt > start_volt:
-            self.volt = max(old_volt - int(self.tuning["volt_step"]),
-                            start_volt)
-        if self.volt > old_volt:
-            self.volt = old_volt
-        self.freq = new_freq
-        return self._apply(reason)
+            new_volt = max(old_volt - int(self.tuning["volt_step"]),
+                           start_volt)
+        else:
+            new_volt = old_volt
+        if new_volt > old_volt:
+            new_volt = old_volt
+        old_pair = (self.freq, self.volt)
+        self.freq, self.volt = new_freq, new_volt
+        applied = self._apply(reason)
+        if not applied:
+            # v2.4.3 (issue #1): the write is UNCONFIRMED. The miner still
+            # runs the old settings: restore the previous target and do NOT
+            # arm the cooldown, so the next hot reading retries instead of
+            # sitting on a reduction that never happened.
+            self.freq, self.volt = old_pair
+            logger.warning("%s: protective backoff PATCH failed; target "
+                           "restored to %.0f MHz / %.0f mV, will retry on "
+                           "the next reading",
+                           self.cfg["name"], self.freq, self.volt)
+            return False
+        self._last_hard_backoff = now
+        self._performance_reset()
+        return True
 
     def _vr_ascent_blocked(self):
         """v2.0: true while the VR regulation freezes any ascent.
@@ -1287,7 +1322,7 @@ class MinerTuner(threading.Thread):
                 cap = freq
         return cap
 
-    def _margin_backoff(self, code, message, reason):
+    def _margin_backoff(self, code, message, reason, info=None):
         """Back off in a soft margin, at most once per settle_s.
 
         The margin hold blocks climbing and efficiency candidates. During
@@ -1304,7 +1339,7 @@ class MinerTuner(threading.Thread):
             self._performance_protect(reason)
             if self.efficiency is not None:
                 self._reset_efficiency()
-            self._backoff_freq(reason)
+            self._backoff_freq(reason, info=info)
             self.alerter.alert(self.cfg["name"], code, message, level="WARN")
             return True
         return False
@@ -1356,7 +1391,8 @@ class MinerTuner(threading.Thread):
                 self._note_rail_limit(voltage_in)
             self._backoff_freq(
                 f"5V rail {voltage_in:.3f} V outside "
-                f"{self.limits['min_input_v']:g}-{self.limits['max_input_v']:g} V")
+                f"{self.limits['min_input_v']:g}-{self.limits['max_input_v']:g} V",
+                info=info)
             self.alerter.alert(self.cfg["name"], "input_voltage",
                                f"5V rail out of range: {voltage_in:.3f} V, "
                                "backing off frequency",
@@ -1366,7 +1402,8 @@ class MinerTuner(threading.Thread):
         # Hard ceilings remain immediate and take priority over every soft
         # margin, regardless of the settle dwell.
         if temp >= self.limits["max_temp"]:
-            self._backoff_freq(f"chip {temp}°C >= {self.limits['max_temp']}°C")
+            self._backoff_freq(f"chip {temp}°C >= {self.limits['max_temp']}°C",
+                               info=info)
             self.alerter.alert(self.cfg["name"], "overtemp",
                                f"chip {temp}°C, backing off frequency",
                                level="WARN")
@@ -1377,13 +1414,15 @@ class MinerTuner(threading.Thread):
             self._vr_resume_pending = True
             self._vr_stable_since = None
             self._note_vr_backoff()
-            self._backoff_freq(f"VR {vr_temp}°C >= {self.limits['max_vr_temp']}°C")
+            self._backoff_freq(f"VR {vr_temp}°C >= {self.limits['max_vr_temp']}°C",
+                               info=info)
             self.alerter.alert(self.cfg["name"], "vr_overtemp",
                                f"VR {vr_temp}°C, backing off frequency",
                                level="WARN")
             return True
         if power >= self.limits["max_power_w"]:
-            self._backoff_freq(f"{power} W >= {self.limits['max_power_w']} W")
+            self._backoff_freq(f"{power} W >= {self.limits['max_power_w']} W",
+                               info=info)
             self.alerter.alert(self.cfg["name"], "overpower",
                                f"{power} W, backing off frequency", level="WARN")
             return True
@@ -1406,7 +1445,8 @@ class MinerTuner(threading.Thread):
                     >= float(self.tuning.get("settle_s", 90))):
                 self._performance_reset()
                 self._backoff_freq(
-                    f"soft 5V rail margin at {voltage_in:.3f} V")
+                    f"soft 5V rail margin at {voltage_in:.3f} V",
+                    info=info)
                 self.alerter.alert(
                     self.cfg["name"], "input_voltage_margin",
                     f"5V rail {voltage_in:.3f} V within {input_margin:g} V "
@@ -1447,7 +1487,8 @@ class MinerTuner(threading.Thread):
                 "overpower_margin",
                 f"{power} W within {power_margin:g} W of "
                 f"{self.limits['max_power_w']} W ceiling",
-                f"soft power margin at {power} W")
+                f"soft power margin at {power} W",
+                info=info)
         return False
 
     def _check_hang(self, info):
@@ -1513,7 +1554,7 @@ class MinerTuner(threading.Thread):
         """
         if self._check_thermal(info):
             return True
-        if self._check_cores():
+        if self._check_cores(info):
             return True
         return self._check_hashrate_watchdog(info)
 
@@ -1681,7 +1722,8 @@ class MinerTuner(threading.Thread):
                 return False
             self._backoff_freq(
                 f"thermal: {temp}°C above target "
-                f"{self.thermal['target_temp']}°C")
+                f"{self.thermal['target_temp']}°C",
+                info=info)
             return True
         vr_target = self._thermal_vr_target()
         vr_temp = info.get("vrTemp")
@@ -1693,11 +1735,12 @@ class MinerTuner(threading.Thread):
                 return False
             self._backoff_freq(
                 f"thermal: VR {vr_temp}°C above VR target "
-                f"{vr_target:.0f}°C")
+                f"{vr_target:.0f}°C",
+                info=info)
             return True
         return False
 
-    def _check_cores(self):
+    def _check_cores(self, info=None):
         if not self.watcher:
             return False
         health = self.watcher.health()
@@ -1715,7 +1758,8 @@ class MinerTuner(threading.Thread):
                 self.volt = self._base_volt
                 self._ceiling_backoffs = 0
                 self._backoff_freq(
-                    f"silent cores: {health.reason}")
+                    f"silent cores: {health.reason}",
+                    info=info)
                 self.watcher.reset()
                 self.alerter.alert(
                     self.cfg["name"], "silent_cores",
@@ -2295,6 +2339,12 @@ class MinerTuner(threading.Thread):
         dwell = float(self.regulation.get("fan_min_dwell_s", 300))
         now = time.monotonic()
 
+        # v2.4.3 (issue #1): pre-evaluation state, restored by
+        # _fan_rollback() when the staged PATCH fails so a boost that
+        # never reached the miner is not consumed.
+        undo = (self._fan_floor, self._fan_boosts_done,
+                self._fan_boost_armed_low, self._fan_boost_armed_high,
+                self._fan_below_reads, self._fan_floor_since)
         new_floor = self._fan_floor
         reason = ""
         if in_vr_zone:
@@ -2334,9 +2384,6 @@ class MinerTuner(threading.Thread):
                         "fan_return_reads", 2))
                         and self._fan_floor > start_floor + 0.5):
                     new_floor = start_floor
-                    self._fan_boosts_done = 0
-                    self._fan_boost_armed_low = False
-                    self._fan_boost_armed_high = False
                     reason = (f"ASIC back under {ret_th:.0f}C: floor "
                               f"returns to {start_floor:.0f}%")
             else:
@@ -2350,6 +2397,18 @@ class MinerTuner(threading.Thread):
             reason = ""
 
         if reason:
+            # v2.4.3 (issue #1): keep the pre-evaluation snapshot so a
+            # failed PATCH can roll the floor back without consuming the
+            # boost.
+            self._fan_undo = undo
+            # v2.4.3 (issue #1): the boost budget is reset only when the
+            # floor really returns to baseline; a dwell-blocked decrease
+            # keeps it, so a hovering ASIC cannot buy a third boost.
+            if new_floor <= start_floor + 0.5:
+                self._fan_boosts_done = 0
+                self._fan_boost_armed_low = False
+                self._fan_boost_armed_high = False
+                self._fan_below_reads = 0
             self._fan_floor = new_floor
             self._fan_floor_since = now
             self._fan_pending = {"minFanSpeed": int(round(new_floor))}
@@ -2366,21 +2425,40 @@ class MinerTuner(threading.Thread):
         self._fan_pending = None
         return pending
 
+    def _fan_rollback(self):
+        """v2.4.3 (issue #1): a failed fan PATCH is unconfirmed.
+
+        The staged floor never reached the miner: restore the previous
+        floor and boost budget so the regulation retries on the next
+        reading instead of believing a boost that never happened.
+        """
+        undo = self._fan_undo
+        self._fan_undo = None
+        if undo is None:
+            return
+        (self._fan_floor, self._fan_boosts_done,
+         self._fan_boost_armed_low, self._fan_boost_armed_high,
+         self._fan_below_reads, self._fan_floor_since) = undo
+        logger.warning("%s: fan PATCH failed: floor restored to %.0f%% "
+                       "(boost not consumed), retrying next cycle",
+                       self.cfg["name"], self._fan_floor)
+
     def _fan_flush(self):
         """Send a staged floor that no probe PATCH absorbed (v2.3)."""
         pending = self._fan_pop_pending()
         if not pending:
             return
         if self.no_apply:
+            self._fan_undo = None
             logger.info("%s: [no-apply] would set %s", self.cfg["name"],
                         pending)
             return
         if self.api.patch_fields(pending):
+            self._fan_undo = None
             logger.info("%s: fan PATCH applied: %s", self.cfg["name"],
                         pending)
         else:
-            logger.warning("%s: fan PATCH failed: %s", self.cfg["name"],
-                           pending)
+            self._fan_rollback()
 
     def _write_status(self, info, health=None):
         try:

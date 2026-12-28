@@ -21,6 +21,11 @@ compatibilité de l'API et révisez les seuils avant toute montée.
   fin, avec référence (baseline) et retour au dernier point conforme.
 - **Protections en cascade** : recul immédiat sur dépassement de température ou
   de rail, jamais au-dessus des plafonds durs.
+- **Écritures protectrices confirmées** (v2.4.3) : un PATCH raté est traité
+  comme non confirmé (cible restaurée, cooldown non armé, nouvelle tentative
+  à la lecture suivante), les reculs se calculent depuis la fréquence
+  RAPPORTÉE par le mineur, et un boost ventilateur n'est jamais consommé
+  par une écriture qui n'est pas arrivée.
 - **Alertes webhook** : Telegram, Discord, Slack, ntfy, Gotify... tout service
   acceptant un POST HTTP. Niveaux ℹ️ INFO / ⚠️ WARN / ❌ ERROR / 🚨 CRITICAL,
   un emoji par niveau, préfixe par mineur, indices actionnables (hints).
@@ -112,7 +117,7 @@ pour une suspicion précise, pas une étape de routine.
 ### Tests
 
 ```bash
-python3 -m unittest discover -s tests -q   # 627 tests
+python3 -m unittest discover -s tests -q   # 639 tests
 python3 tools/sim_e2e.py                   # 22 phases de bout en bout
 ```
 
