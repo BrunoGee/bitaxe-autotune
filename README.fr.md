@@ -112,7 +112,7 @@ pour une suspicion précise, pas une étape de routine.
 ### Tests
 
 ```bash
-python3 -m unittest discover -s tests -q   # 613 tests
+python3 -m unittest discover -s tests -q   # 627 tests
 python3 tools/sim_e2e.py                   # 22 phases de bout en bout
 ```
 
@@ -292,7 +292,11 @@ jamais le Pi autrement ; le démon écrit aussi une copie de config sans
 secrets (`status/config.public.json`) pour que les outils en lecture seule
 n'aient besoin d'aucun secret. Les lignes de journal masquent toujours
 l'URL de webhook (token et chat id remplacés par `***`) : le journal
-système ne porte jamais le secret.
+système ne porte jamais le secret. Les fichiers d'état sur disque ne
+stockent pas non plus l'URL brute : ils gardent une empreinte
+non réversible (sha256) pour détecter un changement de webhook, sont
+écrits pour le propriétaire seul (`0600`), et l'unité systemd pose
+`UMask=0077` pour que tout fichier créé par le démon reste privé.
 
 ## Sources et crédits
 

@@ -107,7 +107,7 @@ routine step.
 ### Tests
 
 ```bash
-python3 -m unittest discover -s tests -q   # 613 unit tests
+python3 -m unittest discover -s tests -q   # 627 unit tests
 python3 tools/sim_e2e.py                   # 22 end-to-end simulation phases
 ```
 
@@ -275,7 +275,11 @@ its own secret) is sent over HTTPS by Telegram/Discord/ntfy, but never
 leaves the Pi otherwise; the daemon also writes a secret-free config copy
 (`status/config.public.json`) so read-only tools need no secrets. Log
 lines always mask the webhook URL (token and chat id replaced with `***`),
-so the system journal never carries the secret.
+so the system journal never carries the secret. State files on disk never
+store the raw webhook URL either: they keep a non-reversible fingerprint
+(sha256) to detect a webhook change, are written owner-only (`0600`), and
+the systemd unit sets `UMask=0077` so every daemon-created file stays
+private.
 
 ## Sources and credits
 

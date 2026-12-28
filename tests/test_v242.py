@@ -4,6 +4,7 @@ prefix, startup IP line, one-time "tuner updated" / "ESP-Miner updated"
 notices, wizard webhook probe, catalog completeness, export-history USER
 bugfix."""
 
+import hashlib
 import json
 import logging
 import os
@@ -835,6 +836,127 @@ class TestGeminiPass2Validation(unittest.TestCase):
             build_config({"miners": [{"ip": "10.0.0.1"}],
                           "api": {"retries": 0}})
         self.assertIn("global.api.retries", str(ctx.exception))
+
+
+# ---------------------------------------------- ChatGPT pass: state privacy
+# v2.4.2 external review (ChatGPT): the alert state files stored the raw
+# webhook URL (Telegram bot token + chat id) in plain text, with default
+# 0644 permissions and no UMask in the systemd unit. The wizard's ask_int
+# silently truncated "58.9" and crashed on "inf" (uncaught OverflowError).
+
+class TestWebhookStatePrivacy(unittest.TestCase):
+
+    def setUp(self):
+        self.token = "1234567890:AAFfakenotarealtokenXYZ"
+        self.chat = "424242"
+        self.url = (f"https://api.telegram.org/bot{self.token}/sendMessage"
+                    f"?chat_id={self.chat}")
+        self.status_dir = tempfile.mkdtemp()
+        self.alerter = Alerter(self.status_dir, webhook_url=self.url,
+                               min_level="INFO")
+
+    def _read_raw(self, name):
+        with open(os.path.join(self.status_dir, name),
+                  encoding="utf-8") as fh:
+            return fh.read()
+
+    def test_state_file_never_contains_the_url(self):
+        # __init__ persists once at startup: the file must carry the
+        # fingerprint, never the raw URL (token + chat id).
+        raw = self._read_raw("alerts_state.json")
+        self.assertNotIn(self.token, raw)
+        self.assertNotIn(self.chat, raw)
+        self.assertNotIn("api.telegram.org", raw)
+        state = json.loads(raw)
+        self.assertNotIn("url", state["webhook"])
+        self.assertEqual(state["webhook"]["url_fp"],
+                         hashlib.sha256(
+                             self.url.encode()).hexdigest()[:16])
+
+    def test_state_file_is_owner_only(self):
+        mode = os.stat(os.path.join(self.status_dir,
+                                   "alerts_state.json")).st_mode
+        self.assertEqual(mode & 0o777, 0o600)
+
+    def test_welcome_scrubs_legacy_url_file(self):
+        # Simulate a pre-v2.4.2 welcome file: raw URL, world-readable.
+        legacy = os.path.join(self.status_dir, ".webhook_welcome.json")
+        with open(legacy, "w", encoding="utf-8") as fh:
+            json.dump({"url": self.url, "sent": True, "ts": 1.0}, fh)
+        os.chmod(legacy, 0o644)
+        with mock.patch.object(self.alerter, "_send_text",
+                               return_value=True) as send:
+            self.alerter.maybe_send_welcome([], "2.4.2", {})
+        raw = self._read_raw(".webhook_welcome.json")
+        self.assertNotIn(self.token, raw)
+        self.assertNotIn("api.telegram.org", raw)
+        state = json.loads(raw)
+        self.assertIn("url_fp", state)
+        self.assertNotIn("url", state)
+        self.assertEqual(os.stat(legacy).st_mode & 0o777, 0o600)
+        # same webhook + already sent: no duplicate welcome after scrub
+        self.assertFalse(send.called)
+
+    def test_welcome_resends_only_when_fingerprint_changes(self):
+        calls = []
+        with mock.patch.object(self.alerter, "_send_text",
+                               side_effect=lambda *a, **k: calls.append(a)
+                               or True):
+            self.alerter.maybe_send_welcome([], "2.4.2", {})
+            self.alerter.maybe_send_welcome([], "2.4.2", {})   # same URL
+            self.assertEqual(len(calls), 1)
+            self.alerter.webhook_url = self.url.replace(self.chat, "999")
+            self.alerter.maybe_send_welcome([], "2.4.2", {})   # new URL
+            self.assertEqual(len(calls), 2)
+        raw = self._read_raw(".webhook_welcome.json")
+        self.assertNotIn(self.token, raw)
+
+    def test_notify_once_and_startup_files_are_owner_only(self):
+        self.alerter.record_once("firmware", "2.15.4")
+        path = os.path.join(self.status_dir, ".notify_once.json")
+        self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
+        with mock.patch.object(self.alerter, "_send_text",
+                               return_value=True):
+            self.alerter.send_startup([], "2.4.2", {}, force=True)
+        path = os.path.join(self.status_dir, ".startup_last.json")
+        self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
+
+
+class TestWizardAskIntRegression(unittest.TestCase):
+    """ask_int must reject fractions and inf/nan instead of truncating
+    or crashing (int(float("inf")) raises an uncaught OverflowError)."""
+
+    def _ask(self, inputs, lo=None, hi=None):
+        import contextlib
+        import io
+        out = io.StringIO()
+        with mock.patch("builtins.input", side_effect=inputs), \
+                contextlib.redirect_stdout(out):
+            value = wizard.ask_int("value", 60, lo=lo, hi=hi)
+        return value, out.getvalue()
+
+    def test_fraction_is_rejected_not_truncated(self):
+        value, out = self._ask(["58.9", "59"])
+        self.assertEqual(value, 59)
+        self.assertIn("whole number", out)
+
+    def test_inf_does_not_crash(self):
+        value, out = self._ask(["inf", "60"])
+        self.assertEqual(value, 60)   # no OverflowError escaped ask_int
+
+    def test_nan_is_rejected(self):
+        value, out = self._ask(["nan", "60"])
+        self.assertEqual(value, 60)
+
+    def test_whole_float_is_accepted(self):
+        value, out = self._ask(["58.0"])
+        self.assertEqual(value, 58)
+        self.assertNotIn("whole number", out)
+
+    def test_range_still_enforced(self):
+        value, out = self._ask(["99", "70"], lo=40, hi=70)
+        self.assertEqual(value, 70)
+        self.assertIn("between", out)
 
 
 if __name__ == "__main__":

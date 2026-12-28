@@ -30,6 +30,7 @@ v2.4.2 changes:
     that bypass alert_min_level, persisted per value.
 """
 
+import hashlib
 import json
 import logging
 import os
@@ -71,6 +72,38 @@ def _mask_webhook_url(url):
     s = re.sub(r"(?<=/)[^/?&\s.]{16,}", "***", s)      # opaque tokens (Discord, ntfy); hosts keep their dots
     s = re.sub(r"([?&]chat_id=)[^&\s]*", r"\1***", s)   # chat id
     return s
+
+
+def _webhook_fingerprint(url):
+    """v2.4.2: stable non-reversible id of a webhook URL (sha256, 16 hex).
+
+    A Telegram URL embeds the bot token and the chat id; state files on
+    disk must never carry the raw URL. The fingerprint is enough to detect
+    "the webhook changed" (welcome re-send) without storing the secret.
+    """
+    return hashlib.sha256(str(url or "").encode("utf-8")).hexdigest()[:16]
+
+
+def _dump_json_private(path, payload):
+    """v2.4.2: atomically write `payload` as JSON with owner-only mode 0600.
+
+    State files live next to the config and may be written by any tuner
+    thread: per-thread tmp file (defense in depth, callers hold the lock),
+    created 0600 so a secret-bearing state is never world-readable, even
+    transiently. `os.replace` keeps the write atomic.
+    """
+    tmp = f"{path}.tmp.{threading.get_ident()}"
+    try:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, indent=2, ensure_ascii=False)
+        os.chmod(tmp, 0o600)   # O_CREAT mode is umask-masked; force it
+        os.replace(tmp, path)
+    finally:
+        try:
+            os.unlink(tmp)      # no-op after a successful replace
+        except OSError:
+            pass
 
 # Active alerts older than this are pruned from the persisted state, so
 # --status never shows entries frozen forever (TTL 2 h).
@@ -186,7 +219,11 @@ class Alerter:
             os.makedirs(self.status_dir, exist_ok=True)
             state = {
                 "webhook": {
-                    "url": self.webhook_url,
+                    # v2.4.2: fingerprint, never the raw URL (the URL embeds
+                    # the bot token + chat id; the file used to carry it in
+                    # plain text). Nothing reads the URL back: --status only
+                    # shows the health fields.
+                    "url_fp": _webhook_fingerprint(self.webhook_url),
                     "healthy": self._webhook_fail_streak < WEBHOOK_FAIL_STREAK_LIMIT,
                     "fail_streak": self._webhook_fail_streak,
                     "last_success_ts": self._last_webhook_ok,
@@ -196,12 +233,9 @@ class Alerter:
             }
             # v2.4.2 hotfix: unique tmp per thread (the lock already
             # serializes, this is defense in depth against any future
-            # caller outside the lock).
-            tmp = f"{self._state_path}.tmp.{threading.get_ident()}"
+            # caller outside the lock). v2.4.2: written 0600 (private).
             try:
-                with open(tmp, "w", encoding="utf-8") as fh:
-                    json.dump(state, fh, indent=2, ensure_ascii=False)
-                os.replace(tmp, self._state_path)
+                _dump_json_private(self._state_path, state)
             except OSError as err:
                 logger.warning("cannot write alerts state: %s", err)
 
@@ -505,20 +539,36 @@ class Alerter:
         """Send the welcome message once per webhook_url (first success)."""
         if self.dry_run or not self.webhook_url:
             return
+        fp = _webhook_fingerprint(self.webhook_url)
         try:
             with open(self._welcome_state_path, encoding="utf-8") as fh:
                 state = json.load(fh)
         except (OSError, ValueError):
             state = {}
-        if state.get("url") == self.webhook_url and state.get("sent"):
+        # v2.4.2: legacy files stored the raw URL (bot token + chat id in
+        # plain text). Scrub them to the fingerprint form immediately, even
+        # when the webhook is down and no rewrite would happen otherwise.
+        if "url" in state:
+            try:
+                _dump_json_private(self._welcome_state_path, {
+                    "url_fp": _webhook_fingerprint(state.get("url")),
+                    "sent": bool(state.get("sent")),
+                    "ts": state.get("ts"),
+                })
+                state = {"url_fp": _webhook_fingerprint(state.get("url")),
+                         "sent": bool(state.get("sent")),
+                         "ts": state.get("ts")}
+            except OSError as err:
+                logger.warning("cannot scrub welcome state: %s", err)
+        if state.get("url_fp") == fp and state.get("sent"):
             return
         text = self.build_welcome(miners, version, alert_cfg)
         if self._send_text(text, "welcome", "INFO"):
             try:
                 os.makedirs(self.status_dir, exist_ok=True)
-                with open(self._welcome_state_path, "w", encoding="utf-8") as fh:
-                    json.dump({"url": self.webhook_url, "sent": True,
-                               "ts": time.time()}, fh)
+                # v2.4.2: fingerprint + 0600, never the raw URL.
+                _dump_json_private(self._welcome_state_path, {
+                    "url_fp": fp, "sent": True, "ts": time.time()})
             except OSError as err:
                 logger.warning("cannot write welcome state: %s", err)
 
@@ -557,8 +607,8 @@ class Alerter:
         if ok:
             try:
                 os.makedirs(self.status_dir, exist_ok=True)
-                with open(self._startup_state_path, "w", encoding="utf-8") as fh:
-                    json.dump({"ts": now}, fh)
+                # v2.4.2: state files are written owner-only (0600).
+                _dump_json_private(self._startup_state_path, {"ts": now})
             except OSError:
                 pass
         return ok
@@ -577,10 +627,9 @@ class Alerter:
 
     def _write_once_state(self, state):
         path = os.path.join(self.status_dir, self._NOTIFY_ONCE_PATH)
-        tmp = f"{path}.tmp.{threading.get_ident()}"
-        with open(tmp, "w", encoding="utf-8") as fh:
-            json.dump(state, fh, indent=2, ensure_ascii=False)
-        os.replace(tmp, path)
+        # v2.4.2: state files are written owner-only (0600), like every
+        # other persisted state of the daemon.
+        _dump_json_private(path, state)
 
     def get_once(self, key):
         """Last recorded value for `key` (None when never recorded)."""

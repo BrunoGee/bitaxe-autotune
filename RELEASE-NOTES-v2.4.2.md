@@ -123,6 +123,18 @@ point, 2026-12-28). `tuner.py` is unchanged (frozen in v2.4.x).
   on hard-coded fallbacks) now live in both, with a dedicated
   `action_hold` key so the performance-hold line no longer reuses the
   intervention wording in English (617 tests total).
+  A fifth review pass closed the last secret-on-disk gap: the alert
+  state files (`alerts_state.json`, `.webhook_welcome.json`) stored the
+  raw webhook URL (Telegram bot token + chat id) in plain text with
+  default 0644 permissions; they now keep only a non-reversible sha256
+  fingerprint (enough to detect a webhook change), every daemon state
+  file is written owner-only (0600), legacy files are scrubbed on
+  sight, and the systemd unit sets `UMask=0077` so all daemon-created
+  files stay private. The wizard's `ask_int` also stopped silently
+  truncating a fractional answer ("58.9" became 58) and no longer
+  crashes on "inf" (uncaught OverflowError): it enforces the whole
+  number its error message promises, like the config loader
+  (627 tests total).
 
 ## Upgrade
 
@@ -231,4 +243,17 @@ catalogues UI redeviennent symétriques : les neuf clés de statut qui
 n'existaient qu'en anglais (le français reposait sur des replis codés
 en dur) sont dans les deux, avec une clé `action_hold` dédiée pour que
 la ligne de pause performance ne réutilise plus le libellé
-d'intervention en anglais (617 tests verts).
+d'intervention en anglais (617 tests verts). Une cinquième passe a fermé
+la dernière fuite de secret sur disque : les fichiers d'état des alertes
+(`alerts_state.json`, `.webhook_welcome.json`) stockaient l'URL de
+webhook brute (token du bot Telegram + chat id) en clair avec les
+permissions par défaut 0644 ; ils ne gardent plus qu'une empreinte sha256
+non réversible (suffisante pour détecter un changement de webhook),
+chaque fichier d'état du démon est écrit pour le propriétaire seul
+(0600), les anciens fichiers sont nettoyés au premier contact, et
+l'unité systemd pose `UMask=0077` pour que tout fichier créé par le démon
+reste privé. Le `ask_int` du wizard ne tronque plus non plus en silence
+une réponse décimale (« 58,9 » devenait 58) et ne plante plus sur « inf »
+(OverflowError non interceptée) : il exige désormais le nombre entier que
+son message d'erreur promet, comme le chargeur de config
+(627 tests verts).

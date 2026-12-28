@@ -278,10 +278,22 @@ def ask_int(prompt, default, lo=None, hi=None, optional=False):
         if optional and raw == "":
             return None
         try:
-            value = int(float(raw))
+            # v2.4.2: parse as float first so "inf"/"nan" are caught by the
+            # finite check instead of raising OverflowError in int(), and a
+            # fractional input ("58.9") is rejected as promised by the
+            # "whole number" message instead of being silently truncated
+            # (int(float(raw)) used to accept it as 58).
+            value = float(raw)
         except ValueError:
             print("  " + t("whole_number"))
             continue
+        if not math.isfinite(value):
+            print("  " + t("finite"))
+            continue
+        if int(value) != value:
+            print("  " + t("whole_number"))
+            continue
+        value = int(value)
         if (lo is not None and value < lo) or (hi is not None and value > hi):
             print("  " + t("between", lo=lo, hi=hi))
             continue

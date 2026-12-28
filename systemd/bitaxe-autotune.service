@@ -17,6 +17,9 @@ TimeoutStopSec=120
 NoNewPrivileges=true
 ProtectHome=true
 PrivateTmp=true
+# v2.4.2: every file the daemon creates (state, history, curves,
+# snapshots) stays owner-only; state files may sit next to secrets.
+UMask=0077
 
 [Install]
 WantedBy=multi-user.target
