@@ -155,14 +155,48 @@ elle remplace la valeur de `[global]` pour cette carte uniquement.
 | `alert_prefix` | auto | Préfixe par mineur : ronds de couleur 🔴🟠🟡🟢🔵🟣🟤⚫⚪ si absent |
 | `notify_on_start` | `true` | Message à chaque démarrage du daemon (throttle 1/h) |
 | `zombie_after_s` | `600` | Durée d'injoignabilité avant l'alerte CRITICAL `miner_zombie` |
+| `firmware_check_interval_s` | `300` | v2.4.2 : lit uniquement le champ `version` ESP-Miner de chaque carte ; chaque changement envoie UNE fois « ESP-Miner mis à jour ». `0` = désactivé |
 
 Deux messages spéciaux : le **message de bienvenue** (une seule fois, au
 premier envoi réussi ou si l'URL change : mineurs, préfixes, format, et
 comment modifier chaque réglage) et le **message de démarrage** (un mineur
-par ligne : préfixe, nom, réglage courant, mode). Le `--status` affiche la
-santé du webhook ; 5 échecs consécutifs = état défaillant. Un doublon de
-préfixe dans la flotte génère un avertissement non bloquant dans le message
-de démarrage.
+par ligne : préfixe, lien cliquable `http://<ip>`, réglage courant, mode).
+Le `--status` affiche la santé du webhook ; 5 échecs consécutifs = état
+défaillant. Un doublon de préfixe dans la flotte génère un avertissement
+non bloquant dans le message de démarrage. Deux notifications uniques
+(v2.4.2) contournent aussi le filtre de sévérité : **tuner mis à jour**
+(changement de version du daemon constaté au démarrage) et **ESP-Miner
+mis à jour** (changement de firmware détecté par carte).
+
+### Créer le webhook Telegram
+
+Les alertes sont livrées par un bot Telegram dans un chat privé.
+Mise en place : environ 5 minutes, aucun serveur nécessaire.
+
+1. **Créer le bot** : dans Telegram, parlez à [@BotFather](https://t.me/BotFather),
+   envoyez `/newbot`, choisissez un nom d'affichage (ex. `Bitaxe Tuner`)
+   et un identifiant finissant par `bot` (ex. `bitaxe_tuner_bot`).
+   BotFather répond avec le **token** (`123456789:AA...`) : c'est le mot de
+   passe du bot, gardez-le privé (révocable à tout moment via `/revoke`
+   dans BotFather).
+2. **Récupérer le chat_id** : envoyez n'importe quel message à votre bot
+   (bouton Start dans son chat), puis ouvrez dans un navigateur :
+   `https://api.telegram.org/bot<TOKEN>/getUpdates` et cherchez
+   `"chat":{"id":123456789,...}`. Ce numéro est votre **chat_id** (un chat
+   privé : vous seul recevez les alertes).
+3. **Construire l'URL** et la mettre dans `[global]` de `config.ini` :
+   `webhook_url = https://api.telegram.org/bot<TOKEN>/sendMessage?chat_id=<CHAT_ID>`
+4. **Tester** : l'assistant (`python -m bitaxe_autotune.wizard`) envoie un
+   message de test dès que vous saisissez l'URL ; le daemon envoie aussi le
+   message de bienvenue au premier envoi réussi. Si rien n'arrive,
+   vérifiez le token, le chat_id, et que vous avez appuyé sur Start dans le
+   chat du bot.
+
+La même démarche fonctionne avec un webhook Discord (Paramètres du
+serveur → Intégrations → Webhooks → Copier l'URL) ou tout service
+acceptant un POST HTTP (ntfy, Gotify...). Astuce Discord : appuyez sur
+Retour arrière dans l'invite de l'assistant pour coller, le terminal ne
+supporte pas Ctrl+V.
 
 ### Niveaux et exemples
 
@@ -174,10 +208,11 @@ de démarrage.
 | INFO | ℹ️ | Régulation normale : baseline, sondes, gels de zone, démarrage |
 
 ```text
-⚠️ 🟠 bitaxe-Old — non conforme persistante : médiane 1723,7 GH/s = 95,5 % de
-l'attendu (requis ≥ 98 %) [performance_non_conform]
-→ Hashrate stable mais sous la référence. Aucune action si stable ; consulter
+⚠️ 🟠 bitaxe-Old — non conforme : médiane 1723,7 GH/s = 95,5 % de l'attendu
+1836,0 GH/s (requis ≥ 98 %) [performance_non_conform]
+💡 Hashrate stable mais sous la référence. Aucune action si stable ; consulter
 --status et l'historique 15 s si ça s'aggrave.
+⚙️ Setup : 875 MHz / 1200 mV | 1723 GH/s | ASIC 57 °C | VR 61 °C | 27,4 W | rail 5,12 V | 12 rejet(s)
 ```
 
 ## Utilisation
@@ -216,6 +251,14 @@ Ce projet s'inspire des travaux de la communauté Bitaxe, en particulier :
 - [mrv777](https://github.com/mrv777) — l'ancêtre du projet et son approche du tuning
 - [maxencevaulch](https://github.com/maxencevaulch) — bitaxe-tuner
 - [skot](https://github.com/skot) / projet **Bitaxe** — le matériel et AxeOS/ESP-Miner
+
+Références utiles :
+
+- [bitaxe.org](https://bitaxe.org) / [github.com/bitaxeorg/ESP-Miner](https://github.com/bitaxeorg/ESP-Miner) — le matériel Bitaxe et le firmware AxeOS/ESP-Miner
+- [osmu.wiki](https://osmu.wiki) — documentation communautaire de l'écosystème Bitaxe
+- [braiins.com](https://braiins.com) — firmwares de minage et références de pool
+- [findmyblock.xyz](https://findmyblock.xyz) — navigateur de pools de minage solo
+- [Pixel_pow](https://www.youtube.com/@Pixel_pow) — chaîne YouTube francophone sur le minage Bitaxe
 
 ## Licence
 

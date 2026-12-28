@@ -7,11 +7,11 @@ import os
 import signal
 import sys
 import threading
-import time
 from logging.handlers import RotatingFileHandler
 
 from . import __version__
-from .alerts import Alerter, assign_prefixes, read_alerts_state
+from .alerts import (Alerter, assign_prefixes, get_catalog,
+                     read_alerts_state)
 from .config import load_config, write_public_config
 from .status import format_simple_status
 from .tuner import MinerTuner
@@ -36,6 +36,70 @@ def _log_config_warnings(cfg):
     logger = logging.getLogger("config")
     for warning in cfg["warnings"]:
         logger.warning("%s", warning)
+
+
+def _check_tuner_updated(alerter, version):
+    """v2.4.2: one-time "tuner updated" notice, local constat at startup.
+
+    Compares the running version to the last one seen (persisted in the
+    alerter's notify-once state). Nothing is sent on the very first run:
+    the version is just recorded. On change, ONE localized notice is sent
+    (bypassing alert_min_level); if the webhook is down, nothing is
+    persisted and the notice is retried at the next start.
+    """
+    previous = alerter.get_once("tuner_version")
+    if previous is None:
+        alerter.record_once("tuner_version", str(version))
+    elif str(previous) != str(version):
+        alerter.notify_once(
+            "bitaxe-autotune", "tuner_version", str(version), "tuner_updated",
+            f"tuner updated: {previous} -> {version}")
+
+
+def _firmware_watcher(alerter, miners_cfg, api_cfg, interval, stop):
+    """v2.4.2: watch the AxeOS/ESP-Miner `version` field of each miner.
+
+    One GET of the configured info path per interval (default 300 s,
+    configurable via `firmware_check_interval_s`, 0 disables the watcher).
+    Only the `version` field is read; the first observation of a miner is
+    recorded silently, then each change sends ONE localized
+    "ESP-Miner updated" notice (persisted per miner, so a daemon restart
+    never repeats it). Network errors are logged and retried next round:
+    the watcher never crashes the daemon.
+    """
+    from .api import AxeOSClient
+    logger = logging.getLogger("firmware")
+    clients = {}
+    for m in miners_cfg:
+        clients[m["name"]] = (m, AxeOSClient(
+            m["ip"], password=m.get("password"),
+            timeout=float(api_cfg.get("timeout_s", 10)),
+            retries=int(api_cfg.get("retries", 3)),
+            retry_sleep=float(api_cfg.get("retry_sleep_s", 2.0)),
+            info_path=str(api_cfg.get("info_path", "/api/system/info")),
+        ))
+    while not stop.is_set():
+        for name, (m, client) in clients.items():
+            try:
+                info = client.get_info()
+            except Exception as err:  # noqa: BLE001 - never crash the daemon
+                logger.debug("%s: firmware check failed: %s", name, err)
+                continue
+            version = info.get("version") if isinstance(info, dict) else None
+            if not version:
+                continue
+            key = f"firmware_{name}"
+            try:
+                previous = alerter.get_once(key)
+                if previous is None:
+                    alerter.record_once(key, str(version))
+                elif str(previous) != str(version):
+                    alerter.notify_once(
+                        name, key, str(version), "firmware_updated",
+                        f"ESP-Miner firmware updated: {previous} -> {version}")
+            except Exception as err:  # noqa: BLE001 - never crash the watcher
+                logger.debug("%s: firmware notice failed: %s", name, err)
+        stop.wait(interval)
 
 
 def main(argv=None):
@@ -158,6 +222,7 @@ def main(argv=None):
     if args.status or args.status_json:
         status_dir = cfg["global"]["status_dir"]
         lang = cfg["global"].get("alert", {}).get("language", "fr")
+        catalog_ui = get_catalog(lang).UI
         alerts_state = read_alerts_state(status_dir)
         for m in cfg["miners"]:
             path = os.path.join(status_dir, f"{m['name']}.json")
@@ -170,7 +235,19 @@ def main(argv=None):
                     print(f"{m['name']}: unreadable status file ({err})",
                           file=sys.stderr)
             if payload is None:
-                print(f"{m['name']} : " + alerts_state.get("ui_no_status", "AUCUN STATUT DISPONIBLE"))
+                if args.status_json:
+                    # v2.4.2 review: --status-json is documented as JSON;
+                    # a missing status file (fresh install, reset) must not
+                    # emit human text that breaks JSON parsers.
+                    print(json.dumps(
+                        {"name": m["name"], "available": False,
+                         "reason": "no status file yet"},
+                        indent=2, ensure_ascii=False))
+                else:
+                    print(f"{m['name']} : " + (
+                        catalog_ui.get("status_no_status")
+                        or alerts_state.get("ui_no_status")
+                        or "AUCUN STATUT DISPONIBLE"))
             elif args.status_json:
                 print(json.dumps(payload, indent=2, ensure_ascii=False))
             else:
@@ -229,10 +306,32 @@ def main(argv=None):
 
     logger.info("bitaxe-autotune %s running: %d miner(s)",
                 __version__, len(tuners))
+    # v2.4.2: one-time "tuner updated" notice, local constat at startup
+    # (compares __version__ to the last version seen; nothing is sent on
+    # the very first run, the version is just recorded).
+    _check_tuner_updated(alerter, __version__)
+    # v2.4.2: light firmware watcher (default every 300 s, 0 = off): reads
+    # ONLY the `version` field of /api/system/info per miner and sends one
+    # "ESP-Miner updated" notice per change.
+    firmware_interval = float(alert_cfg.get("firmware_check_interval_s", 300)
+                              or 0)
+    if firmware_interval < 0:
+        logger.warning("firmware_check_interval_s is negative (%s): "
+                       "firmware watcher disabled", firmware_interval)
+    firmware_stop = threading.Event()
+    firmware_thread = None
+    if firmware_interval > 0:
+        firmware_thread = threading.Thread(
+            target=_firmware_watcher,
+            args=(alerter, cfg["miners"], cfg["global"].get("api", {}),
+                  firmware_interval, firmware_stop),
+            daemon=True, name="firmware-watcher")
+        firmware_thread.start()
     startup_miners = []
     for m in cfg["miners"]:
         startup_miners.append({
             "name": m["name"],
+            "ip": m.get("ip", "?"),
             "freq": m.get("start", {}).get("frequency", "?"),
             "volt": m.get("start", {}).get("coreVoltage", "?"),
             "mode": m.get("mode", "?"),
@@ -267,6 +366,7 @@ def main(argv=None):
 
     for tuner in tuners:
         tuner.stop()
+    firmware_stop.set()
     for tuner in tuners:
         # Leave enough time for a best-effort safe PATCH during a clean
         # shutdown, even with the default HTTP retries.

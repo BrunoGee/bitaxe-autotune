@@ -57,6 +57,21 @@ class Event:
     data: Dict[str, Any] = field(default_factory=dict)
 
 
+def event_data(pair: Pair, result=None) -> Dict[str, Any]:
+    """v2.4.2: event payload for the alerting layer.
+
+    Keeps the window measurement (when given) and adds the WINDOW pair the
+    verdict belongs to, so alerts.py can prefix the pair to the alert body
+    only when it differs from the applied pair (during a probe). The pair
+    is removed from the message bodies themselves: the Setup line already
+    shows the applied pair, no duplication.
+    """
+    data = dict(result.to_dict()) if result is not None else {}
+    data["window_frequency_mhz"] = float(pair[0])
+    data["window_core_voltage_mv"] = float(pair[1])
+    return data
+
+
 @dataclass
 class Decision:
     apply: Optional[Pair] = None
@@ -449,7 +464,9 @@ class HashrateController:
                 f"{pair[0]:.0f} MHz / {pair[1]:.0f} mV: {reason}",
                 event_level or "INFO",
                 {"result": result.to_dict(),
-                 "best_average_ghs": self.best_average_ghs})
+                 "best_average_ghs": self.best_average_ghs,
+                 "window_frequency_mhz": float(pair[0]),
+                 "window_core_voltage_mv": float(pair[1])})
             if self.conform_pair is not None:
                 target, target_result = self.conform_pair, self.conform_result
             else:
@@ -483,7 +500,9 @@ class HashrateController:
             event_code or ("performance_unstable" if unstable
                            else "performance_reject"),
             full_reason, event_level or ("WARN" if unstable else "INFO"),
-            {"result": result.to_dict(), "best_average_ghs": self.best_average_ghs})
+            {"result": result.to_dict(), "best_average_ghs": self.best_average_ghs,
+             "window_frequency_mhz": float(pair[0]),
+             "window_core_voltage_mv": float(pair[1])})
         # v2.0: a protective restore returns to the last conform point when
         # one exists; the best measured pair is only a fallback.
         if self.conform_pair is not None:
@@ -523,16 +542,16 @@ class HashrateController:
             self.protect(reason)
             return Decision(message=self.hold_reason,
                             events=[Event("performance_incomparable",
-                                          self.hold_reason, "WARN")],
+                                          self.hold_reason, "WARN",
+                                          event_data(result.pair))],
                             result=result.to_dict())
         verdict, ratio = self._conformity(result)
         if verdict == "non_conform":
             reason = (
-                f"candidate {pair[0]:.0f} MHz / {pair[1]:.0f} mV: "
                 f"median {result.median_ghs:.1f} GH/s is "
                 f"{ratio * 100:.1f}% of expected "
                 f"{result.expected_average_ghs:.1f} GH/s (required >= "
-                f"{self.conform_min_ratio * 100:.0f}%): not certified")
+                f"{self.conform_min_ratio * 100:.0f}%)")
             return self._restore_or_hold(
                 pair, reason, result, unstable=False,
                 event_code="performance_non_conform", event_level="WARN",
@@ -566,7 +585,7 @@ class HashrateController:
                     message=message, result=result.to_dict(),
                     confirm_pair=pair,
                     events=[Event("performance_accept", message, "INFO",
-                                  result.to_dict())])
+                                  event_data(pair, result))])
             reason = (f"refinement average {result.average_ghs:.1f} GH/s vs "
                       f"best {previous:.1f} GH/s (required >= "
                       f"{required:.1f} GH/s within refine_tolerance"
@@ -597,7 +616,7 @@ class HashrateController:
             return Decision(
                 message=message, result=result.to_dict(), confirm_pair=pair,
                 events=[Event("performance_accept", message, "INFO",
-                              result.to_dict())])
+                              event_data(pair, result))])
         gain = ((result.average_ghs - previous) / previous
                 if previous and previous > 0 else 0.0)
         reason = (f"average {result.average_ghs:.1f} GH/s vs best "
@@ -668,11 +687,9 @@ class HashrateController:
             self.conform_result = None
         if verdict == "collapse":
             reason = (
-                f"{pair[0]:.0f} MHz / {pair[1]:.0f} mV: "
                 f"median {result.median_ghs:.1f} GH/s is {ratio * 100:.0f}% "
                 f"of expected {result.expected_average_ghs:.1f} GH/s without "
-                "share rejects: silent cores or undervolt suspected, pair "
-                "unreliable")
+                "share rejects (silent cores or undervolt suspected)")
             # v2.2.0: a CANDIDATE window that collapses is the mrv777
             # staircase trigger - the probed frequency is undervolted.
             # It is a quiet probe rejection (pair on cooldown, voltage
@@ -697,19 +714,17 @@ class HashrateController:
                        f"({result.source}); range "
                        f"{result.minimum_ghs:.1f}-{result.maximum_ghs:.1f}")
             events = [Event("performance_baseline", message, "INFO",
-                             result.to_dict())]
+                             event_data(pair, result))]
             if verdict == "conform":
                 self._note_conform(pair, result)
             elif verdict == "non_conform" and self.nc_gate(ratio, now):
                 events.append(Event(
                     "performance_non_conform",
-                    f"baseline {pair[0]:.0f} MHz / {pair[1]:.0f} mV: "
                     f"median {result.median_ghs:.1f} GH/s is "
                     f"{ratio * 100:.1f}% of expected "
                     f"{result.expected_average_ghs:.1f} GH/s "
-                    f"(required >= {self.conform_min_ratio * 100:.0f}%): "
-                    "point not certified as conform",
-                    "WARN", result.to_dict()))
+                    f"(required >= {self.conform_min_ratio * 100:.0f}%)",
+                    "WARN", event_data(pair, result)))
             decision = Decision(
                 message=message, result=result.to_dict(), confirm_pair=pair,
                 events=events)
@@ -734,11 +749,11 @@ class HashrateController:
             elif verdict == "non_conform" and self.nc_gate(ratio, now):
                 events.append(Event(
                     "performance_non_conform",
-                    f"reference {pair[0]:.0f} MHz / {pair[1]:.0f} mV: "
                     f"median {result.median_ghs:.1f} GH/s is "
                     f"{ratio * 100:.1f}% of expected "
-                    f"{result.expected_average_ghs:.1f} GH/s",
-                    "WARN", result.to_dict()))
+                    f"{result.expected_average_ghs:.1f} GH/s "
+                    f"(required >= {self.conform_min_ratio * 100:.0f}%)",
+                    "WARN", event_data(pair, result)))
             return Decision(
                 message=(f"reference window {pair[0]:.0f} MHz / "
                          f"{pair[1]:.0f} mV: {result.average_ghs:.1f} GH/s "
@@ -759,7 +774,7 @@ class HashrateController:
             return Decision(
                 message=message, result=result.to_dict(), confirm_pair=pair,
                 events=[Event("performance_restored_hold", message, "WARN",
-                              result.to_dict())])
+                              event_data(pair, result))])
         self.protect(f"unexpected performance state {self.state}")
         return Decision(message=self.hold_reason)
 

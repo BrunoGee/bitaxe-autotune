@@ -516,7 +516,7 @@ class TestExportHistoryScript(unittest.TestCase):
             ["bash", self.SCRIPT, src, "Test", "-c", cfg],
             capture_output=True, text=True, cwd=src)
         self.assertNotEqual(r.returncode, 0)
-        self.assertIn("no remote configured", r.stderr)
+        self.assertIn("aucun remote configuré", r.stderr)
 
     def test_remote_from_3rd_arg_with_fake_rclone(self):
         src = tempfile.mkdtemp()
@@ -533,7 +533,11 @@ class TestExportHistoryScript(unittest.TestCase):
                      "  ls) echo '1  h.jsonl' ;;\n"
                      "esac\n" % log)
         os.chmod(fake, 0o755)
-        env = dict(os.environ, PATH=bin_dir + os.pathsep + os.environ["PATH"])
+        rconf = os.path.join(bin_dir, "rclone.conf")
+        with open(rconf, "w") as fh:
+            fh.write("[gd]\ntype = drive\n")
+        env = dict(os.environ, PATH=bin_dir + os.pathsep + os.environ["PATH"],
+                   RCLONE_CONFIG=rconf)
         r = subprocess.run(
             ["bash", self.SCRIPT, src, "Hist-2026-12-26", "gd:bitaxe"],
             capture_output=True, text=True, cwd=src, env=env)
@@ -563,7 +567,11 @@ class TestExportHistoryScript(unittest.TestCase):
                      "  ls) echo '1  h.jsonl' ;;\n"
                      "esac\n" % log)
         os.chmod(fake, 0o755)
-        env = dict(os.environ, PATH=bin_dir + os.pathsep + os.environ["PATH"])
+        rconf = os.path.join(bin_dir, "rclone.conf")
+        with open(rconf, "w") as fh:
+            fh.write("[myremote]\ntype = drive\n")
+        env = dict(os.environ, PATH=bin_dir + os.pathsep + os.environ["PATH"],
+                   RCLONE_CONFIG=rconf)
         r = subprocess.run(
             ["bash", self.SCRIPT, src, "Out", "-c", cfg],
             capture_output=True, text=True, cwd=src, env=env)

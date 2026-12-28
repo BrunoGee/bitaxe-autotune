@@ -17,11 +17,23 @@ v2.4.1 changes:
 
 Every alert is still throttled per (miner, event code) so a persistent problem
 does not spam the webhook.
+
+v2.4.2 changes:
+  - localized alert BODIES: the catalog title becomes the message body
+    (placeholders from the alert data + regex extraction of the inline
+    message), English inline fallback when a code or a placeholder is
+    missing, so alerts read 100% French without touching the frozen tuner;
+  - message order fixed: (1) body, (2) 💡 hint, (3) ⚙️ Setup line last;
+  - the pair is prefixed to the body only during a probe (window pair
+    different from the applied pair shown in Setup): no duplication;
+  - notify_once(): one-time notices ("tuner updated", "ESP-Miner updated")
+    that bypass alert_min_level, persisted per value.
 """
 
 import json
 import logging
 import os
+import re
 import subprocess
 import time
 import urllib.parse
@@ -129,6 +141,7 @@ class Alerter:
         self._zombie_alerted = set()
         self._webhook_fail_streak = 0
         self._webhook_success_streak = 0
+        self._webhook_warned = False   # bad-scheme URL already reported (once)
         self._last_webhook_ok = None   # wall ts of last successful delivery
         self._welcome_state_path = os.path.join(status_dir, ".webhook_welcome.json")
         self._startup_state_path = os.path.join(status_dir, ".startup_last.json")
@@ -223,6 +236,73 @@ class Alerter:
         entry = self.catalog.CODES.get(code) or messages_en.CODES.get(code) or {}
         return entry.get("hint", "")
 
+    def _local_body(self, code, message, data):
+        """v2.4.2: localized alert body from the message catalog.
+
+        The catalog entry "title" is the body; its {placeholders} are filled
+        from (a) the alert `data` dict (flat str/int/float values), then
+        (b) named groups of the "extract" regexes run on the inline message.
+        "variants" ([{title, extract}, ...]) are tried before the main
+        title; "optional" placeholders default to "". If a required
+        placeholder is still missing, fall back to the inline message:
+        never a broken raw value.
+        """
+        entry = self.catalog.CODES.get(code) or messages_en.CODES.get(code) or {}
+        variants = list(entry.get("variants") or [])
+        if entry.get("title"):
+            variants.append({"title": entry["title"],
+                             "extract": entry.get("extract"),
+                             "optional": entry.get("optional")})
+        base = {}
+        if isinstance(data, dict):
+            for key, value in data.items():
+                if isinstance(value, (str, int, float)) \
+                        and not isinstance(value, bool):
+                    base[key] = value
+        for variant in variants:
+            values = dict(base)
+            matched = False
+            for pattern in variant.get("extract") or []:
+                found = re.search(pattern, message)
+                if found:
+                    values.update({k: g for k, g in found.groupdict().items()
+                                   if g is not None})
+                    matched = True
+                    break
+            if not matched and variant.get("extract"):
+                continue  # this variant does not apply to this message
+            for name in variant.get("optional") or []:
+                values.setdefault(name, "")
+            try:
+                return str(variant["title"]).format(**values)
+            except (KeyError, IndexError, ValueError):
+                continue
+        return message
+
+    def _probe_prefix(self, miner_name, data):
+        """v2.4.2: during a probe, the window pair differs from the applied
+        pair: prefix the body with it so the reader knows which pair the
+        verdict is about. Outside a probe the pair stays out of the body
+        (the Setup line already shows the applied pair: no duplication)."""
+        if not isinstance(data, dict):
+            return ""
+        wf = data.get("window_frequency_mhz")
+        wv = data.get("window_core_voltage_mv")
+        if not isinstance(wf, (int, float)) or not isinstance(wv, (int, float)):
+            return ""
+        payload = self._last_payload.get(miner_name) or {}
+        target = payload.get("target") or {}
+        tf = target.get("frequency_mhz")
+        tv = target.get("core_voltage_mv", target.get("coreVoltage"))
+        if not isinstance(tf, (int, float)) or not isinstance(tv, (int, float)):
+            return ""
+        if (abs(float(wf) - float(tf)) <= 0.5
+                and abs(float(wv) - float(tv)) <= 0.5):
+            return ""
+        return self.catalog.UI.get(
+            "probe_prefix", "sonde {freq} MHz / {volt} mV : ",
+        ).format(freq=f"{float(wf):.0f}", volt=f"{float(wv):.0f}")
+
     def effective_level(self, code, level):
         """v2.4.1 reclassification: known codes get their catalog level."""
         cat_level = getattr(self.catalog, "CODE_LEVEL", {}).get(code)
@@ -232,23 +312,28 @@ class Alerter:
             return cat_level
         return normalize_level(level)
 
-    def format_text(self, miner_name, code, message, level):
-        """Fixed v2.4.1 format: `{emoji} {prefix} — {message} [{code}]`
-        plus `→ {hint}` from WARN up. The level is reclassified through
-        CODE_LEVEL here too, so direct callers get the same emoji as the
-        alert pipeline."""
+    def format_text(self, miner_name, code, message, level, data=None):
+        """v2.4.2 format: `{emoji} {prefix} — {corps}` then, on their own
+        lines and in this order: (1) the localized body (catalog title,
+        inline fallback), (2) the 💡 hint from WARN up, (3) the ⚙️ Setup
+        line LAST. The level is reclassified through CODE_LEVEL here too,
+        so direct callers get the same emoji as the alert pipeline."""
         lvl = self.effective_level(code, level)
         emoji = self.catalog.LEVEL_EMOJI.get(lvl, "⚠️")
-        text = f"{emoji} {self._prefix(miner_name)} — {message}"
+        body = self._local_body(code, message, data)
+        prefix = self._probe_prefix(miner_name, data)
+        if prefix:
+            body = prefix + body
+        text = f"{emoji} {self._prefix(miner_name)} — {body}"
         if self.show_code:
             text += f" [{code}]"
-        setup = self._setup_line(miner_name)
-        if setup:
-            text += "\n" + setup
         if self.show_hint and LEVEL_ORDER.get(lvl, 1) >= LEVEL_ORDER["WARN"]:
             hint = self._hint(code)
             if hint:
                 text += f"\n💡 {hint}"
+        setup = self._setup_line(miner_name)
+        if setup:
+            text += "\n" + setup
         return text
 
     # --------------------------------------------------------------- webhook
@@ -321,15 +406,33 @@ class Alerter:
         self._state_dirty = True
         self._persist_state()
 
+    def _webhook_unusable(self):
+        """True when `webhook_url` cannot be delivered (bad or missing scheme).
+
+        v2.4.2 review: a scheme-less URL (very common paste error, e.g.
+        "api.telegram.org/bot...") makes urllib raise ValueError, which used
+        to escape alert() and kill the tuner thread (then the daemon, since
+        the tuner_died alert itself re-raised). Warn once, skip delivery,
+        never raise: a typo must never stop the tuning.
+        """
+        url = str(self.webhook_url or "").strip()
+        if url.lower().startswith(("http://", "https://")):
+            return False
+        if not self._webhook_warned:
+            self._webhook_warned = True
+            logger.error("webhook URL invalid (must start with http:// or "
+                         "https://): %r; deliveries skipped", url)
+        return True
+
     # -------------------------------------------------------- special messages
     def _send_text(self, text, code, level="INFO", miner_name="bitaxe-autotune",
                    force=True):
         """Send a raw text message (welcome / startup), bypassing min_level."""
-        if self.dry_run or not self.webhook_url:
+        if self.dry_run or not self.webhook_url or self._webhook_unusable():
             return False
         try:
             ok = self._deliver(miner_name, code, text, level, None)
-        except OSError as err:
+        except (OSError, ValueError) as err:
             logger.warning("webhook failed: %s", err)
             ok = False
         self._note_webhook_result(ok)
@@ -346,9 +449,13 @@ class Alerter:
             ip = m.get("ip", "") if isinstance(m, dict) else ""
             lines.append(f"{self._prefix(name)} {name} — {ip}")
         lines += ["", ui["welcome_example"],
-                  "⚠️ 🟠 bitaxe-Old — non conforme persistante : médiane 1723,7 GH/s "
-                  "= 95,5 % de l'attendu (requis ≥ 98 %) [performance_non_conform]",
-                  "→ Hashrate stable mais sous la référence.", ""]
+                  "⚠️ 🟠 bitaxe-Old — non conforme : médiane 1723,7 GH/s = 95,5 % "
+                  "de l'attendu 1836,0 GH/s (requis ≥ 98 %) [performance_non_conform]",
+                  "💡 Hashrate stable mais sous la référence. Aucune action si "
+                  "stable ; consulter --status et l'historique 15 s si ça "
+                  "s'aggrave.",
+                  "⚙️ Setup : 875 MHz / 1200 mV | 1723 GH/s | ASIC 57 °C | VR "
+                  "61 °C | 27,4 W | rail 5,12 V | 12 rejet(s)", ""]
         lines.append(ui["welcome_settings"])
         on_off = lambda b: ui["on"] if b else ui["off"]  # noqa: E731
         lines.append("• " + ui["setting_language"].format(value=self.lang))
@@ -407,6 +514,7 @@ class Alerter:
             if isinstance(m, dict):
                 lines.append(ui["startup_miner"].format(
                     prefix=self._prefix(m["name"]), name=m["name"],
+                    ip=m.get("ip", "?"),
                     freq=m.get("freq", "?"), volt=m.get("volt", "?"),
                     mode=m.get("mode", "?")))
             else:
@@ -425,6 +533,68 @@ class Alerter:
             except OSError:
                 pass
         return ok
+
+    # ------------------------------------------------------ one-time notices
+    _NOTIFY_ONCE_PATH = ".notify_once.json"
+
+    def _read_once_state(self):
+        path = os.path.join(self.status_dir, self._NOTIFY_ONCE_PATH)
+        try:
+            with open(path, encoding="utf-8") as fh:
+                state = json.load(fh)
+        except (OSError, ValueError):
+            return {}
+        return state if isinstance(state, dict) else {}
+
+    def _write_once_state(self, state):
+        path = os.path.join(self.status_dir, self._NOTIFY_ONCE_PATH)
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(state, fh, indent=2, ensure_ascii=False)
+        os.replace(tmp, path)
+
+    def get_once(self, key):
+        """Last recorded value for `key` (None when never recorded)."""
+        return self._read_once_state().get(key)
+
+    def record_once(self, key, value):
+        """Record `key` = `value` without sending anything (first sight).
+
+        v2.4.2 review: no persistent side effect in --no-apply mode, like
+        every other rehearsal path. Otherwise a rehearsal could swallow a
+        one-time notice (e.g. a firmware change seen during the rehearsal).
+        """
+        if self.dry_run:
+            return
+        state = self._read_once_state()
+        state[key] = value
+        try:
+            os.makedirs(self.status_dir, exist_ok=True)
+            self._write_once_state(state)
+        except OSError as err:
+            logger.warning("cannot write notify-once state: %s", err)
+
+    def notify_once(self, miner_name, key, value, code, inline_message):
+        """Send a one-time notice, once per `key` = `value` (v2.4.2).
+
+        Used by the "tuner updated" and "ESP-Miner updated" notices: they
+        are INFO-level but must reach the phone even with
+        alert_min_level = warn, so they bypass min_level like the startup
+        message. The body is localized through the normal catalog (title
+        "tuner mis à jour : {old} → {new}"). The state is persisted only
+        on success: a webhook down at startup means the notice is retried
+        at the next opportunity, never lost nor spammed.
+        """
+        if self.dry_run or not self.webhook_url:
+            return False
+        if self.get_once(key) == value:
+            return False
+        text = self.format_text(miner_name, code, inline_message, "INFO")
+        if self._send_text(text, code, "INFO",
+                           miner_name=miner_name, force=True):
+            self.record_once(key, value)
+            return True
+        return False
 
     # ------------------------------------------------------------- zombie
     def check_zombies(self, now=None):
@@ -488,15 +658,16 @@ class Alerter:
         if self.dry_run:
             return
 
-        if self.webhook_url:
+        if self.webhook_url and not self._webhook_unusable():
             below_min = (LEVEL_ORDER.get(lvl, 1)
                          < LEVEL_ORDER.get(self.min_level, 1))
             if not below_min:
-                text = self.format_text(miner_name, code, message, lvl)
+                text = self.format_text(miner_name, code, message, lvl,
+                                        data=data)
                 try:
                     ok = self._deliver(miner_name, code, text, lvl, data,
                                        raw_message=message)
-                except OSError as err:
+                except (OSError, ValueError) as err:
                     logger.warning("webhook failed: %s", err)
                     ok = False
                 self._note_webhook_result(ok)

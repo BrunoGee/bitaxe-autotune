@@ -29,6 +29,7 @@ fautives, pour pouvoir corriger le fichier sans lire le code.
 """
 
 import configparser
+import math
 import re
 
 from .config import (
@@ -68,6 +69,8 @@ _GLOBAL_KEYS = {
     "alert_show_hint": (("alert", "show_hint"), "b"),
     "notify_on_start": (("alert", "notify_on_start"), "b"),
     "zombie_after_s": (("alert", "zombie_after_s"), "i"),
+    # v2.4.2: firmware watcher interval (s), 0 = disabled.
+    "firmware_check_interval_s": (("alert", "firmware_check_interval_s"), "f"),
     "api_timeout_s": (("api", "timeout_s"), "f"),
     "api_retries": (("api", "retries"), "i"),
     "api_retry_sleep_s": (("api", "retry_sleep_s"), "f"),
@@ -160,18 +163,29 @@ def _convert(raw, kind, section, key):
             value = float(text)
         except ValueError:
             value = None
-        if value is None or value != int(value):
+        # v2.4.2 review: "inf"/"nan" must fail cleanly in French, not raise
+        # OverflowError out of int() (which crashed the daemon with a
+        # traceback instead of a config error).
+        if (value is None or not math.isfinite(value)
+                or value != int(value)):
             raise ValueError(
                 f"section [{section}] : la clé « {key} » attend un nombre "
                 f"entier, reçu « {raw} »")
         return int(value)
     if kind == "f":
         try:
-            return float(text)
+            value = float(text)
         except ValueError:
             raise ValueError(
                 f"section [{section}] : la clé « {key} » attend un nombre, "
                 f"reçu « {raw} »")
+        # v2.4.2 review: inf/nan would silently poison intervals and
+        # thresholds (e.g. a firmware watcher sleeping forever).
+        if not math.isfinite(value):
+            raise ValueError(
+                f"section [{section}] : la clé « {key} » attend un nombre "
+                f"fini, reçu « {raw} »")
+        return value
     return text
 
 
@@ -197,12 +211,23 @@ def _read_section(parser, section, keymap):
     """
     canon = {str(k).lower(): k for k in keymap}
     out = {}
+    seen_dests = set()
     for raw_key, raw_value in parser.items(section):
         key = canon.get(raw_key.lower())
         if key is None:
             raise ValueError(
                 f"section [{section}] : clé inconnue « {raw_key} »")
         dest, kind = keymap[key]
+        # v2.4.2 review: two aliases of the same key in one section
+        # (e.g. start_coreVoltage AND start_core_voltage) used to silently
+        # overwrite each other; make it a visible French error.
+        marker = dest if isinstance(dest, str) else ".".join(dest)
+        if marker in seen_dests:
+            raise ValueError(
+                f"section [{section}] : « {raw_key} » et une autre clé "
+                f"définissent la même valeur ({marker}) ; n'en gardez "
+                f"qu'une")
+        seen_dests.add(marker)
         _store(out, dest, _convert(raw_value, kind, section, key))
     return out
 

@@ -106,7 +106,11 @@ class VoltageCurve:
         """Persist the curve; best-effort (a lost save is only a delay)."""
         try:
             os.makedirs(os.path.dirname(self.path) or ".", exist_ok=True)
-            with open(self.path, "w", encoding="utf-8") as fh:
+            # v2.4.2 review: atomic tmp+replace like every other state
+            # file: a power cut mid-write must not corrupt the learned
+            # curve (a corrupted file silently restarts the curve empty).
+            tmp = self.path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as fh:
                 json.dump({"name": self.name,
                            "mac": self.mac,
                            "points": {str(f): v
@@ -115,6 +119,7 @@ class VoltageCurve:
                                         for f, v in self.unstable.items()}},
                           fh, indent=2)
                 fh.write("\n")
+            os.replace(tmp, self.path)
             self._dirty = False
         except OSError as err:
             logger.warning("vcurve %s: cannot save curve file (%s)",

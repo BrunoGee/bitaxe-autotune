@@ -394,16 +394,18 @@ class TestV164Config(unittest.TestCase):
         self.assertEqual(entry["performance"]["min_samples"], 40)
         self.assertTrue(entry["performance"]["require_smoothed"])
 
-    def test_shipped_example_is_valid_json_and_loads(self):
+    def test_shipped_example_ini_loads(self):
+        # v2.4.2: the shipped example is the INI (the JSON example was
+        # removed from the repository on 27/12); it must load as-is and
+        # keep the windowed performance policy on both miners.
         root = os.path.dirname(os.path.dirname(__file__))
-        path = os.path.join(root, "config.example.json")
-        with open(path, encoding="utf-8") as fh:
-            raw = json.load(fh)
-        self.assertIn("miners", raw)
+        path = os.path.join(root, "config.example.ini")
+        self.assertTrue(os.path.exists(path))
         cfg = load_config(path)
         self.assertEqual(len(cfg["miners"]), 2)
         for miner in cfg["miners"]:
             self.assertEqual(miner["performance"]["policy"], "windowed")
+            self.assertTrue(miner["ip"])
 
 
 if __name__ == "__main__":

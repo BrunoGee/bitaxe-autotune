@@ -52,10 +52,10 @@ class TestLevelsAndEmoji(unittest.TestCase):
     def test_hint_only_from_warn(self):
         _, body = fire(self.alerter, code="performance_non_conform",
                        message="95%", level="WARN")
-        self.assertIn("→", body["text"])  # hint present at WARN
+        self.assertIn("💡", body["text"])  # hint present at WARN (v2.4.2 prefix)
         _, body = fire(self.alerter, code="performance_baseline",
                        message="baseline", level="WARN")
-        self.assertNotIn("→", body["text"])  # INFO: no hint
+        self.assertNotIn("💡", body["text"])  # INFO: no hint
 
     def test_show_code_switch(self):
         self.alerter.show_code = False
@@ -67,8 +67,8 @@ class TestPrefixes(unittest.TestCase):
     def test_auto_circles(self):
         miners = [{"name": "a"}, {"name": "b"}, {"name": "c"}]
         prefixes, dups = assign_prefixes(miners)
-        self.assertEqual(prefixes["a"], "🔴 a")
-        self.assertEqual(prefixes["b"], "🟠 b")
+        self.assertEqual(prefixes["a"], "🟠 a")
+        self.assertEqual(prefixes["b"], "🟣 b")
         self.assertEqual(dups, [])
 
     def test_ini_prefix_wins_and_duplicate_detected(self):
@@ -135,12 +135,14 @@ class TestWelcomeStartup(unittest.TestCase):
         d = tempfile.mkdtemp()
         a = Alerter(d, webhook_url=TG, min_level="INFO",
                     prefixes={"bitaxe-Old": "🟠 bitaxe-Old"})
-        miners = [{"name": "bitaxe-Old", "freq": 900, "volt": 1220, "mode": "climb"}]
+        miners = [{"name": "bitaxe-Old", "ip": "192.168.1.20",
+                   "freq": 900, "volt": 1220, "mode": "climb"}]
         with mock.patch("urllib.request.urlopen") as u:
             self.assertTrue(a.send_startup(miners, "2.4.1", {"notify_on_start": True}))
             body = json.loads(u.call_args[0][0].data.decode())
             self.assertIn("2.4.1 démarré", body["text"])
-            self.assertIn("🟠 bitaxe-Old : 900 MHz / 1220 mV, mode climb", body["text"])
+            self.assertIn("🟠 bitaxe-Old : http://192.168.1.20 — "
+                          "900 MHz / 1220 mV, mode climb", body["text"])
             self.assertNotIn("bitaxe-Old bitaxe-Old", body["text"])
             u.reset_mock()
             self.assertFalse(a.send_startup(miners, "2.4.1", {"notify_on_start": True}))  # throttled

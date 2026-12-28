@@ -1,0 +1,139 @@
+# Release notes v2.4.2
+
+<!-- Version française : voir le résumé en bas / README.fr.md -->
+
+Alerts 100% French, richer startup message, one-time update notices, wizard
+webhook test, README webhook tutorial (all decisions validated point by
+point, 2026-12-28). `tuner.py` is unchanged (frozen in v2.4.x).
+
+## Alerts
+
+- **Localized alert bodies**: the message catalog now carries a `title` per
+  code, used as the alert BODY (placeholders filled from the alert `data`,
+  then from regex extraction of the inline message). Alerts read fully
+  French without touching the frozen tuner; any missing code or missing
+  placeholder falls back to the English inline message, never a broken
+  value. Both catalogs (fr/en) cover every emitted code; a completeness
+  test enforces `CODES` == `CODE_LEVEL` and placeholder coverage.
+- **Message order fixed**: (1) body, (2) 💡 hint, (3) ⚙️ Setup line LAST.
+- **No pair duplication**: the frequency/voltage pair is prefixed to the
+  body only during a probe (window pair different from the applied pair
+  shown in Setup). The four non-conform/collapse verdict messages are
+  compacted to `median X GH/s is Y% of expected Z GH/s (required >= N%)`
+  and the window pair travels in the event data.
+- **New codes**: `tuner_updated`, `firmware_updated` (INFO), plus catalog
+  entries for every previously uncatalogued code (watchdogs, autonomy,
+  post-restart, efficiency, curve).
+
+## Startup & notices
+
+- **Startup message**: one line per miner now includes a clickable
+  `http://<ip>` link (Telegram auto-links it), the current pair and the mode.
+- **`tuner_updated`**: local constat at startup comparing `__version__` to
+  the last version seen; ONE localized notice per change, persisted, so a
+  restart never repeats it. Nothing is sent on the very first run.
+- **`firmware_updated`**: a light watcher thread reads ONLY the `version`
+  field of each miner's info endpoint (`firmware_check_interval_s`, default
+  300 s, `0` disables); ONE notice per firmware change, per miner,
+  persisted. Both notices bypass `alert_min_level` (they are INFO but must
+  reach the phone even with `warn`), like the startup message.
+
+## Wizard
+
+- **Webhook test**: `probe_webhook()` replicates the daemon's exact delivery
+  (Telegram `chat_id`+`text` expecting `{"ok": true}`, Discord `content`,
+  generic JSON) as soon as the URL is entered. On failure the prompt loops:
+  paste a corrected URL or press Enter to leave the webhook unset. A
+  network error is a failure, never a crash.
+
+## Docs
+
+- **Telegram webhook tutorial** in README.md and README.fr.md: BotFather
+  `/newbot`, token privacy/revocation, `getUpdates` for the `chat_id`, URL
+  format, first test, Discord/ntfy note (Backspace-to-paste).
+- **Sources section** extended: bitaxeorg/ESP-Miner, osmu.wiki, braiins.com,
+  findmyblock.xyz (+ Pixel_pow's French YouTube channel in README.fr.md).
+- `config.example.ini`: `firmware_check_interval_s` documented.
+
+## Fixes
+
+- `tools/export-history.sh`: `$USER` unbound under `set -u` crashed the
+  rclone guard when `USER` was not exported; now falls back to `id -un`.
+- Test debt from the v2.4.1 hotfixes cleared: the whole suite runs green
+  again, including the INI example test rewritten for
+  `config.example.ini` (the JSON example was removed from the repo).
+- Code review pass (same day): four catalog regexes were silently falling
+  back to English on real messages (`performance_accept` with a gain arrow,
+  `performance_incomparable` trailing `;`, `performance_restored_hold`
+  reason suffix, `post_restart_pair_mismatch` missing "target"), one
+  `validated_range` variant was missing for `--no-apply`, `record_once()`
+  persisted state during a rehearsal, and a scheme-less `webhook_url`
+  (e.g. `api.telegram.org/...`) raised `ValueError` outside the delivery
+  guard: the tuner thread died, then the daemon (tuner_died re-raised).
+  Delivery is now skipped with a single clear warning, the firmware watcher
+  never dies on an alerting error, `--status-json` stays pure JSON, the
+  "no status" line follows `alert_language`, and the INI example header
+  says 2.4.2. A third pass hardened the INI loader (`inf`/`nan` crashed
+  the daemon with a traceback, now a clean French error; duplicate
+  `start_coreVoltage`/`start_core_voltage` silently overwrote each other),
+  made `VoltageCurve.save()` atomic (a crash mid-save no longer corrupts
+  the learned curve), and rejected negative `alert_repeat_s` /
+  `zombie_after_s`. Regression tests lock every fix (607 tests total).
+
+## Upgrade
+
+```bash
+sudo systemctl stop bitaxe-autotune
+cd /opt/bitaxe-autotune && sudo -u bitaxe git pull
+sudo systemctl start bitaxe-autotune
+```
+
+No configuration change required; all new keys have safe defaults.
+
+---
+
+# Résumé en français
+
+**Alertes 100 % FR** : le corps des alertes vient désormais du catalogue
+(titre FR par code, placeholders remplis par les données de l'alerte puis
+extraction regex du message inline), repli sur l'anglais si un code ou un
+placeholder manque. `tuner.py` reste gelé. Ordre fixe : (1) corps,
+(2) indice 💡, (3) ligne ⚙️ Setup en dernier. Le couple n'apparaît dans le
+corps que pendant une sonde (couple de fenêtre différent du couple appliqué) :
+les 4 verdicts non conforme/effondrement sont compactés et le couple voyage
+dans les données d'événement.
+
+**Démarrage enrichi** : une ligne par mineur avec lien cliquable
+`http://<ip>`, couple courant et mode. **Deux notifications uniques** :
+« tuner mis à jour » (constat local au démarrage, une fois par changement
+de version) et « ESP-Miner mis à jour » (veille légère du champ `version`
+de chaque carte, `firmware_check_interval_s` = 300 s par défaut, 0 =
+désactivé, une fois par changement). Elles contournent `alert_min_level`
+comme le message de démarrage.
+
+**Assistant** : test du webhook dès la saisie de l'URL (même POST que le
+daemon, Telegram/Discord/générique), re-saisie ou webhook vide en cas
+d'échec, jamais de crash. **README** : tutoriel webhook Telegram complet
+(BotFather, token, chat_id, URL, test) + section Sources élargie
+(bitaxeorg, osmu.wiki, braiins.com, findmyblock.xyz, + Pixel_pow en FR).
+
+**Corrections** : bug `$USER` non défini dans `tools/export-history.sh`
+(garde-fou rclone), dette de tests v2.4.1 résorbée (exemple INI retesté).
+**Revue de code du même jour** : quatre regex du catalogue repliaient
+silencieusement en anglais sur les messages réels (sonde acceptée avec
+gain `1801.2 -> 1810.5`, « ; » final de mesures incomparables, suffixe du
+motif de re-mesure, mot « target » de l'écart après redémarrage), une
+variante `validated_range` manquait pour `--no-apply`, `record_once()`
+persistait l'état en répétition, et une `webhook_url` sans schéma
+(`api.telegram.org/...`) levait un `ValueError` hors garde : le thread du
+tuner mourait, puis le démon. La livraison est désormais sautée avec un
+avertissement unique, le veilleur de firmware ne meurt plus sur une erreur
+d'alerte, `--status-json` reste du JSON pur, la ligne « aucun statut » suit
+`alert_language`, et l'en-tête de l'exemple INI annonce 2.4.2. Une
+troisième passe a durci le chargeur INI (« inf »/« nan » plantaient le
+daemon avec une traceback, désormais erreur française propre ;
+`start_coreVoltage` + `start_core_voltage` se surchargeaient en silence),
+rendu `VoltageCurve.save()` atomique (un crash en cours d'écriture ne
+corrompt plus la courbe apprise) et refusé `alert_repeat_s` /
+`zombie_after_s` négatifs (607 tests verts). Aucun changement de
+configuration requis.

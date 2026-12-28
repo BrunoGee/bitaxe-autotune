@@ -28,6 +28,8 @@ import math
 import os
 import socket
 import sys
+import urllib.error
+import urllib.parse
 import urllib.request
 
 from .config import (DEFAULT_AUTONOMY, DEFAULT_COREWATCH, DEFAULT_EFFICIENCY,
@@ -124,6 +126,16 @@ STRINGS = {
                       "aucune)"},
     "url_scheme": {"en": "the URL must start with http:// or https://",
                    "fr": "l'URL doit commencer par http:// ou https://"},
+    "webhook_testing": {"en": "testing the webhook (one test message)...",
+                        "fr": "test du webhook (un message de test)..."},
+    "webhook_test_ok": {"en": "webhook OK: test message delivered.",
+                         "fr": "webhook OK : message de test livré."},
+    "webhook_test_fail": {"en": "webhook test failed: {err}",
+                          "fr": "échec du test webhook : {err}"},
+    "webhook_retry_hint": {"en": "paste a corrected URL to test again, or "
+                                 "press Enter to leave the webhook unset",
+                           "fr": "collez une URL corrigée pour retester, ou "
+                                 "Entrée pour laisser le webhook vide"},
     "min_level": {"en": "minimum severity sent to the webhook "
                           "(info / warn / error)",
                   "fr": "sévérité minimale envoyée au webhook "
@@ -455,6 +467,50 @@ def default_entry_answers(ip, info):
     }
 
 
+def probe_webhook(url, timeout=10):
+    """v2.4.2: test a webhook URL exactly like the daemon sends alerts.
+
+    Replicates the daemon's delivery: Telegram (chat_id + text, expects
+    {"ok": true}), Discord ({"content": ...}, expects 2xx), anything else
+    (generic JSON payload, expects 2xx). Returns (True, "") on success,
+    (False, "reason") on failure - a network error is a failure, never a
+    crash.
+    """
+    host = urllib.parse.urlparse(url).netloc.lower()
+    text = "bitaxe-autotune wizard: webhook test OK"
+    if "api.telegram.org" in host:
+        parsed = urllib.parse.urlparse(url)
+        chat_id = (urllib.parse.parse_qs(parsed.query)
+                   .get("chat_id") or [None])[0]
+        if not chat_id:
+            return False, "the Telegram URL has no ?chat_id=..."
+        target = urllib.parse.urlunparse(parsed._replace(query=""))
+        payload = {"chat_id": chat_id, "text": text}
+    elif "discord.com" in host or "discordapp.com" in host:
+        target, payload = url, {"content": text}
+    else:
+        target, payload = url, {"text": text,
+                                "source": "bitaxe-autotune-wizard"}
+    try:
+        req = urllib.request.Request(
+            target, data=json.dumps(payload).encode(),
+            headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            body = resp.read().decode("utf-8", "replace")
+    except urllib.error.HTTPError as err:
+        return False, f"HTTP {err.code} from the webhook"
+    except (OSError, ValueError) as err:
+        return False, f"{type(err).__name__}: {err}"
+    if "api.telegram.org" in host:
+        try:
+            if json.loads(body).get("ok"):
+                return True, ""
+        except ValueError:
+            pass
+        return False, "Telegram answered but not {\"ok\": true}"
+    return True, ""
+
+
 def prompt_global(ask_fn=None):
     """Global questions asked once, after the per-miner ones (v2.3).
 
@@ -462,6 +518,11 @@ def prompt_global(ask_fn=None):
     Telegram address); without it there are no phone notifications. The
     minimum severity keeps progress messages (accepted steps) out of the
     phone when only warnings/errors are wanted.
+
+    v2.4.2: the URL is TESTED before being accepted (probe_webhook sends
+    one test message the same way the daemon does). On failure the prompt
+    loops: paste a corrected URL to test again, or press Enter to leave
+    the webhook unset - never a crash.
     """
     ask_fn = ask_fn or ask
     webhook = None
@@ -469,10 +530,17 @@ def prompt_global(ask_fn=None):
         raw = ask_fn(t("webhook"), "").strip()
         if not raw:
             break
-        if raw.lower().startswith(("http://", "https://")):
+        if not raw.lower().startswith(("http://", "https://")):
+            print("  " + t("url_scheme"))
+            continue
+        print("  " + t("webhook_testing"))
+        ok, detail = probe_webhook(raw)
+        if ok:
+            print("  " + t("webhook_test_ok"))
             webhook = raw
             break
-        print("  " + t("url_scheme"))
+        print("  " + t("webhook_test_fail", err=detail))
+        print("  " + t("webhook_retry_hint"))
     min_level = "warn"
     if webhook:
         while True:

@@ -149,7 +149,7 @@ command -v rclone >/dev/null 2>&1 || {
 RCONF="${RCLONE_CONFIG:-$HOME/.config/rclone/rclone.conf}"
 if [[ ! -r "$RCONF" ]]; then
     echo "Refusé (garde-fou, code 1) : pas de config rclone pour l'utilisateur" >&2
-    echo "  courant ($USER, fichier attendu : $RCONF)." >&2
+    echo "  courant (${USER:-$(id -un)}, fichier attendu : $RCONF)." >&2
     echo "  Action : exécutez le script sous l'utilisateur propriétaire de la" >&2
     echo "  config rclone, ou configurez-la : rclone config." >&2
     exit 1

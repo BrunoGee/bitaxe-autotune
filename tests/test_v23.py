@@ -362,7 +362,9 @@ class TestInterventionDiagnostic(unittest.TestCase):
 
 class TestWebhookSeverityFilter(unittest.TestCase):
 
-    def fire(self, alerter, level, code="performance_accept"):
+    # v2.4.1 reclassifies known codes via CODE_LEVEL: use an unknown
+    # code so the level PASSED by the caller is the one filtered.
+    def fire(self, alerter, level, code="severity_probe"):
         alerter.repeat_alert_s = 0  # never throttle: one call per code
         with mock.patch("urllib.request.urlopen") as urlopen:
             alerter.alert("bitaxe-old", code, "accepted 700 MHz",
@@ -434,15 +436,19 @@ class TestWizardWebhook(unittest.TestCase):
         return lambda prompt, default=None: next(iterator)
 
     def test_webhook_url_and_level_are_recorded(self):
-        got = prompt_global(ask_fn=self.answers(
-            "https://discord.com/api/webhooks/1/a", "error"))
+        with mock.patch("bitaxe_autotune.wizard.probe_webhook",
+                        return_value=(True, "")):
+            got = prompt_global(ask_fn=self.answers(
+                "https://discord.com/api/webhooks/1/a", "error"))
         self.assertEqual(got["webhook_url"],
                          "https://discord.com/api/webhooks/1/a")
         self.assertEqual(got["min_level"], "error")
 
     def test_invalid_url_is_asked_again(self):
-        got = prompt_global(ask_fn=self.answers(
-            "not-a-url", "https://discord.com/api/webhooks/1/a", "warn"))
+        with mock.patch("bitaxe_autotune.wizard.probe_webhook",
+                        return_value=(True, "")):
+            got = prompt_global(ask_fn=self.answers(
+                "not-a-url", "https://discord.com/api/webhooks/1/a", "warn"))
         self.assertEqual(got["webhook_url"],
                          "https://discord.com/api/webhooks/1/a")
 

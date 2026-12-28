@@ -151,13 +151,44 @@ the `[global]` value for that board only.
 | `alert_prefix` | auto | Per-miner prefix: colored circles 🔴🟠🟡🟢🔵🟣🟤⚫⚪ if unset |
 | `notify_on_start` | `true` | Message at every daemon start (throttled 1/h) |
 | `zombie_after_s` | `600` | Unreachable duration before the `miner_zombie` CRITICAL alert |
+| `firmware_check_interval_s` | `300` | v2.4.2: reads only the ESP-Miner `version` field of each miner; each change sends ONE `ESP-Miner updated` notice. `0` disables |
 
 Two special messages: the **welcome** message (once, on first successful
 webhook send or when the URL changes: miners, prefixes, format, and how to
 change every setting) and the **startup** message (one line per miner:
-prefix, name, current setting, mode). `--status` shows the webhook health;
-5 consecutive failures = failing state. A duplicate prefix in the fleet
-produces a non-blocking warning in the startup message.
+prefix, clickable `http://<ip>` link, current setting, mode). `--status`
+shows the webhook health; 5 consecutive failures = failing state. A
+duplicate prefix in the fleet produces a non-blocking warning in the
+startup message. Two one-time notices (v2.4.2) also bypass the severity
+filter: **tuner updated** (daemon version change detected at startup) and
+**ESP-Miner updated** (firmware `version` change per miner).
+
+### Setting up the Telegram webhook
+
+The alerts are delivered by a Telegram bot to a private chat. Total setup
+time: about 5 minutes, no server needed.
+
+1. **Create the bot**: in Telegram, talk to [@BotFather](https://t.me/BotFather),
+   send `/newbot`, choose a display name (e.g. `Bitaxe Tuner`) and a
+   username ending in `bot` (e.g. `bitaxe_tuner_bot`). BotFather replies
+   with the **token** (`123456789:AA...`): it is the bot's password, keep
+   it private (it can be revoked anytime with `/revoke` in BotFather).
+2. **Get your chat_id**: send any message to your new bot (press Start in
+   its chat), then open in a browser:
+   `https://api.telegram.org/bot<TOKEN>/getUpdates` and look for
+   `"chat":{"id":123456789,...}`. That number is your **chat_id** (a
+   private chat: only you receive the alerts).
+3. **Build the URL** and put it in `[global]` of `config.ini`:
+   `webhook_url = https://api.telegram.org/bot<TOKEN>/sendMessage?chat_id=<CHAT_ID>`
+4. **Test it**: the wizard (`python -m bitaxe_autotune.wizard`) sends a
+   test message as soon as you enter the URL; the daemon also sends the
+   welcome message on the first successful delivery. If nothing arrives,
+   check the token, the chat_id and that you pressed Start in the bot chat.
+
+The same steps work for a Discord webhook (Server Settings → Integrations
+→ Webhooks → Copy URL) or any service accepting an HTTP POST (ntfy,
+Gotify...). Discord note: press Backspace in the wizard prompt to paste,
+the terminal does not support Ctrl+V.
 
 ### Levels and examples
 
@@ -169,10 +200,11 @@ produces a non-blocking warning in the startup message.
 | INFO | ℹ️ | Normal regulation: baseline, probes, zone freezes, startup |
 
 ```text
-⚠️ 🟠 bitaxe-Old — persistent non-conformity: median 1723.7 GH/s = 95.5 % of
-baseline (required ≥ 98 %) [performance_non_conform]
-→ Hashrate stable but below baseline. No action if stable; check --status and
-the 15 s history if it worsens.
+⚠️ 🟠 bitaxe-Old — non conforme : médiane 1723.7 GH/s = 95.5 % de l'attendu
+1836.0 GH/s (requis ≥ 98 %) [performance_non_conform]
+💡 Hashrate stable mais sous la référence. Aucune action si stable ; consulter
+--status et l'historique 15 s si ça s'aggrave.
+⚙️ Setup : 875 MHz / 1200 mV | 1723 GH/s | ASIC 57 °C | VR 61 °C | 27.4 W | rail 5.12 V | 12 rejet(s)
 ```
 
 ## Usage
@@ -208,6 +240,13 @@ Inspired by the Bitaxe community work, in particular:
 - [mrv777](https://github.com/mrv777) — the original project and its tuning approach
 - [maxencevaulch](https://github.com/maxencevaulch) — bitaxe-tuner
 - [skot](https://github.com/skot) / the **Bitaxe** project — hardware and AxeOS/ESP-Miner
+
+Useful references:
+
+- [bitaxe.org](https://bitaxe.org) / [github.com/bitaxeorg/ESP-Miner](https://github.com/bitaxeorg/ESP-Miner) — the Bitaxe hardware and the AxeOS/ESP-Miner firmware
+- [osmu.wiki](https://osmu.wiki) — community documentation for the Bitaxe ecosystem
+- [braiins.com](https://braiins.com) — mining firmware and pool references
+- [findmyblock.xyz](https://findmyblock.xyz) — solo-mining pool browser
 
 ## License
 

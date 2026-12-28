@@ -43,6 +43,10 @@ DEFAULT_GLOBAL = {
         "show_hint": True,
         "notify_on_start": True,
         "zombie_after_s": 600,
+        # v2.4.2: interval (s) of the light firmware watcher that reads only
+        # the `version` field of each miner's info endpoint and sends one
+        # "ESP-Miner updated" notice per change. 0 disables the watcher.
+        "firmware_check_interval_s": 300,
     },
     # HTTP client behaviour towards the miners (all configurable so a slow
     # WiFi or a loaded miner can be accommodated without touching the code).
@@ -410,6 +414,17 @@ def build_config(raw):
             "alert.min_level must be one of: info, warn, error, critical "
             f"(got {alert_cfg.get('min_level')!r})")
     alert_cfg["min_level"] = raw_level
+    # v2.4.2 review: reject nonsense alert timings instead of silently
+    # changing behavior (a negative repeat_alert_s disables the anti-spam
+    # throttle, a negative zombie_after_s fires the zombie alert at once).
+    # 0 stays allowed: repeat_alert_s = 0 sends every alert, by design.
+    for key, minimum in (("repeat_alert_s", 0), ("zombie_after_s", 0)):
+        value = alert_cfg.get(key)
+        if (value is not None and (not _finite_number(value)
+                                   or value < minimum)):
+            raise ValueError(
+                f"alert.{key} must be a number >= {minimum} "
+                f"(got {value!r})")
     if not isinstance(envelope, dict):
         raise ValueError("global.hard_envelope must be an object")
     for key in ("max_frequency", "max_core_voltage", "max_vr_temp"):
