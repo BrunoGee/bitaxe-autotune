@@ -652,5 +652,8 @@ UI = {
     "resume_wait": "Waiting for stable readings before resuming.",
     "intervention_txt": "Tuning stays blocked to avoid a loop.",
     "action": "Action: inspection required before any restart.",
+    # v2.4.2 review: the performance-hold line used the intervention
+    # wording; it has its own key now.
+    "action_hold": "Action: manual restart required after inspection.",
     "mode": "Mode: autonomous, protections active.",
 }

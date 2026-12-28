@@ -1033,6 +1033,15 @@ def main():
         wait_for(lambda: perf._reject_confirm_count >= 3
                  and perf._rejects_unstable,
                  "third consecutive bad interval did not flag the point")
+        # the status file is rewritten slightly after the in-memory count
+        # flips (observed flake: memory said 3, file still said 2), so wait
+        # for the file to catch up instead of reading it immediately
+        def _reject_file_count():
+            with open(os.path.join(perf_cfg["global"]["status_dir"],
+                                   "perf-reject.json"), encoding="utf-8") as fh:
+                return (json.load(fh).get("reject_confirm") or {}).get("count")
+        wait_for(lambda: (_reject_file_count() or 0) >= 3,
+                 "status file did not reflect the reject confirmation count")
         with open(os.path.join(perf_cfg["global"]["status_dir"],
                                "perf-reject.json"), encoding="utf-8") as fh:
             reject_status = json.load(fh)

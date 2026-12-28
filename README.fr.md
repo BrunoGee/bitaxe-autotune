@@ -96,6 +96,12 @@ gitignoré) et ne jamais le coller avec ses secrets.
    le service installé via `./start.sh` (il refuse de lancer un second
    daemon tant qu'un manuel tourne). Seul ce mode modifie les mineurs.
 
+Les commandes ci-dessus supposent une exécution depuis
+`/opt/bitaxe-autotune` avec le virtualenv activé
+(`source venv/bin/activate`) ; sinon, préfixez-les par `venv/bin/python`
+comme dans la section Installation. Le service systemd utilise toujours
+l'interpréteur du venv.
+
 Lecture seule, sans danger à tout moment : `--status` (résumé court en
 français depuis les derniers fichiers de statut, sans contacter les
 mineurs), `--status-json` (JSON complet), `./status.sh`. `./start.sh` et
@@ -106,7 +112,7 @@ pour une suspicion précise, pas une étape de routine.
 ### Tests
 
 ```bash
-python3 -m unittest discover -s tests -q   # 35 tests
+python3 -m unittest discover -s tests -q   # 613 tests
 python3 tools/sim_e2e.py                   # 22 phases de bout en bout
 ```
 
@@ -126,6 +132,14 @@ Alternative : l'assistant `python -m bitaxe_autotune.wizard` scanne le
 réseau, détecte vos Bitaxe, demande la langue (fr/en, anglais par défaut ;
 `--lang fr` pré-sélectionne le français) et écrit `config.json` (le démon
 accepte aussi le JSON).
+
+Quel format choisir ? **L'INI (`config.example.ini` → `config.ini`) est le
+format de référence** : il porte l'ensemble des fonctionnalités v2.x et
+c'est celui que ce README documente. Le JSON se charge encore par
+compatibilité avec les installations anciennes, mais les nouvelles clés
+sont INI uniquement. Précision : la langue de l'assistant ci-dessus ne
+concerne que ses propres prompts ; les messages d'alerte du démon suivent
+`alert_language` (défaut `fr`).
 
 | Paramètre | Défaut | Description |
 |---|---|---|
@@ -149,7 +163,7 @@ elle remplace la valeur de `[global]` pour cette carte uniquement.
 |---|---|---|
 | `webhook_url` | — | URL du service (Telegram, Discord, ntfy, ...) |
 | `alert_language` | `fr` | Langue des messages (`en` / `fr`), repli anglais si absent |
-| `alert_min_level` | `info` | Niveau minimum envoyé (`info`/`warn`/`error`/`critical`) |
+| `alert_min_level` | `warn` | Niveau minimum envoyé (`info`/`warn`/`error`/`critical`) |
 | `alert_show_code` | `true` | Affiche le code `[entre crochets]` |
 | `alert_show_hint` | `true` | Affiche l'indice actionnable (dès WARN) |
 | `alert_prefix` | auto | Préfixe par mineur : ronds de couleur 🔴🟠🟡🟢🔵🟣🟤⚫⚪ si absent |
@@ -215,6 +229,27 @@ supporte pas Ctrl+V.
 ⚙️ Setup : 875 MHz / 1200 mV | 1723 GH/s | ASIC 57 °C | VR 61 °C | 27,4 W | rail 5,12 V | 12 rejet(s)
 ```
 
+## Modes
+
+Chaque mineur tourne dans l'un des quatre modes (`mode = ...` dans
+`[miner.<nom>]`, défaut `climb`) :
+
+- **`climb`** (défaut) : montée continue vers le meilleur couple stable.
+  Le mode le plus abouti et le seul réellement validé : zones VR/ASIC,
+  escalier +20 mV sur rejet de sonde, affinage -10 mV, reprise après une
+  fenêtre de stabilité.
+- **`hold`** : tenir le couple courant, aucune exploration. Les watchdogs
+  et protections tournent toujours.
+- **`thermal`** : viser des températures cibles plutôt que le hashrate
+  maximum (`target_temp` pour l'ASIC, `vr_target_temp` optionnelle,
+  section `[miner.<nom>.thermal]`).
+- **`efficiency`** : optimiser le rendement en J/TH (section
+  `[miner.<nom>.efficiency]`, plafond optionnel `max_j_per_th`).
+
+Les protections (reculs, couple sûr, watchdogs, alertes) restent actives
+dans tous les modes, et un mode inconnu est refusé au chargement de la
+configuration.
+
 ## Utilisation
 
 ```bash
@@ -243,6 +278,21 @@ Le rail 5 V est surveillé en continu (plage dure 4,8–5,5 V). Toute
 intervention sur l'alimentation (réglage, câblage) doit se faire carte hors
 tension ; pour le réglage fin d'une alim type LRS-200-5, voir
 [docs/power-trim-fr.md](docs/power-trim-fr.md).
+
+## Hypothèses de sécurité
+
+Le firmware AxeOS/ESP-Miner ne sert son API qu'en HTTP simple (pas de TLS
+sur la carte). Si un mot de passe de mineur est défini, il transite en
+Basic auth HTTP, donc encodé en base64, **non chiffré**. bitaxe-autotune
+suppose donc un **réseau local de confiance** : lancez-le sur un réseau
+que vous contrôlez et préférez un mot de passe dédié au mineur plutôt
+qu'un mot de passe sensible réutilisé. L'URL de webhook (qui embarque son
+propre secret) part en HTTPS vers Telegram/Discord/ntfy mais ne quitte
+jamais le Pi autrement ; le démon écrit aussi une copie de config sans
+secrets (`status/config.public.json`) pour que les outils en lecture seule
+n'aient besoin d'aucun secret. Les lignes de journal masquent toujours
+l'URL de webhook (token et chat id remplacés par `***`) : le journal
+système ne porte jamais le secret.
 
 ## Sources et crédits
 

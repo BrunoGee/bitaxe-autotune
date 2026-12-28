@@ -732,5 +732,110 @@ class TestConcurrencyHotfix(unittest.TestCase):
             self.assertRegex(out, expected)
 
 
+# ------------------------------------------------- webhook URL log masking
+# v2.4.2 external review (Claude, pass 2): the "webhook unhealthy" and
+# "webhook URL invalid" ERROR lines logged the raw webhook URL, leaking
+# the Telegram bot token (and chat id) into the system journal.
+
+class TestWebhookLogMasking(unittest.TestCase):
+
+    def setUp(self):
+        self.alerter = Alerter(tempfile.mkdtemp(), min_level="INFO")
+        self.token = "1234567890:AAFfakenotarealtokenXYZ"
+        self.chat = "424242"
+        self.url = (f"https://api.telegram.org/bot{self.token}/sendMessage"
+                    f"?chat_id={self.chat}")
+
+    def test_mask_function_hides_token_and_chat_id(self):
+        from bitaxe_autotune.alerts import _mask_webhook_url
+        masked = _mask_webhook_url(self.url)
+        self.assertNotIn(self.token, masked)
+        self.assertNotIn(self.chat, masked)
+        self.assertIn("api.telegram.org", masked)   # host kept for diagnosis
+        self.assertIn("bot***", masked)
+        # Discord-style opaque path tokens are masked too
+        d = "https://discord.com/api/webhooks/9911/verylongopaquetokenvalue"
+        dm = _mask_webhook_url(d)
+        self.assertNotIn("verylongopaquetokenvalue", dm)
+        self.assertIn("discord.com", dm)
+        # scheme-less paste error: still masked, never the raw secret
+        s = _mask_webhook_url(f"api.telegram.org/bot{self.token}")
+        self.assertNotIn(self.token, s)
+
+    def test_unhealthy_log_line_masks_the_url(self):
+        self.alerter.webhook_url = self.url
+        with self.assertLogs("bitaxe_autotune.alerts", level="ERROR") as lg:
+            for _ in range(5):                    # WEBHOOK_FAIL_STREAK_LIMIT
+                self.alerter._note_webhook_result(False)
+        joined = "\n".join(lg.output)
+        self.assertIn("webhook unhealthy", joined)
+        self.assertNotIn(self.token, joined)
+        self.assertNotIn(self.chat, joined)
+
+    def test_invalid_url_log_line_masks_the_url(self):
+        self.alerter.webhook_url = f"api.telegram.org/bot{self.token}"
+        with self.assertLogs("bitaxe_autotune.alerts", level="ERROR") as lg:
+            self.assertTrue(self.alerter._webhook_unusable())
+        joined = "\n".join(lg.output)
+        self.assertIn("webhook URL invalid", joined)
+        self.assertNotIn(self.token, joined)
+
+
+# ------------------------------------------------ Gemini pass 2 hardening
+# v2.4.2 external review (Gemini, pass 2): the error messages of
+# reject_confirm_cycles / explore_volt_step_mv promised "a whole number"
+# but int() silently truncated a JSON float (2.5 -> 2); global.api was
+# validated once per miner instead of once; the UI catalogs had no
+# parity guard.
+
+class TestGeminiPass2Validation(unittest.TestCase):
+
+    def test_reject_confirm_cycles_must_be_a_whole_number(self):
+        from bitaxe_autotune.config import build_config
+        with self.assertRaises(ValueError) as ctx:
+            build_config({"miners": [{"ip": "10.0.0.1",
+                                     "regulation": {
+                                         "reject_confirm_cycles": 2.5}}]})
+        self.assertIn("whole number", str(ctx.exception))
+        # a whole float is accepted and normalized to an int
+        cfg = build_config({"miners": [{"ip": "10.0.0.1",
+                                        "regulation": {
+                                            "reject_confirm_cycles": 4.0}}]})
+        reg = cfg["miners"][0]["regulation"]
+        self.assertEqual(reg["reject_confirm_cycles"], 4)
+        self.assertIsInstance(reg["reject_confirm_cycles"], int)
+
+    def test_explore_volt_step_mv_must_be_a_whole_number(self):
+        from bitaxe_autotune.config import build_config
+        with self.assertRaises(ValueError) as ctx:
+            build_config({"miners": [{"ip": "10.0.0.1",
+                                     "regulation": {
+                                         "explore_volt_step_mv": 10.5}}]})
+        self.assertIn("whole number", str(ctx.exception))
+
+    def test_ui_keys_and_placeholders_match_in_both_catalogs(self):
+        fmt = string.Formatter()
+
+        def _placeholders(value):
+            """Sorted placeholder names of a format string, or a dict
+            mapping sub-keys to their placeholder lists (labels/causes)."""
+            if isinstance(value, dict):
+                return {k: _placeholders(v) for k, v in sorted(value.items())}
+            return sorted({f for _, f, _, _ in fmt.parse(value) if f})
+
+        self.assertEqual(set(messages_fr.UI), set(messages_en.UI))
+        for key in messages_fr.UI:
+            self.assertEqual(_placeholders(messages_fr.UI[key]),
+                             _placeholders(messages_en.UI[key]),
+                             f"UI.{key}: structure/placeholder mismatch")
+
+    def test_global_api_validation_rejects_bad_retries(self):
+        from bitaxe_autotune.config import build_config
+        with self.assertRaises(ValueError) as ctx:
+            build_config({"miners": [{"ip": "10.0.0.1"}],
+                          "api": {"retries": 0}})
+        self.assertIn("global.api.retries", str(ctx.exception))
+
+
 if __name__ == "__main__":
     unittest.main()

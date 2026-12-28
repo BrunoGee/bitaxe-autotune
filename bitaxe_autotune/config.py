@@ -109,7 +109,7 @@ DEFAULT_TUNING = {
     "freq_step": 25,
     "volt_step": 20,
     "climb_interval_s": 0,
-    # v2.0: a candidate settles for 120 s before its verdict window starts.
+    # A candidate settles for 90 s before its verdict window starts.
     "settle_s": 90,
     "max_ceiling_backoffs": 3,
     "stability_ratio": 0.92,
@@ -150,7 +150,7 @@ DEFAULT_PERFORMANCE = {
     "policy": "windowed",
     "window_s": 600,
     # v2.0 verdict window: at the default 15 s cadence this collects
-    # ~20 samples over 300 s (the manual protocol used 10 x 30 s).
+    # ~40 samples over 600 s (the manual protocol used 10 x 30 s).
     "min_samples": 40,
     # Zero accepts any strictly higher comparable mean. A positive value can
     # be used as a noise threshold, but is not a stability requirement.
@@ -645,10 +645,14 @@ def build_config(raw):
             raise ValueError(
                 f"miners[{i}]: regulation.rail_cooldown_s must be a "
                 "finite number >= 0")
-        if int(reg["reject_confirm_cycles"]) < 1:
+        # v2.4.2 review: enforce the whole number the error message promises
+        # (a JSON float like 2.5 used to be silently truncated by int()).
+        rcc = reg["reject_confirm_cycles"]
+        if (not _finite_number(rcc) or int(rcc) != rcc or rcc < 1):
             raise ValueError(
                 f"miners[{i}]: regulation.reject_confirm_cycles must be "
                 "a whole number >= 1")
+        reg["reject_confirm_cycles"] = int(rcc)
         if not _finite_number(reg["probe_reject_cooldown_s"]) or \
                 reg["probe_reject_cooldown_s"] < 0:
             raise ValueError(
@@ -673,10 +677,12 @@ def build_config(raw):
             raise ValueError(
                 f"miners[{i}]: regulation.explore_voltage_gate_v must be "
                 "a number in (0, 6) V")
-        if int(reg["explore_volt_step_mv"]) < 1:
+        evs = reg["explore_volt_step_mv"]
+        if (not _finite_number(evs) or int(evs) != evs or evs < 1):
             raise ValueError(
                 f"miners[{i}]: regulation.explore_volt_step_mv must be "
                 "a whole number >= 1")
+        reg["explore_volt_step_mv"] = int(evs)
         api_paths = cfg["global"]["api"]
         for key in ("info_path", "settings_path", "restart_path",
                     "ws_path"):
@@ -904,14 +910,6 @@ def build_config(raw):
         if int(cw["max_backoffs"]) < 0:
             raise ValueError(f"miners[{i}]: corewatch.max_backoffs must be "
                              ">= 0")
-        api = cfg["global"].get("api", {})
-        if api.get("timeout_s", 10) <= 0:
-            raise ValueError("global.api.timeout_s must be > 0")
-        if int(api.get("retries", 3)) < 1:
-            raise ValueError("global.api.retries must be >= 1")
-        if api.get("retry_sleep_s", 2.0) < 0:
-            raise ValueError("global.api.retry_sleep_s must be >= 0")
-
         # Soft safety margins are numeric and must leave a positive band
         # between the soft threshold and zero.  A zero margin disables it.
         for key in ("temp_margin_c", "vr_temp_margin_c", "power_margin_w",
@@ -1001,6 +999,16 @@ def build_config(raw):
         # v2.1: no static safe pair required; the fallback pair is
         # derived from the learned curve at runtime.
         cfg["miners"].append(entry)
+
+    # v2.4.2 review: global.api is fleet-wide, validate it once after the
+    # per-miner loop instead of redundantly inside every iteration.
+    api = cfg["global"].get("api", {})
+    if api.get("timeout_s", 10) <= 0:
+        raise ValueError("global.api.timeout_s must be > 0")
+    if int(api.get("retries", 3)) < 1:
+        raise ValueError("global.api.retries must be >= 1")
+    if api.get("retry_sleep_s", 2.0) < 0:
+        raise ValueError("global.api.retry_sleep_s must be >= 0")
 
     history_enabled = cfg["global"].get("history_enabled", True)
     if not isinstance(history_enabled, bool):

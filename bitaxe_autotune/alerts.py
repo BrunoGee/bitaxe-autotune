@@ -56,6 +56,22 @@ PREFIX_CIRCLES = ["🟠", "🟣", "🔴", "🟡", "🟢", "🔵", "🟤", "⚫",
 
 WEBHOOK_FAIL_STREAK_LIMIT = 5
 
+
+def _mask_webhook_url(url):
+    """v2.4.2: mask webhook secrets before any log line.
+
+    The Telegram URL embeds the bot token in the path and the chat id in
+    the query; Discord/ntfy embed an opaque token in the path. The journal
+    is readable more widely than the config file, so no log line may ever
+    carry the raw URL: mask the token-bearing path segments and the
+    chat_id value, keep scheme + host for diagnostics.
+    """
+    s = str(url or "")
+    s = re.sub(r"bot[^/?&\s]*", "bot***", s)            # Telegram bot<token>
+    s = re.sub(r"(?<=/)[^/?&\s.]{16,}", "***", s)      # opaque tokens (Discord, ntfy); hosts keep their dots
+    s = re.sub(r"([?&]chat_id=)[^&\s]*", r"\1***", s)   # chat id
+    return s
+
 # Active alerts older than this are pruned from the persisted state, so
 # --status never shows entries frozen forever (TTL 2 h).
 ACTIVE_ALERT_TTL_S = 7200
@@ -414,7 +430,7 @@ class Alerter:
             if self._webhook_fail_streak == WEBHOOK_FAIL_STREAK_LIMIT:
                 logger.error("webhook unhealthy: %d consecutive failures "
                              "(url=%s)", self._webhook_fail_streak,
-                             self.webhook_url)
+                             _mask_webhook_url(self.webhook_url))
         self._state_dirty = True
         self._persist_state()
 
@@ -433,7 +449,8 @@ class Alerter:
         if not self._webhook_warned:
             self._webhook_warned = True
             logger.error("webhook URL invalid (must start with http:// or "
-                         "https://): %r; deliveries skipped", url)
+                         "https://): %r; deliveries skipped",
+                         _mask_webhook_url(url))
         return True
 
     # -------------------------------------------------------- special messages

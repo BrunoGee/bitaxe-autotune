@@ -88,7 +88,41 @@ point, 2026-12-28). `tuner.py` is unchanged (frozen in v2.4.x).
   does its read-modify-write under the lock (a concurrent record could
   silently swallow a one-time notice). `--status` also printed the
   webhook age without a unit ("il y a 158"); it now reads "158 s",
-  "12 min" or "1 h 02 min" (610 tests total).
+  "12 min" or "1 h 02 min" (613 tests total).
+- Documentation audit (external review): the English README documented
+  parameter names that do not exist (`asic_temp_limit`, `vr_temp_yellow`,
+  `vr_temp_freeze`...); it now lists the real keys (`asic_zone_low`/
+  `asic_zone_high`, `vr_zone_low`/`vr_freeze`) like the French README.
+  Both READMEs claimed `alert_min_level = info` by default while the
+  actual default is `warn`. The `input_margin_v` comment described an
+  unreachable example (a margin must stay below `min_input_v`, enforced
+  at load); it now shows a realistic one. A stale performance comment
+  (~20 samples / 300 s) matches the real window again (~40 / 600 s), and
+  both READMEs gained a "Security assumptions" section (AxeOS serves
+  plain HTTP: assume a trusted LAN, use a dedicated miner password).
+  A second documentation pass fixed the stale test count (35 → 610),
+  stated that the INI is the reference config format (JSON stays for
+  backward compatibility), clarified that the wizard language only
+  affects its own prompts (`alert_language` governs the daemon's
+  messages) and that the manual commands assume an active virtualenv.
+  A third review pass found a real secret leak: the "webhook unhealthy"
+  and "webhook URL invalid" ERROR lines logged the raw webhook URL,
+  exposing the Telegram bot token (and chat id) in the system journal;
+  every log line now masks the URL (token and chat id replaced with
+  `***`, host kept for diagnosis), covered by regression tests. Both
+  READMEs also gained a "Modes" section documenting the four tuning
+  modes (`climb`, `hold`, `thermal`, `efficiency`) and their config
+  sections, which were previously not described. A fourth review pass
+  hardened config validation: `reject_confirm_cycles` and
+  `explore_volt_step_mv` now enforce the whole number their error
+  message promised (a JSON float like 2.5 was silently truncated by
+  `int()`), `global.api` is validated once after the miner loop instead
+  of once per miner, the stale `settle_s` comment (120 s vs the actual
+  90 s) is aligned, and the UI catalogs are symmetric again: the nine
+  status keys that only existed in the English catalog (French relied
+  on hard-coded fallbacks) now live in both, with a dedicated
+  `action_hold` key so the performance-hold line no longer reuses the
+  intervention wording in English (617 tests total).
 
 ## Upgrade
 
@@ -159,4 +193,42 @@ thread, et `record_once()` fait sa lecture-modification-écriture sous le
 verrou (un enregistrement simultané pouvait avaler une notice
 unique). Au passage, `--status` affichait l'âge du webhook sans unité
 (« il y a 158 ») ; il affiche désormais « 158 s », « 12 min » ou
-« 1 h 02 min » (610 tests verts).
+« 1 h 02 min » (613 tests verts).
+
+**Audit de documentation (revue externe)** : le README anglais documentait
+des noms de paramètres inexistants (`asic_temp_limit`, `vr_temp_yellow`,
+`vr_temp_freeze`…) ; il liste désormais les vraies clés
+(`asic_zone_low`/`asic_zone_high`, `vr_zone_low`/`vr_freeze`) comme le
+README français. Les deux README annonçaient `alert_min_level = info` par
+défaut alors que le défaut réel est `warn`. Le commentaire
+`input_margin_v` décrivait un exemple inatteignable (la marge doit rester
+sous `min_input_v`, refusé au chargement sinon) ; il montre un exemple
+réaliste. Un commentaire de performance périmé (~20 échantillons /
+300 s) retrouve la fenêtre réelle (~40 / 600 s), et les deux README
+gagnent une section « Hypothèses de sécurité » (AxeOS ne sert que du
+HTTP simple : supposez un réseau local de confiance, utilisez un mot de
+passe dédié au mineur). Une seconde passe documentaire a corrigé le
+compteur de tests périmé (35 → 610), précisé que l'INI est le format de
+référence (le JSON reste par compatibilité), clarifié que la langue de
+l'assistant ne concerne que ses propres prompts (`alert_language` gère
+les messages du démon) et que les commandes manuelles supposent le
+virtualenv activé. Une troisième passe a trouvé une vraie fuite de
+secret : les lignes ERROR « webhook unhealthy » et « webhook URL
+invalid » journalisaient l'URL brute du webhook, exposant le token du
+bot Telegram (et le chat id) dans le journal système ; toute ligne de
+journal masque désormais l'URL (token et chat id remplacés par `***`,
+hôte conservé pour le diagnostic), couvert par des tests de régression.
+Les deux README gagnent aussi une section « Modes » qui documente les
+quatre modes de réglage (`climb`, `hold`, `thermal`, `efficiency`) et
+leurs sections de config, jusque-là non décrits. Une quatrième passe a
+durci la validation de config : `reject_confirm_cycles` et
+`explore_volt_step_mv` exigent désormais le nombre entier que leur
+message d'erreur promettait (un flottant JSON comme 2,5 était tronqué
+en silence par `int()`), `global.api` est validé une seule fois après la
+boucle des mineurs au lieu d'une fois par mineur, le commentaire
+périmé de `settle_s` (120 s contre 90 s réels) est aligné, et les
+catalogues UI redeviennent symétriques : les neuf clés de statut qui
+n'existaient qu'en anglais (le français reposait sur des replis codés
+en dur) sont dans les deux, avec une clé `action_hold` dédiée pour que
+la ligne de pause performance ne réutilise plus le libellé
+d'intervention en anglais (617 tests verts).

@@ -654,6 +654,19 @@ UI = {
     "status_webhook_bad": "Webhook : DÉFAILLANT ({fails} échecs consécutifs)",
     "status_webhook_never": "Webhook : aucun envoi réussi pour l'instant",
     "status_zombie": "Zombie depuis {mins} min",
+    # v2.4.2 review (symétrie des catalogues) : ces clés vivaient uniquement
+    # dans le catalogue EN, le FR reposait sur les défauts codés en dur de
+    # status.py. Elles y sont désormais, mêmes textes.
+    "setting_line": "Réglage : ",
+    "measured_line": "Mesures : ",
+    "cause": "Cause : ",
+    "recovery_txt": "Retour au réglage sûr validé.",
+    "resume_txt": "Reprise automatique dans environ {m} min si tout reste stable.",
+    "resume_wait": "En attente de mesures stables avant la reprise.",
+    "intervention_txt": "Le tuning reste bloqué pour éviter une boucle.",
+    "action": "Action : inspection nécessaire avant tout redémarrage.",
+    "action_hold": "Action : redémarrage manuel requis après inspection.",
+    "mode": "Mode : autonome, protections actives.",
     "labels": {
         "ok": "OK", "stopped": "ARRÊTÉ", "unreachable": "HORS LIGNE",
         "recovery": "RÉCUPÉRATION AUTOMATIQUE", "intervention": "INTERVENTION NÉCESSAIRE",

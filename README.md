@@ -92,6 +92,11 @@ The config file can hold pool or wallet credentials: keep it out of git
    installed service via `./start.sh` (it refuses to start a second daemon
    while a manual one runs). This is the only mode that changes the miners.
 
+The commands above assume you run them from `/opt/bitaxe-autotune` with
+the virtualenv active (`source venv/bin/activate`); otherwise prefix
+them with `venv/bin/python` like the installation section does. The
+systemd service always uses the venv interpreter.
+
 Read-only, safe at any time: `--status` (short French summary built from
 the last status files, no miner contact), `--status-json` (full JSON),
 `./status.sh`. `./start.sh` and `./stop.sh` manage only the systemd
@@ -102,7 +107,7 @@ routine step.
 ### Tests
 
 ```bash
-python3 -m unittest discover -s tests -q   # 35 unit tests
+python3 -m unittest discover -s tests -q   # 613 unit tests
 python3 tools/sim_e2e.py                   # 22 end-to-end simulation phases
 ```
 
@@ -122,14 +127,20 @@ network, detects your Bitaxes, asks the language (fr/en, English by
 default; `--lang fr` preselects French) and writes `config.json` (the
 daemon also accepts JSON).
 
+Which format? **The INI (`config.example.ini` → `config.ini`) is the
+reference format**: it carries the full v2.x feature set and is the one
+this README documents. The JSON config still loads for backward
+compatibility with older setups, but new keys are INI-only. Note: the
+wizard language above only sets its own prompts; the daemon's alert
+messages follow `alert_language` (default `fr`).
+
 | Parameter | Default | Description |
 |---|---|---|
 | `min_input_v` / `max_input_v` | 4.8 / 5.5 V | **Hard** 5 V rail range, out of range = immediate backoff |
-| `asic_temp_limit` zone | 60–62 °C | ASIC target zone, climb frozen above |
-| `asic_temp_red` (`max_temp`) | 66 °C | ASIC hard limit, cascading backoff |
-| `vr_temp_yellow` | 79–80 °C | VR (voltage regulator) target zone |
-| `vr_temp_freeze` | 82 °C | VR climb freeze |
-| `vr_temp_red` (`max_vr_temp`) | 85 °C | VR hard limit, cascading backoff |
+| ASIC zone (`asic_zone_low`/`asic_zone_high`) | 60–62 °C | ASIC target zone, climb frozen above |
+| `max_temp` | 66 °C | ASIC hard limit, cascading backoff |
+| VR zone (`vr_zone_low`/`vr_freeze`) | 80 / 82 °C | VR (voltage regulator) target zone, climb freeze |
+| `max_vr_temp` | 85 °C | VR hard limit, cascading backoff |
 | Conformity | ≥ 98 % | Median hashrate vs baseline, sliding window |
 | `unreachable_after_s` | 300 s | Miner unreachable → ERROR alert |
 | `zombie_after_s` | 600 s | Continuously unreachable → CRITICAL, physical power-cycle required |
@@ -145,7 +156,7 @@ the `[global]` value for that board only.
 |---|---|---|
 | `webhook_url` | — | Target service URL (Telegram, Discord, ntfy, ...) |
 | `alert_language` | `fr` | Message language (`en` / `fr`), English fallback if missing |
-| `alert_min_level` | `info` | Minimum level sent (`info`/`warn`/`error`/`critical`) |
+| `alert_min_level` | `warn` | Minimum level sent (`info`/`warn`/`error`/`critical`) |
 | `alert_show_code` | `true` | Shows the `[code]` in alerts |
 | `alert_show_hint` | `true` | Shows the actionable hint (from WARN up) |
 | `alert_prefix` | auto | Per-miner prefix: colored circles 🔴🟠🟡🟢🔵🟣🟤⚫⚪ if unset |
@@ -207,6 +218,26 @@ the terminal does not support Ctrl+V.
 ⚙️ Setup : 875 MHz / 1200 mV | 1723 GH/s | ASIC 57 °C | VR 61 °C | 27.4 W | rail 5.12 V | 12 rejet(s)
 ```
 
+## Modes
+
+Each miner runs in one of four modes (`mode = ...` under `[miner.<name>]`,
+default `climb`):
+
+- **`climb`** (default): continuous climb toward the best stable pair. The
+  most complete and the only thoroughly validated mode: VR/ASIC zones,
+  +20 mV voltage staircase on a rejected probe, -10 mV refinement probes,
+  resume after a stability window.
+- **`hold`**: keep the current pair, no exploration. Watchdogs and
+  protections still run.
+- **`thermal`**: target temperatures instead of maximum hashrate
+  (`target_temp` for the ASIC, optional `vr_target_temp`, section
+  `[miner.<name>.thermal]`).
+- **`efficiency`**: optimize efficiency in J/TH (section
+  `[miner.<name>.efficiency]`, optional `max_j_per_th` ceiling).
+
+Protections (backoffs, safe pair, watchdogs, alerts) stay active in every
+mode, and an unknown mode is rejected at config load.
+
 ## Usage
 
 ```bash
@@ -232,6 +263,19 @@ the action; `--force` bypasses the daemon guard on purpose. Exit codes:
 The 5 V rail is monitored continuously (hard range 4.8–5.5 V). Any work on
 the PSU (adjustment, wiring) must be done with the board powered off; for
 fine-tuning an LRS-200-5 supply, see [docs/power-trim-en.md](docs/power-trim-en.md).
+
+## Security assumptions
+
+The AxeOS/ESP-Miner firmware serves its API over plain HTTP only (no TLS on
+the device). When a miner password is set, it travels as HTTP Basic auth,
+i.e. base64-encoded, not encrypted. bitaxe-autotune therefore assumes a
+**trusted LAN**: run it on a network you control, and prefer a dedicated
+miner password over reusing a sensitive one. The webhook URL (which embeds
+its own secret) is sent over HTTPS by Telegram/Discord/ntfy, but never
+leaves the Pi otherwise; the daemon also writes a secret-free config copy
+(`status/config.public.json`) so read-only tools need no secrets. Log
+lines always mask the webhook URL (token and chat id replaced with `***`),
+so the system journal never carries the secret.
 
 ## Sources and credits
 

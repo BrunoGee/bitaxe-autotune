@@ -102,7 +102,8 @@ def format_simple_status(payload, lang="fr", alerts_state=None):
                      + ". " + ui.get("intervention_txt", "Le tuning reste bloqué pour éviter une boucle."))
         lines.append("  " + ui.get("action", "Action : inspection nécessaire avant tout redémarrage."))
     elif performance.get("hold"):
-        lines.append("  " + ui.get("action", "Action : redémarrage manuel requis après inspection."))
+        lines.append("  " + ui.get("action_hold",
+                                   "Action : redémarrage manuel requis après inspection."))
     elif state == "running" and autonomy.get("enabled"):
         lines.append("  " + ui.get("mode", "Mode : autonome, protections actives."))
 
