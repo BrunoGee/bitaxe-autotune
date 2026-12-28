@@ -5,11 +5,13 @@ notices, wizard webhook probe, catalog completeness, export-history USER
 bugfix."""
 
 import json
+import logging
 import os
 import string
 import subprocess
 import tempfile
 import threading
+import time
 import unittest
 from unittest import mock
 
@@ -651,6 +653,83 @@ class TestReviewPass3(unittest.TestCase):
         # 0 reste légal (répéter chaque alerte, par design)
         cfg = load_config(self._ini("alert_repeat_s = 0"))
         self.assertEqual(cfg["global"]["alert"]["repeat_alert_s"], 0)
+
+
+class TestConcurrencyHotfix(unittest.TestCase):
+    """v2.4.2 hotfix (vu en production sur le Pi le 28/12) : les fichiers
+    d'état partagés alerts_state.json / .notify_once.json sont écrits par les
+    threads des DEUX mineurs. Le tmp à nom fixe faisait échouer le second
+    os.replace avec ENOENT (perte d'une mise à jour d'état), et record_once
+    en lecture-modification-écriture sans verrou pouvait avaler une clé.
+    Au passage : l'âge du webhook dans --status affichait un nombre nu
+    (« il y a 158 ») au lieu d'une durée avec son unité."""
+
+    def test_concurrent_persist_state_is_lossless(self):
+        alerter = Alerter(tempfile.mkdtemp())
+        warnings = []
+
+        class _Grab(logging.Handler):
+            def emit(self, record):
+                warnings.append(record.getMessage())
+
+        grab = _Grab(level=logging.WARNING)
+        logger = logging.getLogger("bitaxe_autotune.alerts")
+        logger.addHandler(grab)
+        try:
+            def hammer():
+                for _ in range(30):
+                    alerter._persist_state(force=True)
+            threads = [threading.Thread(target=hammer) for _ in range(8)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+        finally:
+            logger.removeHandler(grab)
+        self.assertEqual(
+            [m for m in warnings if "cannot write alerts state" in m], [])
+        with open(os.path.join(alerter.status_dir, "alerts_state.json"),
+                  encoding="utf-8") as fh:
+            state = json.load(fh)
+        self.assertIn("webhook", state)
+        self.assertIn("active", state)
+
+    def test_concurrent_record_once_keeps_every_key(self):
+        alerter = Alerter(tempfile.mkdtemp())
+        barrier = threading.Barrier(8)
+
+        def put(i):
+            barrier.wait()
+            alerter.record_once(f"key{i}", i)
+
+        threads = [threading.Thread(target=put, args=(i,)) for i in range(8)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        with open(os.path.join(alerter.status_dir, ".notify_once.json"),
+                  encoding="utf-8") as fh:
+            state = json.load(fh)
+        for i in range(8):
+            self.assertEqual(state.get(f"key{i}"), i)
+
+    def test_status_webhook_age_carries_its_unit(self):
+        from bitaxe_autotune.status import format_simple_status
+        payload = {"miner": "t1", "ip": "10.0.0.7", "mode": "climb",
+                   "state": "running",
+                   "target": {"frequency_mhz": 525, "core_voltage_mv": 1150},
+                   "measured": {"hashrate_ghs": 1000.0, "chip_temp_c": 50,
+                                "vr_temp_c": 60, "power_w": 10.0}}
+        now = 1_000_000.0
+        for age_s, expected in ((42, r"il y a 42 s"),
+                                (158, r"il y a 2 min"),
+                                (3720, r"il y a 1 h 02 min")):
+            alerts_state = {"webhook": {"fail_streak": 0,
+                                        "last_success_ts": now - age_s}}
+            with mock.patch("time.time", return_value=now):
+                out = format_simple_status(payload, lang="fr",
+                                           alerts_state=alerts_state)
+            self.assertRegex(out, expected)
 
 
 if __name__ == "__main__":

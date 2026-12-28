@@ -79,6 +79,16 @@ point, 2026-12-28). `tuner.py` is unchanged (frozen in v2.4.x).
   made `VoltageCurve.save()` atomic (a crash mid-save no longer corrupts
   the learned curve), and rejected negative `alert_repeat_s` /
   `zombie_after_s`. Regression tests lock every fix (607 tests total).
+- Concurrency hotfix (found on a live 2-miner Pi the same day): the shared
+  state files `alerts_state.json` / `.notify_once.json` were written with a
+  fixed tmp name by every tuner thread; when both miners alert in the same
+  second, the second `os.replace` failed with ENOENT and its state update
+  was lost (warning "cannot write alerts state"). Writes are now
+  serialized by a lock with a per-thread tmp file, and `record_once()`
+  does its read-modify-write under the lock (a concurrent record could
+  silently swallow a one-time notice). `--status` also printed the
+  webhook age without a unit ("il y a 158"); it now reads "158 s",
+  "12 min" or "1 h 02 min" (610 tests total).
 
 ## Upgrade
 
@@ -137,3 +147,16 @@ rendu `VoltageCurve.save()` atomique (un crash en cours d'écriture ne
 corrompt plus la courbe apprise) et refusé `alert_repeat_s` /
 `zombie_after_s` négatifs (607 tests verts). Aucun changement de
 configuration requis.
+
+**Correctif de concurrence (constaté sur un Pi bi-mineur en réel le jour
+même)** : les fichiers d'état partagés `alerts_state.json` /
+`.notify_once.json` étaient écrits avec un tmp à nom fixe depuis les
+threads de chaque mineur ; quand les deux mineurs alertent à la même
+seconde, le second `os.replace` échouait avec ENOENT et sa mise à jour
+d'état était perdue (avertissement « cannot write alerts state »). Les
+écritures sont désormais sérialisées par un verrou avec un tmp par
+thread, et `record_once()` fait sa lecture-modification-écriture sous le
+verrou (un enregistrement simultané pouvait avaler une notice
+unique). Au passage, `--status` affichait l'âge du webhook sans unité
+(« il y a 158 ») ; il affiche désormais « 158 s », « 12 min » ou
+« 1 h 02 min » (610 tests verts).

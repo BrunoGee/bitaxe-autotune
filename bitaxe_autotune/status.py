@@ -33,6 +33,19 @@ def _cause(reason, ui):
     return causes.get("default", "automatic protection")
 
 
+def _fmt_age(seconds):
+    """Age with its unit: '42 s', '12 min', '3 h 07 min'.
+
+    v2.4.2 hotfix: --status used to print the raw second count without a
+    unit ('dernier envoi réussi il y a 158')."""
+    seconds = max(0, int(seconds))
+    if seconds < 60:
+        return f"{seconds} s"
+    if seconds < 3600:
+        return f"{seconds // 60} min"
+    return f"{seconds // 3600} h {(seconds % 3600) // 60:02d} min"
+
+
 def format_simple_status(payload, lang="fr", alerts_state=None):
     """Render one status JSON payload without exposing technical JSON."""
     catalog = get_catalog(lang)
@@ -113,7 +126,7 @@ def format_simple_status(payload, lang="fr", alerts_state=None):
             if fails >= 5:
                 lines.append("  " + ui.get("status_webhook_bad", "Webhook : DÉFAILLANT ({fails} échecs consécutifs)").format(fails=fails))
             elif last_ok:
-                age = max(0, int(time.time() - last_ok))
+                age = _fmt_age(time.time() - last_ok)
                 lines.append("  " + ui.get("status_webhook_ok", "Webhook : OK (dernier envoi réussi il y a {age})").format(age=age))
             else:
                 lines.append("  " + ui.get("status_webhook_never", "Webhook : aucun envoi réussi pour l'instant"))

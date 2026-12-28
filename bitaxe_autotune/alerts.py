@@ -35,6 +35,7 @@ import logging
 import os
 import re
 import subprocess
+import threading
 import time
 import urllib.parse
 import urllib.request
@@ -146,6 +147,13 @@ class Alerter:
         self._welcome_state_path = os.path.join(status_dir, ".webhook_welcome.json")
         self._startup_state_path = os.path.join(status_dir, ".startup_last.json")
         self._state_path = os.path.join(status_dir, "alerts_state.json")
+        # v2.4.2 hotfix: alerts_state.json and .notify_once.json are shared
+        # by every tuner thread; a lock + per-thread tmp file prevent two
+        # simultaneous writes from consuming each other's tmp file (the
+        # second os.replace then failed with ENOENT and its update was
+        # lost; seen in production when both miners alert in the same
+        # second).
+        self._state_lock = threading.Lock()
         self._state_dirty = True    # persist once at startup, then on change only
         self.welcome_args = None    # (miners, version, alert_cfg) set by main:
                                     # welcome retried on each successful send
@@ -158,24 +166,28 @@ class Alerter:
         if not force and not self._state_dirty:
             return
         self._state_dirty = False
-        os.makedirs(self.status_dir, exist_ok=True)
-        state = {
-            "webhook": {
-                "url": self.webhook_url,
-                "healthy": self._webhook_fail_streak < WEBHOOK_FAIL_STREAK_LIMIT,
-                "fail_streak": self._webhook_fail_streak,
-                "last_success_ts": self._last_webhook_ok,
-            },
-            "active": self._active,
-            "zombies": {m: t for m, t in self._zombies.items()},
-        }
-        tmp = self._state_path + ".tmp"
-        try:
-            with open(tmp, "w", encoding="utf-8") as fh:
-                json.dump(state, fh, indent=2, ensure_ascii=False)
-            os.replace(tmp, self._state_path)
-        except OSError as err:
-            logger.warning("cannot write alerts state: %s", err)
+        with self._state_lock:
+            os.makedirs(self.status_dir, exist_ok=True)
+            state = {
+                "webhook": {
+                    "url": self.webhook_url,
+                    "healthy": self._webhook_fail_streak < WEBHOOK_FAIL_STREAK_LIMIT,
+                    "fail_streak": self._webhook_fail_streak,
+                    "last_success_ts": self._last_webhook_ok,
+                },
+                "active": self._active,
+                "zombies": {m: t for m, t in self._zombies.items()},
+            }
+            # v2.4.2 hotfix: unique tmp per thread (the lock already
+            # serializes, this is defense in depth against any future
+            # caller outside the lock).
+            tmp = f"{self._state_path}.tmp.{threading.get_ident()}"
+            try:
+                with open(tmp, "w", encoding="utf-8") as fh:
+                    json.dump(state, fh, indent=2, ensure_ascii=False)
+                os.replace(tmp, self._state_path)
+            except OSError as err:
+                logger.warning("cannot write alerts state: %s", err)
 
     def flush_state(self):
         """Public force-write, used at daemon shutdown."""
@@ -548,7 +560,7 @@ class Alerter:
 
     def _write_once_state(self, state):
         path = os.path.join(self.status_dir, self._NOTIFY_ONCE_PATH)
-        tmp = path + ".tmp"
+        tmp = f"{path}.tmp.{threading.get_ident()}"
         with open(tmp, "w", encoding="utf-8") as fh:
             json.dump(state, fh, indent=2, ensure_ascii=False)
         os.replace(tmp, path)
@@ -566,11 +578,15 @@ class Alerter:
         """
         if self.dry_run:
             return
-        state = self._read_once_state()
-        state[key] = value
         try:
             os.makedirs(self.status_dir, exist_ok=True)
-            self._write_once_state(state)
+            with self._state_lock:
+                # v2.4.2 hotfix: read-modify-write under the lock; two
+                # threads recording different keys at the same instant
+                # used to lose one of them (last write won).
+                state = self._read_once_state()
+                state[key] = value
+                self._write_once_state(state)
         except OSError as err:
             logger.warning("cannot write notify-once state: %s", err)
 
