@@ -50,6 +50,12 @@ CODE_LEVEL = {
     "input_voltage_margin": "WARN", "validated_range": "WARN",
     "post_restart_pair_invalid": "WARN", "post_restart_pair_mismatch": "WARN",
     "performance_pair_mismatch": "WARN",
+    "restart_not_confirmed": "WARN",
+    "hang_restart_failed": "ERROR",
+    "silent_cores_backoff_failed": "ERROR",
+    "silent_cores_restart_failed": "ERROR",
+    "performance_pair_hold": "ERROR",
+    "performance_pair_resumed": "INFO",
     "cores_recovered": "INFO", "efficiency_baseline": "INFO",
     "efficiency_accept": "INFO", "efficiency_ceiling_ok": "INFO",
     "efficiency_hold": "INFO", "efficiency_sensor_fault": "INFO",
@@ -137,6 +143,28 @@ CODES = {
         "hint": "La carte n'a pas enregistré le couple demandé : vérifier la "
                 "page AxeOS (réglages appliqués) avant de reprendre.",
     },
+    "performance_pair_hold": {
+        "title": "AxeOS rapporte {freq} MHz / {volt} mV au lieu de {tfreq} / "
+                 "{tvolt} depuis {cycles} lectures consécutives : tuning "
+                 "automatique SUSPENDU jusqu'à ce que la carte revienne au "
+                 "couple cible (ou qu'une enveloppe validée adopte le couple "
+                 "externe)",
+        "extract": [r"AxeOS reports (?P<freq>\d+) MHz / (?P<volt>\d+) mV "
+                    r"instead of target (?P<tfreq>\d+) / (?P<tvolt>\d+) "
+                    r"for (?P<cycles>\d+) consecutive readings"],
+        "hint": "La carte n'enregistre pas le couple demandé (firmware en "
+                "surchauffe, point réduit persisté ?) : inspection "
+                "recommandée.",
+    },
+    "performance_pair_resumed": {
+        "title": "AxeOS roule à nouveau le couple cible ({freq} MHz / "
+                 "{volt} mV) : tuning automatique repris",
+        "extract": [r"AxeOS runs the target pair again \("
+                    r"(?P<freq>\d+) MHz / (?P<volt>\d+) mV\); automatic "
+                    r"tuning resumed"],
+        "hint": "Le couple demandé est de nouveau appliqué : le tuning "
+                "reprend normalement.",
+    },
     "performance_apply_failed": {
         "title": "échec d'application de {freq} MHz / {volt} mV ({action}) : "
                  "tuning automatique bloqué",
@@ -207,6 +235,22 @@ CODES = {
                     r"\((?P<idx>\d+)/(?P<max>\d+)\)"],
         "hint": "Backoff de fréquence appliqué. Si persistant, inspecter la "
                 "carte.",
+    },
+    "silent_cores_backoff_failed": {
+        "title": "{reason} : le PATCH de recul de fréquence a échoué ; "
+                 "preuves et budget conservés, nouvel essai à la prochaine "
+                 "lecture",
+        "extract": [r"(?P<reason>.+): frequency backoff PATCH failed"],
+        "hint": "Le recul protecteur n'a pas pu être appliqué : vérifier la "
+                "page AxeOS ; le watcher réessaiera sans consommer de "
+                "budget.",
+    },
+    "silent_cores_restart_failed": {
+        "title": "{reason} : la demande de redémarrage a échoué ; cooldown "
+                 "non armé, nouvel essai quand l'API répondra",
+        "extract": [r"(?P<reason>.+): restart request failed"],
+        "hint": "Le POST de redémarrage a échoué : vérifier la page AxeOS et "
+                "le réseau ; aucun cooldown n'a été armé.",
     },
     "silent_cores_restart": {
         "title": "{reason} après {max} reculs : redémarrage du mineur",
@@ -284,6 +328,11 @@ CODES = {
                       "gelé jusqu'à ce que le couple réponde",
              "extract": [r"invalid frequency/coreVoltage reading: "
                          r"(?P<value>[^;]+);"]},
+            {"title": "aucune lecture de fréquence exploitable : recul "
+                      "protecteur annulé, impossible de garantir une "
+                      "baisse de la fréquence RÉELLE",
+             "extract": [r"no usable frequency reading: protective backoff "
+                         r"skipped"]},
         ],
         "hint": "Capteur illisible. Vérifier la sonde et le câblage ; ne pas "
                 "monter en fréquence tant que la mesure est fausse.",
@@ -301,6 +350,25 @@ CODES = {
                  "nouvelle tentative",
         "hint": "La demande de redémarrage API a échoué : vérifier la page "
                 "AxeOS et le réseau ; power-cycle si la carte est bloquée.",
+    },
+    "restart_not_confirmed": {
+        "title": "redémarrage demandé il y a {delay} s mais jamais observé "
+                 "(uptime inchangé) : reprise du tuning sans attente de "
+                 "restauration",
+        "extract": [r"restart requested (?P<delay>\d+)s ago but the miner "
+                    r"never restarted \(uptime unchanged\)"],
+        "hint": "Le firmware n'a pas redémarré malgré un POST accepté : "
+                "vérifier la page AxeOS ; le tuner ne reste pas bloqué "
+                "pour autant.",
+    },
+    "hang_restart_failed": {
+        "title": "carte figée à {ghs} GH/s mais la demande de redémarrage a "
+                 "échoué : le détecteur reste armé et réessaiera",
+        "extract": [r"hashrate frozen at (?P<ghs>[\d.]+) GH/s, but the "
+                    r"restart request failed"],
+        "hint": "Le POST de redémarrage a échoué : vérifier la page AxeOS et "
+                "le réseau ; le détecteur de gel réessaiera au prochain "
+                "cycle.",
     },
     "reject_rate": {
         "title": "{rate} % de parts rejetées sur {count} intervalles "

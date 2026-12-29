@@ -289,7 +289,9 @@ class TestProtectiveBackoffs(unittest.TestCase):
         t.performance.state = "ready"
         t.performance.best_pair = (800.0, 1200.0)
         t.performance.conform_pair = (800.0, 1200.0)
-        t._backoff_freq("VR 86°C")
+        # v2.4.4 (R1-5): the backoff base is the reported pair.
+        t._backoff_freq("VR 86°C", info={"frequency": 800,
+                                         "coreVoltage": 1200})
         # The card stays in-region: no hold, no manual reason, fresh
         # baseline at the new pair.
         self.assertEqual(t.freq, 775.0)
@@ -302,17 +304,20 @@ class TestProtectiveBackoffs(unittest.TestCase):
         t.freq, t.volt = 800.0, 1200.0
         t._last_climb = time.monotonic() - 10**6
         self.assertTrue(t._check_safety(
-            {"temp": 70, "vrTemp": 50, "power": 10, "voltage": 5000}))
+            {"temp": 70, "vrTemp": 50, "power": 10, "voltage": 5000,
+             "frequency": 800, "coreVoltage": 1200}))
         self.assertEqual(t.freq, 775.0)
         # Still over the ceiling but inside the stabilisation pause:
         # the watchdog fires, the frequency does not move again.
         self.assertTrue(t._check_safety(
-            {"temp": 70, "vrTemp": 50, "power": 10, "voltage": 5000}))
+            {"temp": 70, "vrTemp": 50, "power": 10, "voltage": 5000,
+             "frequency": 775, "coreVoltage": 1180}))
         self.assertEqual(t.freq, 775.0)
         # After the pause: the next cascade step fires.
         t._last_hard_backoff -= 10**6
         self.assertTrue(t._check_safety(
-            {"temp": 70, "vrTemp": 50, "power": 10, "voltage": 5000}))
+            {"temp": 70, "vrTemp": 50, "power": 10, "voltage": 5000,
+             "frequency": 775, "coreVoltage": 1180}))
         self.assertEqual(t.freq, 750.0)
 
     def test_asic_freeze_zone_holds_between_62_and_ceiling(self):

@@ -463,10 +463,17 @@ class TestEfficiencyTunerIntegration(unittest.TestCase):
             apply=(600, 1160), reason="restore best")
         tuner.api.patch_settings.return_value = False
         tuner._efficiency(readings(frequency=575, coreVoltage=1160))
+        # v2.4.4 (R1-12): the PATCH never landed, so the miner still runs
+        # (575, 1160); the rejected (600, 1160) must NOT be adopted.
+        self.assertEqual((tuner.freq, tuner.volt), (575, 1160))
+        self.assertEqual(tuner._base_volt, 1160)
+        self.assertEqual(tuner._efficiency_failed_apply,
+                         ((600, 1160), (575, 1160)))
+        # The real reading clears the failed-apply marker without blocking.
         blocked = tuner._sync_efficiency_pair(
             readings(frequency=575, coreVoltage=1160))
-        self.assertTrue(blocked)
-        self.assertEqual((tuner.freq, tuner.volt), (600, 1160))
+        self.assertFalse(blocked)
+        self.assertIsNone(tuner._efficiency_failed_apply)
 
     def test_safety_action_resets_search(self):
         tuner = make_tuner()
@@ -511,7 +518,12 @@ class TestEfficiencyTunerIntegration(unittest.TestCase):
         tuner.api.patch_settings.return_value = False
         tuner.alerter.alert = mock.Mock()
         tuner._efficiency(readings())
-        tuner.efficiency.on_apply_failed.assert_called_once_with()
+        # v2.4.4 (R1-11): a transport failure is not a measured rejection:
+        # the candidate stays eligible (confirmed=False).
+        tuner.efficiency.on_apply_failed.assert_called_once_with(
+            confirmed=False)
+        # v2.4.4 (R1-12): the miner still runs the previous pair.
+        self.assertEqual((tuner.freq, tuner.volt), (600, 1160))
         self.assertEqual(tuner.alerter.alert.call_args[0][1],
                          "efficiency_apply_failed")
 

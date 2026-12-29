@@ -71,6 +71,12 @@ def _mask_webhook_url(url):
     s = re.sub(r"bot[^/?&\s]*", "bot***", s)            # Telegram bot<token>
     s = re.sub(r"(?<=/)[^/?&\s.]{16,}", "***", s)      # opaque tokens (Discord, ntfy); hosts keep their dots
     s = re.sub(r"([?&]chat_id=)[^&\s]*", r"\1***", s)   # chat id
+    # v2.4.4 (review R3-2): any query parameter can carry a credential
+    # (?auth=, ?token=, ?key=...), not only Telegram's chat_id. The whole
+    # query string is masked so no log line can leak it.
+    q = s.find("?")
+    if q != -1:
+        s = s[:q] + "?***"
     return s
 
 
@@ -217,6 +223,14 @@ class Alerter:
         self._state_dirty = False
         with self._state_lock:
             os.makedirs(self.status_dir, exist_ok=True)
+            # v2.4.4 (review R2-1): serialize a private SNAPSHOT, never the
+            # live dicts. alert() and check_zombies() mutate _active and
+            # _zombies without holding this lock; json.dump(indent=2) uses
+            # the pure-Python encoder which can interleave with those
+            # mutations and raise "dictionary changed size during
+            # iteration", killing the caller's thread. dict(d) is a single
+            # atomic C-level copy, so the snapshot is race-free.
+            active = dict(self._active)
             state = {
                 "webhook": {
                     # v2.4.2: fingerprint, never the raw URL (the URL embeds
@@ -228,7 +242,7 @@ class Alerter:
                     "fail_streak": self._webhook_fail_streak,
                     "last_success_ts": self._last_webhook_ok,
                 },
-                "active": self._active,
+                "active": {m: dict(c) for m, c in active.items()},
                 "zombies": {m: t for m, t in self._zombies.items()},
             }
             # v2.4.2 hotfix: unique tmp per thread (the lock already
@@ -248,17 +262,18 @@ class Alerter:
         return read_alerts_state(self.status_dir)
 
     def update_status(self, miner_name, payload):
-        """Write/refresh the per-miner status JSON (no alert)."""
+        """Write/refresh the per-miner status JSON (no alert).
+
+        v2.4.4 (review R2-6/R3-4): the write goes through
+        _dump_json_private (per-thread tmp file, mode 0600): two miners
+        with colliding names used to corrupt each other's file through a
+        shared "path + '.tmp'", and the status could be world-readable.
+        """
         os.makedirs(self.status_dir, exist_ok=True)
         path = f"{self.status_dir}/{miner_name}.json"
-        tmp = path + ".tmp"
         self._last_payload[miner_name] = payload
         try:
-            # atomic write so a concurrent `--status` never reads a
-            # half-written file
-            with open(tmp, "w", encoding="utf-8") as fh:
-                json.dump(payload, fh, indent=2, ensure_ascii=False)
-            os.replace(tmp, path)
+            _dump_json_private(path, payload)
         except OSError as err:
             logger.warning("cannot write status for %s: %s", miner_name, err)
 
@@ -677,6 +692,23 @@ class Alerter:
             self.record_once(key, value)
             return True
         return False
+
+    # ------------------------------------------------------------- zombie
+    def note_reachable(self, miner_name):
+        """v2.4.4 (review R2-9): re-arm the zombie tracking of a miner.
+
+        The tuner calls this when the API answers again. Without it,
+        _zombie_alerted kept the miner forever after one miner_zombie
+        alert (no "reachable" alert exists to clear it), so a second
+        outage in the same run could never raise miner_zombie again.
+        """
+        if miner_name in self._zombies or miner_name in self._zombie_alerted:
+            logger.info("%s: reachable again: zombie tracking re-armed",
+                        miner_name)
+            self._zombies.pop(miner_name, None)
+            self._zombie_alerted.discard(miner_name)
+            self._state_dirty = True
+            self._persist_state()
 
     # ------------------------------------------------------------- zombie
     def check_zombies(self, now=None):

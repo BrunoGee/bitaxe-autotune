@@ -22,7 +22,8 @@ class TestIniSymmetry(unittest.TestCase):
                          if s.startswith("miner.")})
         self.assertGreaterEqual(len(miners), 2)
         for sub in ("limits", "tuning", "regulation", "thermal",
-                    "efficiency", "watchdog", "corewatch", "safe"):
+                    "efficiency", "performance", "autonomy",
+                    "watchdog", "corewatch", "safe"):
             keysets = []
             for name in miners:
                 sec = f"miner.{name}.{sub}"

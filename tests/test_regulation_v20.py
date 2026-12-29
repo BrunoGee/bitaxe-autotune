@@ -203,6 +203,9 @@ class TestAntiOscillation(unittest.TestCase):
         t._last_climb = time.monotonic() - 10**6
         for _ in range(3):
             t.freq, t.volt = 800.0, 1180.0
+            # v2.4.4 (R1-6): the anti-oscillation guard counts only REAL
+            # backoffs; bypass the hard-backoff dwell each iteration.
+            t._last_hard_backoff = -10**6
             t._check_safety(readings(vrTemp=86))
         self.assertGreater(t._vr_cooldown_until, time.monotonic())
         codes = [call.args[1] for call in t.alerter.alert.call_args_list]
@@ -216,6 +219,9 @@ class TestAntiOscillation(unittest.TestCase):
         t._last_climb = time.monotonic() - 10**6
         for _ in range(3):
             t.freq, t.volt = 800.0, 1180.0
+            # v2.4.4 (R1-6): the anti-oscillation guard counts only REAL
+            # backoffs; bypass the hard-backoff dwell each iteration.
+            t._last_hard_backoff = -10**6
             t._check_safety(readings(vrTemp=86))
         t._vr_resume_pending = False  # isolate the cooldown effect
         with mock.patch("bitaxe_autotune.tuner.time.monotonic") as now:
@@ -230,6 +236,7 @@ class TestAntiOscillation(unittest.TestCase):
         # Cascade from red readings: each backoff starts from a new pair.
         t.freq, t.volt = 850.0, 1180.0
         for _ in range(3):
+            t._last_hard_backoff = -10**6
             t._check_safety(readings(vrTemp=86))
         self.assertLessEqual(t._vr_cooldown_until, time.monotonic())
         codes = [call.args[1] for call in t.alerter.alert.call_args_list]

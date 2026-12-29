@@ -4,7 +4,6 @@ import copy
 import json
 import logging
 import math
-import re
 
 from .envelope import VALIDATED_KEYS, pair_violation
 
@@ -141,6 +140,13 @@ DEFAULT_TUNING = {
     # voltage above the learned curve that triggers a divergence
     # correction (0 disables the correction, learning still happens)
     "curve_divergence_gap_mv": 60,
+    # v2.4.4 (design B): a restart request is only CONFIRMED by an
+    # uptime drop; after restart_confirm_s without one, alert and move
+    # on instead of waiting for a restore that will never come.
+    "restart_confirm_s": 300,
+    # v2.4.4 (review R2-3): consecutive readings where AxeOS reports
+    # another pair than the target before the automatic tuning is HELD.
+    "pair_mismatch_hold_cycles": 4,
 }
 
 DEFAULT_PERFORMANCE = {
@@ -295,6 +301,10 @@ DEFAULT_REGULATION = {
     "fan_vr_decay": 0.30,
     "fan_return_reads": 2,
     "fan_startup_config": True,
+    # v2.4.4 (review R1-16): a transport failure of the startup fan PATCH
+    # (or an unreadable verification) retries after this delay instead
+    # of disabling the floor boosts for the whole run.
+    "fan_startup_retry_s": 300,
     # v2.4 hysteresis on the fan floor return: the floor goes back to
     # fan_floor_pct only when ASIC < fan_return_ratio x asic_zone_low
     # (0.85 x 60 = 51 C by default), so a reading hovering at the boost
@@ -347,6 +357,31 @@ DEFAULT_REGULATION = {
 MODES = ("climb", "hold", "thermal", "efficiency")
 
 
+def _reject_nonfinite(node, where="config"):
+    """v2.4.4 (review R3-12): reject NaN/Infinity anywhere in the raw
+    tree before any guard can be fooled by a non-finite float (a NaN
+    comparison is always False, so a NaN limit used to pass every check).
+    """
+    if isinstance(node, dict):
+        for key, value in node.items():
+            _reject_nonfinite(value, f"{where}.{key}")
+    elif isinstance(node, list):
+        for idx, value in enumerate(node):
+            _reject_nonfinite(value, f"{where}[{idx}]")
+    elif isinstance(node, float) and not math.isfinite(node):
+        raise ValueError(f"{where} is not a finite number (got {node!r})")
+
+
+def _whole_number(value, where):
+    """v2.4.4 (review R3-15): a frequency/voltage setting is a whole
+    number of MHz/mV; a fractional value is a config error, not
+    something to truncate silently."""
+    if (isinstance(value, bool) or not isinstance(value, (int, float))
+            or not math.isfinite(value) or int(value) != value):
+        raise ValueError(f"{where} must be a whole number (got {value!r})")
+    return int(value)
+
+
 def _finite_number(value):
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return False
@@ -394,6 +429,9 @@ def build_config(raw):
     """
     if not isinstance(raw, dict):
         raise ValueError("config root must be a JSON object")
+    # v2.4.4 (review R3-12): reject NaN/Infinity anywhere in the raw tree
+    # before any guard can be fooled by a non-finite float.
+    _reject_nonfinite(raw)
     miners = raw.get("miners")
     if not isinstance(miners, list) or not miners:
         raise ValueError("config must contain a non-empty 'miners' list")
@@ -425,6 +463,15 @@ def build_config(raw):
             raise ValueError(
                 f"alert.{key} must be a number >= {minimum} "
                 f"(got {value!r})")
+    # v2.4.4 (review R3-13): reject nonsense log levels instead of
+    # letting main.py silently fall back to the default through getattr().
+    raw_log_level = str(cfg["global"].get("log_level", "INFO")).strip().upper()
+    if raw_log_level not in ("DEBUG", "INFO", "WARNING", "WARN",
+                             "ERROR", "CRITICAL"):
+        raise ValueError(
+            "global.log_level must be one of: debug, info, warning, "
+            f"error, critical (got {cfg['global'].get('log_level')!r})")
+    cfg["global"]["log_level"] = raw_log_level
     if not isinstance(envelope, dict):
         raise ValueError("global.hard_envelope must be an object")
     for key in ("max_frequency", "max_core_voltage", "max_vr_temp"):
@@ -462,15 +509,31 @@ def build_config(raw):
             autonomy_override = {}
         if not isinstance(autonomy_override, dict):
             raise ValueError(f"miners[{i}].autonomy must be an object")
+        # v2.4.4 (review R3-16): the IP field must be a bare host, never
+        # a URL or a user@host pair (the client builds http://<ip> itself
+        # and Basic auth comes from the password field, not the URL).
+        raw_ip = miner["ip"]
+        if not isinstance(raw_ip, str) or not raw_ip.strip():
+            raise ValueError(f"miners[{i}]: ip must be a non-empty host")
+        if "://" in raw_ip or "@" in raw_ip:
+            raise ValueError(
+                f"miners[{i}]: ip must be a bare host, not a URL and "
+                f"without credentials (got {raw_ip!r})")
         entry = {
-            "name": miner.get("name") or f"bitaxe-{miner['ip']}",
-            "ip": miner["ip"],
+            "name": miner.get("name") or f"bitaxe-{raw_ip}",
+            "ip": raw_ip,
             "password": miner.get("password"),
             "mode": miner.get("mode", "climb"),
             "alert_prefix": miner.get("alert_prefix"),
+            # v2.4.4 (review R3-15): the start pair must be whole numbers;
+            # int() used to silently truncate a fractional MHz/mV value.
             "start": {
-                "frequency": int(miner.get("start", {}).get("frequency", 525)),
-                "coreVoltage": int(miner.get("start", {}).get("coreVoltage", 1150)),
+                "frequency": _whole_number(
+                    miner.get("start", {}).get("frequency", 525),
+                    f"miners[{i}]: start.frequency"),
+                "coreVoltage": _whole_number(
+                    miner.get("start", {}).get("coreVoltage", 1150),
+                    f"miners[{i}]: start.coreVoltage"),
             },
             "limits": _deep_merge(DEFAULT_LIMITS, miner.get("limits", {})),
             "tuning": _deep_merge(DEFAULT_TUNING, miner.get("tuning", {})),
@@ -583,6 +646,15 @@ def build_config(raw):
         if reg["fine_freq_step"] < 1:
             raise ValueError(
                 f"miners[{i}]: regulation.fine_freq_step must be >= 1")
+        # v2.4.4 (review R1-16): the startup fan retry delay.
+        if (not _finite_number(reg["fan_startup_retry_s"])
+                or reg["fan_startup_retry_s"] < 0):
+            raise ValueError(
+                f"miners[{i}]: regulation.fan_startup_retry_s must be a "
+                "finite number >= 0")
+        if reg["refine_freq_step"] < 1:
+            raise ValueError(
+                f"miners[{i}]: regulation.refine_freq_step must be >= 1")
         if not (0 <= reg["refine_tolerance"] <= 0.05):
             raise ValueError(
                 f"miners[{i}]: regulation.refine_tolerance must lie "
@@ -752,6 +824,12 @@ def build_config(raw):
         if entry["thermal"]["target_temp"] >= lim["max_temp"]:
             raise ValueError(f"miners[{i}]: thermal.target_temp must be "
                              "< limits.max_temp")
+        # v2.4.4 (review R3-14): a zero hysteresis makes the zone gates
+        # flap on every reading instead of stabilising the regulation.
+        hysteresis = entry["thermal"]["hysteresis_c"]
+        if not _finite_number(hysteresis) or hysteresis <= 0:
+            raise ValueError(f"miners[{i}]: thermal.hysteresis_c must be "
+                             "a finite number > 0")
         tun = entry["tuning"]
         # guard against configs that would make the daemon misbehave:
         # a 0 sample interval = busy loop hammering the API, a 0 gh_per_mhz
@@ -808,6 +886,26 @@ def build_config(raw):
         if tun["freq_step"] <= 0 or tun["volt_step"] <= 0:
             raise ValueError(f"miners[{i}]: freq_step and volt_step must "
                              "be > 0")
+        # v2.4.4 (review R3-13): a negative climb delay is nonsense, and
+        # the restart confirmation / pair-mismatch hold need sane bounds.
+        if not _finite_number(tun["climb_interval_s"]) or \
+                tun["climb_interval_s"] < 0:
+            raise ValueError(f"miners[{i}]: tuning.climb_interval_s must "
+                             "be a finite number >= 0")
+        restart_confirm = tun["restart_confirm_s"]
+        if not _finite_number(restart_confirm) or restart_confirm <= 0:
+            raise ValueError(f"miners[{i}]: tuning.restart_confirm_s must "
+                             "be a finite number > 0")
+        mismatch_cycles = tun["pair_mismatch_hold_cycles"]
+        if (isinstance(mismatch_cycles, bool)
+                or not isinstance(mismatch_cycles, (int, float))
+                or not math.isfinite(mismatch_cycles)
+                or int(mismatch_cycles) != mismatch_cycles
+                or mismatch_cycles < 0):
+            raise ValueError(
+                f"miners[{i}]: tuning.pair_mismatch_hold_cycles must be "
+                f"a whole number >= 0 (got {mismatch_cycles!r})")
+        tun["pair_mismatch_hold_cycles"] = int(mismatch_cycles)
         perf = entry["performance"]
         requested_policy = perf.get("policy", "windowed")
         if requested_policy != "windowed":
@@ -907,6 +1005,11 @@ def build_config(raw):
         if int(cw["min_silent_run"]) < 1:
             raise ValueError(f"miners[{i}]: corewatch.min_silent_run must be "
                              ">= 1")
+        # v2.4.4 (review R3-14): a conclusive window needs at least one
+        # result; zero made the core health permanently inconclusive.
+        if int(cw["min_results"]) < 1:
+            raise ValueError(f"miners[{i}]: corewatch.min_results must be "
+                             ">= 1")
         if int(cw["max_backoffs"]) < 0:
             raise ValueError(f"miners[{i}]: corewatch.max_backoffs must be "
                              ">= 0")
@@ -936,6 +1039,11 @@ def build_config(raw):
             if lim[margin_key] >= lim[ceiling_key]:
                 raise ValueError(f"miners[{i}]: limits.{margin_key} must be "
                                  f"< limits.{ceiling_key}")
+        # v2.4.4 (review R3-14): an input rail with min >= max makes the
+        # 5V-rail protection zone empty or inverted.
+        if lim["min_input_v"] >= lim["max_input_v"]:
+            raise ValueError(f"miners[{i}]: limits.min_input_v must be < "
+                             "limits.max_input_v")
 
         # The safe preset is per miner and opt-in.  Never infer it from the
         # current/start settings: those may be overclocked and unstable.
@@ -1008,6 +1116,20 @@ def build_config(raw):
         # derived from the learned curve at runtime.
         cfg["miners"].append(entry)
 
+    # v2.4.4 (review R2-6): two miners with the same name overwrite each
+    # other's status file and alerts, and a duplicate IP means the same
+    # card is tuned twice, fighting itself.
+    names = [m["name"] for m in cfg["miners"]]
+    dup_names = {n for n in names if names.count(n) > 1}
+    if dup_names:
+        raise ValueError(
+            "duplicate miner name(s): " + ", ".join(sorted(dup_names)))
+    ips = [m["ip"] for m in cfg["miners"]]
+    dup_ips = {ip for ip in ips if ips.count(ip) > 1}
+    if dup_ips:
+        raise ValueError(
+            "duplicate miner ip(s): " + ", ".join(sorted(dup_ips)))
+
     # v2.4.2 review: global.api is fleet-wide, validate it once after the
     # per-miner loop instead of redundantly inside every iteration.
     api = cfg["global"].get("api", {})
@@ -1036,36 +1158,49 @@ def build_config(raw):
     return cfg
 
 
-# v2.4: keys that must never land in the public status copy of the config.
-# Matched case-insensitively on the key name; anything looking like a
-# credential is stripped, never renamed or masked.
-_SECRET_KEY_RE = re.compile(
-    r"(password|passwd|secret|token|wallet|credential|api[_-]?key"
-    r"|webhook|command)",
-    re.IGNORECASE)
+# v2.4.4 (review R3-1): the public copy is rebuilt from a strict
+# WHITELIST of known keys instead of blacklisting credential-looking
+# names: an unknown key can never leak a secret, whatever it is called.
+_PUBLIC_GLOBAL_KEYS = (
+    "log_level", "log_file", "status_dir", "snapshot_dir", "curve_dir",
+    "history_enabled", "history_dir", "history_retention_days",
+    "restore_on_start", "hard_envelope", "alert", "api",
+    "status_public_config", "export_remote", "export_base_path",
+    "firmware_check_interval_s",
+)
+_PUBLIC_ALERT_KEYS = (
+    "repeat_alert_s", "min_level", "language", "show_code", "show_hint",
+    "notify_on_start", "zombie_after_s",
+)
+_PUBLIC_MINER_KEYS = (
+    "name", "ip", "mode", "alert_prefix", "start", "limits", "tuning",
+    "thermal", "efficiency", "performance", "autonomy",
+    "hashrate_watchdog", "corewatch", "safe", "regulation",
+)
 
 
-def _strip_secrets(node):
-    """Recursively remove every key whose name looks like a credential."""
-    if isinstance(node, dict):
-        return {k: _strip_secrets(v) for k, v in node.items()
-                if not _SECRET_KEY_RE.search(str(k))}
-    if isinstance(node, list):
-        return [_strip_secrets(v) for v in node]
-    return node
+def _public_copy(node, allowed):
+    """Copy a node keeping only the whitelisted keys."""
+    return {key: node[key] for key in allowed if key in node}
 
 
 def public_config_copy(cfg):
     """Return a secret-free copy of a built config, writable as JSON.
 
     Used for <status_dir>/config.public.json so `status.sh` can run without
-    sudo: the copy is a fully valid config (all defaults merged), minus
-    every credential-looking key (webhook_url, command, password, ...).
+    sudo: the copy is a fully valid config (all defaults merged), rebuilt
+    from a strict whitelist of known keys. Passwords, the webhook URL and
+    the alert command are never part of the whitelists, so they can never
+    leak, even under an unexpected key name (v2.4.4, review R3-1).
     """
-    return {
-        "global": _strip_secrets(cfg["global"]),
-        "miners": [_strip_secrets(m) for m in cfg["miners"]],
+    public = {
+        "global": _public_copy(cfg["global"], _PUBLIC_GLOBAL_KEYS),
+        "miners": [_public_copy(m, _PUBLIC_MINER_KEYS)
+                   for m in cfg["miners"]],
     }
+    public["global"]["alert"] = _public_copy(
+        cfg["global"].get("alert", {}), _PUBLIC_ALERT_KEYS)
+    return public
 
 
 def write_public_config(cfg, status_dir, filename="config.public.json"):

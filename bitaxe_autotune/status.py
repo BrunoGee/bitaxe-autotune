@@ -7,7 +7,8 @@ French) so existing callers keep working; v2.4.1 adds optional `lang`,
 
 import time
 
-from .alerts import LEVEL_ORDER, get_catalog, normalize_level
+from .alerts import (LEVEL_ORDER, WEBHOOK_FAIL_STREAK_LIMIT,
+                  get_catalog, normalize_level)
 from . import messages_en
 
 
@@ -124,7 +125,7 @@ def format_simple_status(payload, lang="fr", alerts_state=None):
         if wh:
             fails = wh.get("fail_streak", 0)
             last_ok = wh.get("last_success_ts")
-            if fails >= 5:
+            if fails >= WEBHOOK_FAIL_STREAK_LIMIT:
                 lines.append("  " + ui.get("status_webhook_bad", "Webhook : DÉFAILLANT ({fails} échecs consécutifs)").format(fails=fails))
             elif last_ok:
                 age = _fmt_age(time.time() - last_ok)

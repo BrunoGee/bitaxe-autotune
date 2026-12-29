@@ -47,7 +47,10 @@ def make_tuner(miner_overrides=None, no_apply=False, global_overrides=None):
 
 
 def readings(**overrides):
-    values = {"temp": 50, "vrTemp": 50, "power": 10, "voltage": 5000}
+    # v2.4.4 (R1-5): the backoff base is the pair the miner REPORTS, so
+    # the safety readings carry a reported pair by default.
+    values = {"temp": 50, "vrTemp": 50, "power": 10, "voltage": 5000,
+              "frequency": 800, "coreVoltage": 1150}
     values.update(overrides)
     return values
 

@@ -50,6 +50,7 @@ class AxeOSClient:
         self.restart_path = restart_path
         self.headers = {"Content-Type": "application/json"}
         self._last_unknown_route = False
+        self._unknown_route_warned = False
         if password:
             token = base64.b64encode(f":{password}".encode()).decode()
             self.headers["Authorization"] = f"Basic {token}"
@@ -80,8 +81,15 @@ class AxeOSClient:
                     # Wrong route for this firmware generation: retrying
                     # the same route is useless.
                     self._last_unknown_route = True
-                    logger.debug("%s %s: unknown route on %s", method, path,
-                                 self.base)
+                    # v2.4.4 (review R2-13): the flag used to be written but
+                    # never read anywhere; warn once so a path mismatch is
+                    # visible in the journal instead of dying silently.
+                    if not self._unknown_route_warned:
+                        self._unknown_route_warned = True
+                        logger.warning(
+                            "%s %s: unknown route on %s (firmware/API "
+                            "generation mismatch; check the global.api.*_path "
+                            "settings)", method, path, self.base)
                     return None
                 last_err = err
                 if attempt < self.retries - 1:
@@ -95,8 +103,17 @@ class AxeOSClient:
         return None
 
     def get_info(self):
-        """Return the configured info endpoint as a dict, or None."""
-        return self._request(self.info_path)
+        """Return the configured info endpoint as a dict, or None.
+
+        v2.4.4 (review R2-7/R2-8): a 200 whose body is not a JSON object
+        (empty body, list, scalar) is NOT valid telemetry: return None
+        so the callers treat the miner as unreachable instead of feeding
+        a non-dict to the watchdogs (which used to kill the tuner thread).
+        """
+        body = self._request(self.info_path)
+        if not isinstance(body, dict) or not body:
+            return None
+        return body
 
     def patch_settings(self, core_voltage_mv, frequency_mhz, extra=None):
         """Apply frequency/coreVoltage live (no reboot). True on success.
@@ -113,8 +130,11 @@ class AxeOSClient:
                    "frequency": int(frequency_mhz)}
         if extra:
             payload.update(extra)
-        return self._request(self.settings_path, method="PATCH",
-                             payload=payload) is not None
+        # v2.4.4 (review R2-7): a PATCH is only CONFIRMED by a JSON object
+        # answer; anything else (empty body, scalar) is a lie, not a
+        # confirmation.
+        return isinstance(self._request(self.settings_path, method="PATCH",
+                                        payload=payload), dict)
 
     def patch_fields(self, payload):
         """PATCH arbitrary settings fields (v2.3 fan management).
@@ -128,9 +148,17 @@ class AxeOSClient:
                  if k not in ("frequency", "coreVoltage")}
         if not clean:
             return False
-        return self._request(self.settings_path, method="PATCH",
-                             payload=clean) is not None
+        # v2.4.4 (review R2-7): same dict-confirmation rule as
+        # patch_settings.
+        return isinstance(self._request(self.settings_path, method="PATCH",
+                                        payload=clean), dict)
 
     def restart(self):
-        """Ask the miner to restart. True on success."""
-        return self._request(self.restart_path, method="POST") is not None
+        """Ask the miner to restart. True on success.
+
+        v2.4.4 (review R2-7): the request is only ACCEPTED when the miner
+        answers with a JSON object; an empty or non-object body does not
+        confirm anything.
+        """
+        return isinstance(self._request(self.restart_path, method="POST"),
+                          dict)

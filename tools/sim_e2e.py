@@ -58,6 +58,10 @@ class FakeAxeOS(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path == "/api/system/info":
             STATE["gets"] += 1
+            # v2.4.4 design B: uptime must ADVANCE with each read so a
+            # constant uptime means "no reboot" and the restart
+            # confirmation can be observed.
+            STATE["uptimeSeconds"] += 1
             # Real miners fluctuate; only freeze the hashrate on demand.
             # The efficiency phase uses a deterministic synthetic model so
             # the expected local-search transitions are reproducible.
@@ -154,6 +158,10 @@ class FakeAxeOS(BaseHTTPRequestHandler):
     def do_POST(self):
         if self.path == "/api/system/restart":
             STATE["restarts"] += 1
+            # v2.4.4 design B: the POST really reboots the fake miner;
+            # the next read shows the uptime drop that CONFIRMS the
+            # restart request.
+            STATE["uptimeSeconds"] = 5
             self._json({})
         else:
             self._json({}, 404)
@@ -258,7 +266,8 @@ def main():
             restore_patches = [p for p in STATE["patches"][before:]
                                if (p["frequency"], p["coreVoltage"])
                                == (525, 1150)]
-            if STATE["restarts"] > before_restarts and restore_patches:
+            if (STATE["restarts"] > before_restarts and restore_patches
+                    and tuner._post_restart_restored_at is not None):
                 break
             time.sleep(0.05)
         assert STATE["restarts"] == before_restarts + 1, \
@@ -266,6 +275,13 @@ def main():
         restore_patches = [p for p in STATE["patches"][before:]
                            if (p["frequency"], p["coreVoltage"]) == (525, 1150)]
         assert restore_patches, "protective restart did not restore 525/1150"
+        # v2.4.4 design B: the uptime drop caused by the restart POST
+        # CONFIRMED the request; the restore and the hold are armed only
+        # by that confirmation, never by the POST alone.
+        assert tuner._post_restart_restored_at is not None, \
+            "uptime drop never confirmed the restart (design B)"
+        assert tuner._restart_requested_at is None, \
+            "restart request marker not cleared after confirmation"
         assert tuner._post_restart_hold, "tuning was not held after restart"
         print(f"phase 3 OK: frozen hashrate restart and start-pair restore "
               f"(restarts={STATE['restarts']})")

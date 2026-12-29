@@ -93,20 +93,24 @@ class TestBackoffReducesVoltage(unittest.TestCase):
     def test_backoff_brings_voltage_down_toward_start(self):
         t = make_tuner()
         t.freq, t.volt = 800, 1300
-        t._backoff_freq("test")
+        # v2.4.4 (R1-5): the backoff base is the pair the miner REPORTS.
+        t._backoff_freq("test", info={"frequency": 800,
+                                      "coreVoltage": 1300})
         # frequency -25, voltage -20 but never below start (1150)
         self.assertEqual((t.freq, t.volt), (775, 1280))
 
     def test_backoff_never_goes_below_start_voltage(self):
         t = make_tuner()
         t.freq, t.volt = 800, 1160
-        t._backoff_freq("test")
+        t._backoff_freq("test", info={"frequency": 800,
+                                      "coreVoltage": 1160})
         self.assertEqual(t.volt, 1150)
 
     def test_backoff_at_start_voltage_keeps_it(self):
         t = make_tuner()
         t.freq, t.volt = 800, 1150
-        t._backoff_freq("test")
+        t._backoff_freq("test", info={"frequency": 800,
+                                      "coreVoltage": 1150})
         self.assertEqual(t.volt, 1150)
 
 
@@ -145,6 +149,10 @@ class TestSilentCoresRestart(unittest.TestCase):
         self.ready_for_persist(t)
         t._check_cores()
         self.assertEqual(t._backoffs, 0)
+        # v2.4.4 (design B): the recovery (core window reset) starts when
+        # the uptime drop CONFIRMS the reboot, not on the POST alone.
+        t.watcher.reset.assert_not_called()
+        t._confirm_restart_recovery()
         t.watcher.reset.assert_called_once()
 
     def test_restart_rate_limited_by_cooldown(self):

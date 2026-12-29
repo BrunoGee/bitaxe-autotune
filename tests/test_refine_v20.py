@@ -66,7 +66,10 @@ class TestVoltageRefinement(unittest.TestCase):
         pair, kind = self.t._next_probe_pair(self.now, self.in_zone)
         self.assertEqual(pair, (850.0, 1270.0))
         self.assertEqual(kind, "refine")
-        self.assertEqual(self.t._last_refine, self.now)
+        # v2.4.4 (R1-13): the refinement is SELECTED; the dwell
+        # (_last_refine) starts only once the PATCH is confirmed.
+        self.assertEqual(self.t._refine_selected, self.now)
+        self.assertNotEqual(self.t._last_refine, self.now)
 
     def test_refinement_not_due_holds_the_zone_point(self):
         self.steady()

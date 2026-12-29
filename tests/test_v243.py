@@ -110,13 +110,30 @@ class TestBackoffUsesReportedFrequency(unittest.TestCase):
         sent = t.api.patch_settings.call_args[0]
         self.assertEqual(sent[1], 575.0)
 
-    def test_backoff_uses_internal_target_when_no_report(self):
+    def test_backoff_without_any_known_frequency_refuses(self):
+        """v2.4.4 (R1-5): no reported pair and no memorized pair: a
+        protective backoff from a guessed frequency could RAISE the real
+        one, so the backoff is refused with a sensor_fault alert."""
         t = make_tuner()
         t.freq = 850.0
         t._last_climb = time.monotonic() - 10**6
-        # No usable telemetry frequency: fall back to the internal target.
-        t._backoff_freq("test backoff", info={"frequency": None})
-        self.assertEqual(t.freq, 825.0)
+        backed = t._backoff_freq("test backoff", info={"frequency": None})
+        self.assertFalse(backed)
+        self.assertEqual(t.freq, 850.0)
+        codes = [c.args[1] for c in t.alerter.alert.call_args_list]
+        self.assertIn("sensor_fault", codes)
+
+    def test_backoff_falls_back_to_last_reported_pair(self):
+        """v2.4.4 (R1-5): without a current reading, the backoff is
+        computed from the last pair the run loop memorized."""
+        t = make_tuner()
+        t.freq = 850.0
+        t._last_climb = time.monotonic() - 10**6
+        t._last_reported_pair = (775.0, 1180.0)
+        backed = t._backoff_freq("test backoff", info={"frequency": None})
+        self.assertTrue(backed)
+        # 775 - 25 = 750, never 825 (an increase from the stale target).
+        self.assertEqual(t.freq, 750.0)
 
 
 class TestBackoffStepValidation(unittest.TestCase):

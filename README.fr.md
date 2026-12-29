@@ -26,6 +26,16 @@ compatibilité de l'API et révisez les seuils avant toute montée.
   à la lecture suivante), les reculs se calculent depuis la fréquence
   RAPPORTÉE par le mineur, et un boost ventilateur n'est jamais consommé
   par une écriture qui n'est pas arrivée.
+- **Redémarrages confirmés et watchdogs durcis** (v2.4.4) : un redémarrage
+  est une REQUÊTE confirmée par la chute d'uptime ; sans chute après
+  `restart_confirm_s`, le tuner alerte et continue au lieu d'attendre
+  indéfiniment. Les reculs protecteurs utilisent le couple RAPPORTÉ sur les
+  deux axes (et peuvent passer sous le plancher configuré), la garde
+  anti-oscillation ne compte que les reculs confirmés, les budgets de cœurs
+  silencieux ne sont consommés que sur écriture confirmée, un décalage de
+  couple sur `pair_mismatch_hold_cycles` MET EN VEILLE le réglage automatique
+  (détection du recul de surchauffe du firmware), et l'alignement ventilateur
+  réessaie après un échec de transport.
 - **Alertes webhook** : Telegram, Discord, Slack, ntfy, Gotify... tout service
   acceptant un POST HTTP. Niveaux ℹ️ INFO / ⚠️ WARN / ❌ ERROR / 🚨 CRITICAL,
   un emoji par niveau, préfixe par mineur, indices actionnables (hints).
@@ -126,7 +136,9 @@ vrai BM1370.
 
 ## Configuration
 
-Copiez `config.example.ini` vers `config.ini`, puis adaptez. La section
+Copiez `config.example.ini` vers `config.ini`, puis adaptez (la copie est
+gitignorée, comme tout `*.ini.local`, pour que les identifiants locaux
+n'atteignent jamais le dépôt). La section
 `[global]` définit la flotte et le webhook ; chaque `[miner.<nom>]` définit une
 carte (adresse, profil de courbe, bandes de sondes). Les sections mineurs de
 l'exemple sont symétriques : gardez-les symétriques, un test automatique
@@ -171,7 +183,7 @@ elle remplace la valeur de `[global]` pour cette carte uniquement.
 | `alert_min_level` | `warn` | Niveau minimum envoyé (`info`/`warn`/`error`/`critical`) |
 | `alert_show_code` | `true` | Affiche le code `[entre crochets]` |
 | `alert_show_hint` | `true` | Affiche l'indice actionnable (dès WARN) |
-| `alert_prefix` | auto | Préfixe par mineur : ronds de couleur 🔴🟠🟡🟢🔵🟣🟤⚫⚪ si absent |
+| `alert_prefix` | auto | Préfixe par mineur : ronds de couleur 🟠🟣🔴🟡🟢🔵🟤⚫⚪ si absent |
 | `notify_on_start` | `true` | Message à chaque démarrage du daemon (throttle 1/h) |
 | `zombie_after_s` | `600` | Durée d'injoignabilité avant l'alerte CRITICAL `miner_zombie` |
 | `firmware_check_interval_s` | `300` | v2.4.2 : lit uniquement le champ `version` ESP-Miner de chaque carte ; chaque changement envoie UNE fois « ESP-Miner mis à jour ». `0` = désactivé |
@@ -302,6 +314,30 @@ stockent pas non plus l'URL brute : ils gardent une empreinte
 non réversible (sha256) pour détecter un changement de webhook, sont
 écrits pour le propriétaire seul (`0600`), et l'unité systemd pose
 `UMask=0077` pour que tout fichier créé par le démon reste privé.
+
+## Comportement du firmware en surchauffe (ESP-Miner v2.15.4)
+
+Le firmware protège le matériel de son propre chef, indépendamment du tuner :
+
+- **ASIC 75 °C / VR 105 °C** : le firmware arrête le minage et pousse le
+  ventilateur à 100 % jusqu'au refroidissement.
+- **Point protecteur persistant** : lors de cette surchauffe, le firmware
+  écrit aussi un point ~100 MHz / ~100 mV PLUS BAS dans la NVS, et il ne
+  remonte jamais seul après un redémarrage.
+- **Détection** : le tuner voit cela comme un décalage de couple. Après
+  `pair_mismatch_hold_cycles` lectures consécutives où AxeOS rapporte un
+  autre couple que la cible, il émet `performance_pair_hold` (ERROR) et MET
+  EN VEILLE le réglage automatique jusqu'à ce que la carte roule à nouveau
+  le couple cible (ou qu'une enveloppe validée adopte le couple externe).
+  La télémétrie est relue à chaque cycle : une correction manuelle dans
+  AxeOS reprend le réglage dans le même cycle (`performance_pair_resumed`,
+  INFO).
+- **Redémarrages confirmés** : un redémarrage protecteur est une REQUÊTE ;
+  il est confirmé par la chute d'uptime (design B). Sans chute après
+  `restart_confirm_s`, le tuner émet `restart_not_confirmed` et continue
+  le réglage.
+- **Support firmware** : ESP-Miner v2.16.0rc0 supporte déjà l'authentification
+  Basic, l'IPv6 et OTA BOOT : le client HTTP du tuner reste compatible.
 
 ## Sources et crédits
 

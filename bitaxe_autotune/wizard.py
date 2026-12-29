@@ -22,6 +22,7 @@ frequency ceiling (hashrate / gh_per_mhz, rounded to the frequency step).
 
 import argparse
 import concurrent.futures
+import getpass
 import ipaddress
 import json
 import math
@@ -137,11 +138,11 @@ STRINGS = {
                            "fr": "collez une URL corrigée pour retester, ou "
                                  "Entrée pour laisser le webhook vide"},
     "min_level": {"en": "minimum severity sent to the webhook "
-                          "(info / warn / error)",
+                          "(info / warn / error / critical)",
                   "fr": "sévérité minimale envoyée au webhook "
-                        "(info / warn / error)"},
-    "choose_level": {"en": "choose one of: info, warn, error",
-                     "fr": "choisissez parmi : info, warn, error"},
+                        "(info / warn / error / critical)"},
+    "choose_level": {"en": "choose one of: info, warn, error, critical",
+                     "fr": "choisissez parmi : info, warn, error, critical"},
     "lang_prompt": {"en": "wizard language (fr / en)",
                     "fr": "langue de l'assistant (fr / en)"},
     "parser_desc": {"en": "Scan the LAN for Bitaxes and build a config file.",
@@ -455,7 +456,9 @@ def prompt_entry(ip, info):
     # from the tested curve at runtime (see MinerTuner._autonomy_safe_pair),
     # so it always follows the proven settings instead of a static value.
 
-    answers["password"] = ask(t("password"), "")
+    # v2.4.4 (review R3-5): the AxeOS password is a credential; type it
+    # with getpass so it never lands in the terminal scrollback.
+    answers["password"] = getpass.getpass(t("password") + ": ") or ""
     return answers
 
 
@@ -557,7 +560,7 @@ def prompt_global(ask_fn=None):
     if webhook:
         while True:
             raw = ask_fn(t("min_level"), "warn").strip().lower()
-            if raw in ("info", "warn", "error"):
+            if raw in ("info", "warn", "error", "critical"):
                 min_level = raw
                 break
             print("  " + t("choose_level"))

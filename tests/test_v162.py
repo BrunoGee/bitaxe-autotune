@@ -261,6 +261,11 @@ class TestProtectiveRestartRecovery(unittest.TestCase):
         tuner.freq, tuner.volt = 900.0, 1300.0
         tuner._climb_hold = True
         self.assertTrue(tuner._restart())
+        # v2.4.4 (design B): the POST is only a REQUEST; the recovery is
+        # armed when the uptime drop CONFIRMS the reboot.
+        self.assertFalse(tuner._restart_restore_pending)
+        self.assertFalse(tuner._post_restart_hold)
+        tuner._confirm_restart_recovery()
         self.assertTrue(tuner._restart_restore_pending)
         self.assertTrue(tuner._post_restart_hold)
         self.assertFalse(tuner._climb_hold)
@@ -293,6 +298,7 @@ class TestProtectiveRestartRecovery(unittest.TestCase):
         tuner = make_tuner()
         tuner.api.patch_settings.return_value = False
         self.assertTrue(tuner._restart())
+        tuner._confirm_restart_recovery()
         self.assertTrue(tuner._restore_start_after_restart())
         self.assertTrue(tuner._restart_restore_pending)
         self.assertTrue(tuner._post_restart_tuning_blocked(readings()))
@@ -304,6 +310,7 @@ class TestProtectiveRestartRecovery(unittest.TestCase):
     def test_post_restart_rechecks_reported_pair_and_reapplies_target(self):
         tuner = make_tuner()
         self.assertTrue(tuner._restart())
+        tuner._confirm_restart_recovery()
         self.assertTrue(tuner._restore_start_after_restart())
         restored_at = tuner._post_restart_restored_at
 
@@ -361,6 +368,7 @@ class TestProtectiveRestartRecovery(unittest.TestCase):
             "hang_identical_reads": 2, "hang_confirm_readings": 1,
         }})
         self.assertTrue(tuner._restart())
+        tuner._confirm_restart_recovery()
         self.assertTrue(tuner._restore_start_after_restart())
         frozen = {"hashRate": 100.0, "hashRate_1m": 100.0}
         for _ in range(5):

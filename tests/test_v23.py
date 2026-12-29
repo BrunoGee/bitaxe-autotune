@@ -5,6 +5,7 @@ import json
 import os
 import subprocess
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -78,11 +79,43 @@ class TestFanStartupConfig(unittest.TestCase):
             {"autofanspeed": 1, "temptarget": 59, "minFanSpeed": 20})
         self.assertTrue(t._fan_active)
 
-    def test_startup_failure_disables_fan_management(self):
+    def test_startup_transport_failure_schedules_retry(self):
         t = make_tuner()
         t.api.patch_fields.return_value = False
         t._fan_startup_config()
-        self.assertFalse(t._fan_active)
+        # v2.4.4 (R1-16): a transport-level PATCH failure says nothing
+        # about the fan: the boosts stay enabled and the alignment
+        # retries after fan_startup_retry_s.
+        self.assertTrue(t._fan_active)
+        self.assertIsNotNone(t._fan_startup_retry_at)
+
+    def test_startup_unreadable_verification_schedules_retry(self):
+        t = make_tuner()
+        t.api.get_info.return_value = None
+        t._fan_startup_config()
+        # v2.4.4 (R1-16): an unreadable verification is missing data, not
+        # a proof the fan fields are not writable: retry, stay enabled.
+        self.assertTrue(t._fan_active)
+        self.assertIsNotNone(t._fan_startup_retry_at)
+
+    def test_startup_retry_realigns_the_fan(self):
+        t = make_tuner()
+        # First attempt: transport failure schedules a retry.
+        t.api.patch_fields.return_value = False
+        t._fan_startup_config()
+        self.assertIsNotNone(t._fan_startup_retry_at)
+        # The retry timer expires: the alignment runs again and this time
+        # the verification confirms the requested values.
+        t._fan_startup_retry_at = time.monotonic() - 1
+        t.api.patch_fields.return_value = True
+        t.api.get_info.return_value = readings(autofanspeed=1,
+                                               temptarget=59,
+                                               minFanSpeed=20)
+        t._fan_startup_config()
+        self.assertIsNone(t._fan_startup_retry_at)
+        self.assertTrue(t._fan_active)
+        t.api.patch_fields.assert_called_with(
+            {"autofanspeed": 1, "temptarget": 59, "minFanSpeed": 20})
 
     def test_startup_unconfirmed_disables_fan_management(self):
         t = make_tuner()

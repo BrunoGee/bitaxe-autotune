@@ -184,13 +184,15 @@ class TestCurveIntegration(unittest.TestCase):
         t = make_tuner()
         t.freq, t.volt = 650, 1250
         t.curve.confirm(625, 1190)
-        t._backoff_freq("test")
+        t._backoff_freq("test", info={"frequency": 650,
+                                      "coreVoltage": 1250})
         self.assertEqual((t.freq, t.volt), (625, 1190))
 
     def test_backoff_without_curve_point_still_steps(self):
         t = make_tuner()
         t.freq, t.volt = 650, 1250
-        t._backoff_freq("test")
+        t._backoff_freq("test", info={"frequency": 650,
+                                      "coreVoltage": 1250})
         self.assertEqual((t.freq, t.volt), (625, 1230))  # -25 MHz, -20 mV
 
     @unittest.skip("legacy policy removed in 2.0.1")

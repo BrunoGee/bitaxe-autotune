@@ -42,6 +42,12 @@ CODE_LEVEL = {
     "input_voltage_margin": "WARN", "validated_range": "WARN",
     "post_restart_pair_invalid": "WARN", "post_restart_pair_mismatch": "WARN",
     "performance_pair_mismatch": "WARN",
+    "restart_not_confirmed": "WARN",
+    "hang_restart_failed": "ERROR",
+    "silent_cores_backoff_failed": "ERROR",
+    "silent_cores_restart_failed": "ERROR",
+    "performance_pair_hold": "ERROR",
+    "performance_pair_resumed": "INFO",
     "cores_recovered": "INFO", "efficiency_baseline": "INFO",
     "efficiency_accept": "INFO", "efficiency_ceiling_ok": "INFO",
     "efficiency_hold": "INFO", "efficiency_sensor_fault": "INFO",
@@ -126,6 +132,28 @@ CODES = {
         "hint": "The miner did not record the requested pair: check the "
                 "AxeOS page (applied settings) before resuming.",
     },
+    "performance_pair_hold": {
+        "title": "AxeOS reports {freq} MHz / {volt} mV instead of target "
+                 "{tfreq} / {tvolt} for {cycles} consecutive readings: "
+                 "automatic tuning HELD until the miner runs the target "
+                 "pair again (or a validated envelope adopts the external "
+                 "pair)",
+        "extract": [r"AxeOS reports (?P<freq>\d+) MHz / (?P<volt>\d+) mV "
+                    r"instead of target (?P<tfreq>\d+) / (?P<tvolt>\d+) "
+                    r"for (?P<cycles>\d+) consecutive readings"],
+        "hint": "The miner does not record the requested pair (overheating "
+                "firmware, persisted reduced point?): inspection "
+                "recommended.",
+    },
+    "performance_pair_resumed": {
+        "title": "AxeOS runs the target pair again ({freq} MHz / "
+                 "{volt} mV): automatic tuning resumed",
+        "extract": [r"AxeOS runs the target pair again \("
+                    r"(?P<freq>\d+) MHz / (?P<volt>\d+) mV\); automatic "
+                    r"tuning resumed"],
+        "hint": "The requested pair is applied again: tuning resumes "
+                "normally.",
+    },
     "performance_apply_failed": {
         "title": "could not apply {freq} MHz / {volt} mV ({action}): "
                  "automatic tuning held",
@@ -192,6 +220,21 @@ CODES = {
                     r"\((?P<idx>\d+)/(?P<max>\d+)\)"],
         "hint": "Frequency backoff applied. If persistent, inspect the "
                 "board.",
+    },
+    "silent_cores_backoff_failed": {
+        "title": "{reason}: frequency backoff PATCH failed; evidence and "
+                 "budget kept, retrying on the next reading",
+        "extract": [r"(?P<reason>.+): frequency backoff PATCH failed"],
+        "hint": "The protective backoff could not be applied: check the "
+                "AxeOS page; the watcher will retry without consuming "
+                "the budget.",
+    },
+    "silent_cores_restart_failed": {
+        "title": "{reason}: restart request failed; cooldown not armed, "
+                 "retrying when the API answers",
+        "extract": [r"(?P<reason>.+): restart request failed"],
+        "hint": "The restart POST failed: check the AxeOS page and the "
+                "network; no cooldown was armed.",
     },
     "silent_cores_restart": {
         "title": "{reason} after {max} backoffs: restarting miner",
@@ -268,6 +311,11 @@ CODES = {
                       "tuning frozen until the pair reads again",
              "extract": [r"invalid frequency/coreVoltage reading: "
                          r"(?P<value>[^;]+);"]},
+            {"title": "no usable frequency reading: protective backoff "
+                      "skipped, cannot guarantee a REAL frequency "
+                      "decrease",
+             "extract": [r"no usable frequency reading: protective backoff "
+                         r"skipped"]},
         ],
         "hint": "Temperature sensor unreadable. Check probe and wiring; do "
                 "not raise frequency while the reading is wrong.",
@@ -285,6 +333,25 @@ CODES = {
                  "another attempt",
         "hint": "The API restart request failed: check the AxeOS page and "
                 "the network; power-cycle if the miner is stuck.",
+    },
+    "restart_not_confirmed": {
+        "title": "restart requested {delay} s ago but never observed "
+                 "(uptime unchanged): tuning resumes without waiting for "
+                 "a restore",
+        "extract": [r"restart requested (?P<delay>\d+)s ago but the miner "
+                    r"never restarted \(uptime unchanged\)"],
+        "hint": "The firmware did not restart despite an accepted POST: "
+                "check the AxeOS page; the tuner does not stay blocked "
+                "either.",
+    },
+    "hang_restart_failed": {
+        "title": "miner hung at {ghs} GH/s but the restart request failed: "
+                 "the detector stays armed and will retry",
+        "extract": [r"hashrate frozen at (?P<ghs>[\d.]+) GH/s, but the "
+                    r"restart request failed"],
+        "hint": "The restart POST failed: check the AxeOS page and the "
+                "network; the hang detector will retry on the next "
+                "cycle.",
     },
     "reject_rate": {
         "title": "{rate}% of shares rejected over {count} consecutive "

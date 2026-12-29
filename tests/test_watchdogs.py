@@ -410,7 +410,9 @@ class TestProtectiveCheckOrder(unittest.TestCase):
             for core in range(5):  # cores 5..7 never report
                 tuner.watcher.add(core, asic_id=0)
         self.assertTrue(tuner.watcher.health().degraded)
-        sample = info(hash_1m=700, hash_10m=700, expected=1000)
+        # v2.4.4 (R1-5): the backoff needs the reported pair.
+        sample = info(hash_1m=700, hash_10m=700, expected=1000,
+                      frequency=600, coreVoltage=1150)
         self.assertTrue(tuner._protective_checks(sample))
         self.assertLess(tuner.freq, 600)  # the targeted backoff did run
         tuner.api.restart.assert_not_called()
@@ -421,7 +423,8 @@ class TestProtectiveCheckOrder(unittest.TestCase):
             thermal={"target_temp": 60, "hysteresis_c": 2})
         tuner.freq = 600
         tuner._last_climb = time.monotonic() - 10**6  # bypass the settle dwell
-        sample = info(hash_1m=700, hash_10m=700, expected=1000)
+        sample = info(hash_1m=700, hash_10m=700, expected=1000,
+                      frequency=600, coreVoltage=1150)
         sample["temp"] = 66
         self.assertTrue(tuner._protective_checks(sample))
         self.assertLess(tuner.freq, 600)

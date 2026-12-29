@@ -24,6 +24,15 @@ review the thresholds before climbing.
   unconfirmed (target restored, cooldown not armed, retry on the next
   reading), backoffs are computed from the frequency the miner REPORTS, and
   fan boosts are never consumed by a write that did not land.
+- **Confirmed restarts and hardened watchdogs** (v2.4.4): a restart is a
+  REQUEST confirmed by the uptime drop; without one after `restart_confirm_s`
+  the tuner alerts and continues instead of waiting forever. Protective
+  backoffs use the reported pair on both axes (and may go below the
+  configured floor), the anti-oscillation guard counts only confirmed
+  backoffs, silent-core budgets are consumed only on confirmed writes, a
+  pair mismatch over `pair_mismatch_hold_cycles` HELDS the automatic tuning
+  (firmware overheat backoff detection), and the fan alignment retries
+  after a transport failure.
 - **Webhook alerts**: Telegram, Discord, Slack, ntfy, Gotify... any service
   accepting an HTTP POST. Levels ℹ️ INFO / ⚠️ WARN / ❌ ERROR / 🚨 CRITICAL,
   one emoji per level, per-miner prefix, actionable hints.
@@ -120,7 +129,9 @@ BM1370.
 
 ## Configuration
 
-Copy `config.example.ini` to `config.ini`, then adapt it. `[global]` defines
+Copy `config.example.ini` to `config.ini`, then adapt it (the copy is
+gitignored, as is any `*.ini.local`, so local credentials never reach the
+repository). `[global]` defines
 the fleet and the webhook; each `[miner.<name>]` defines one board (address,
 curve profile, probe bands). The miner sections of the example are symmetric:
 keep them symmetric, an automated test enforces it.
@@ -163,7 +174,7 @@ the `[global]` value for that board only.
 | `alert_min_level` | `warn` | Minimum level sent (`info`/`warn`/`error`/`critical`) |
 | `alert_show_code` | `true` | Shows the `[code]` in alerts |
 | `alert_show_hint` | `true` | Shows the actionable hint (from WARN up) |
-| `alert_prefix` | auto | Per-miner prefix: colored circles 🔴🟠🟡🟢🔵🟣🟤⚫⚪ if unset |
+| `alert_prefix` | auto | Per-miner prefix: colored circles 🟠🟣🔴🟡🟢🔵🟤⚫⚪ if unset |
 | `notify_on_start` | `true` | Message at every daemon start (throttled 1/h) |
 | `zombie_after_s` | `600` | Unreachable duration before the `miner_zombie` CRITICAL alert |
 | `firmware_check_interval_s` | `300` | v2.4.2: reads only the ESP-Miner `version` field of each miner; each change sends ONE `ESP-Miner updated` notice. `0` disables |
@@ -284,6 +295,28 @@ store the raw webhook URL either: they keep a non-reversible fingerprint
 (sha256) to detect a webhook change, are written owner-only (`0600`), and
 the systemd unit sets `UMask=0077` so every daemon-created file stays
 private.
+
+## Firmware overheat behaviour (ESP-Miner v2.15.4)
+
+The firmware protects the hardware on its own, independently of the tuner:
+
+- **ASIC 75 °C / VR 105 °C**: the firmware stops hashing and runs the fan at
+  100 % until the chip cools down.
+- **Persistent protective point**: on that overheat the firmware also writes
+  a point ~100 MHz / ~100 mV LOWER into NVS, and it never comes back up on
+  its own after a reboot.
+- **Detection**: the tuner sees this as a pair mismatch. After
+  `pair_mismatch_hold_cycles` consecutive readings where AxeOS reports
+  another pair than the target, it raises `performance_pair_hold` (ERROR)
+  and HELDS the automatic tuning until the miner runs the target pair again
+  (or a validated envelope adopts the external pair). The telemetry is
+  re-read every cycle, so a manual correction in AxeOS resumes the tuning in
+  the same cycle (`performance_pair_resumed`, INFO).
+- **Confirmed restarts**: a protective restart is a REQUEST; it is confirmed
+  by the uptime drop (design B). Without a drop after `restart_confirm_s`
+  the tuner raises `restart_not_confirmed` and continues tuning.
+- **Firmware support**: ESP-Miner v2.16.0rc0 already supports Basic auth,
+  IPv6 and OTA BOOT, so the tuner's HTTP client keeps working with it.
 
 ## Sources and credits
 

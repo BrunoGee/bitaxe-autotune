@@ -48,7 +48,9 @@ class TestThermalMode(unittest.TestCase):
     def test_hot_above_band_backs_off(self):
         t = make_tuner()
         t.freq = 800
-        acted = t._check_thermal({"temp": 63})  # 63 >= 60+2
+        # v2.4.4 (R1-5): the backoff base is the reported pair.
+        acted = t._check_thermal({"temp": 63,  # 63 >= 60+2
+                                  "frequency": 800, "coreVoltage": 1150})
         self.assertTrue(acted)
         self.assertEqual(t.freq, 775)
 
@@ -86,7 +88,8 @@ class TestThermalMode(unittest.TestCase):
         t.freq = 800
         # 70 °C >= limits.max_temp (66): hard safety backoff wins
         acted = t._check_safety({"temp": 70, "vrTemp": 50, "power": 10,
-                                 "voltage": 5000})
+                                 "voltage": 5000,
+                                 "frequency": 800, "coreVoltage": 1150})
         self.assertTrue(acted)
         self.assertEqual(t.freq, 775)
 

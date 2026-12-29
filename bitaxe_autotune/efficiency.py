@@ -295,8 +295,20 @@ class EfficiencyController:
         events = self._ceiling_events(pair, value)
         return Decision(message=message, events=events)
 
-    def on_apply_failed(self) -> None:
-        """Skip a failed candidate, or hold if the best restore failed."""
+    def on_apply_failed(self, confirmed: bool = True) -> None:
+        """Skip a failed candidate, or hold if the best restore failed.
+
+        v2.4.4 (review R1-11): ``confirmed`` separates a MEASURED rejection
+        from a transport-level failure. ``confirmed=True`` (the default)
+        means the pair was really applied on the miner and the failure is a
+        measured verdict: the candidate is marked visited and never
+        retried. ``confirmed=False`` means the PATCH never landed (network
+        error, unresponsive miner): the candidate stays eligible and will
+        be probed again once the miner answers, instead of silently
+        shrinking the search space on evidence that was never measured.
+        The restore hold is armed in both cases: the controller must not
+        keep tuning on top of an unknown pair.
+        """
         self.last_decision = "apply_failed"
         self.samples = []
         self.window_started = None
@@ -305,7 +317,8 @@ class EfficiencyController:
             self.hold_reason = "restore_apply_failed"
             self.evaluation_pair = None
             return
-        if self.state == "candidate" and self.evaluation_pair is not None:
+        if (self.state == "candidate" and self.evaluation_pair is not None
+                and confirmed):
             self.visited.add(self.evaluation_pair)
         self.evaluation_pair = None
         if self.best_pair is None:

@@ -64,7 +64,9 @@ class TestBackoffAndRefine(unittest.TestCase):
         t.freq, t.volt = 850.0, 1270.0
         t.curve = mock.Mock()
         t.curve.volt_for.return_value = 1280  # higher than current: must be ignored
-        t._backoff_freq("VR 86°C")
+        # v2.4.4 (R1-5): the backoff base is the reported pair.
+        t._backoff_freq("VR 86°C", info={"frequency": 850,
+                                         "coreVoltage": 1270})
         self.assertEqual(t.freq, 825.0)
         self.assertLessEqual(t.volt, 1270.0)
 
