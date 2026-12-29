@@ -3,14 +3,14 @@
 #
 # v2.4: when the real config is not readable (e.g. mode 0600 owned by
 # another user), fall back to the secret-free copy the daemon writes at
-# startup (status/config.public.json, mode 0644), so no sudo is needed.
+# startup (status/config.public.ini, mode 0644), so no sudo is needed.
 set -euo pipefail
 
 cd "$(dirname "$0")"
-CONFIG="${1:-config.json}"
+CONFIG="${1:-config.ini}"
 
 if [[ ! -r "$CONFIG" ]]; then
-    FALLBACK="status/config.public.json"
+    FALLBACK="status/config.public.ini"
     if [[ -r "$FALLBACK" ]]; then
         echo "note: $CONFIG non lisible, utilisation de la copie sans secrets $FALLBACK" >&2
         CONFIG="$FALLBACK"

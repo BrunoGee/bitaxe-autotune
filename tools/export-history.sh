@@ -7,11 +7,11 @@
 #
 # Usage:
 #   tools/export-history.sh <local-dir> <dest-name> [remote:base-path] [--check] [--force]
-#   tools/export-history.sh <local-dir> <dest-name> -c <config.ini|json> [--check] [--force]
+#   tools/export-history.sh <local-dir> <dest-name> -c <config.ini> [--check] [--force]
 #
 # The remote and base path come, in order of priority, from:
 #   1. the 3rd argument (remote:base-path),
-#   2. the config file (-c, default: config.ini then config.json in the
+#   2. the config file (-c, default: config.ini in the
 #      install dir): global keys export_remote / export_base_path.
 # If neither is set, the script REFUSES to run rather than guessing a
 # destination. Any rclone-supported provider works (Google Drive, Dropbox,
@@ -91,35 +91,19 @@ if [[ -n "$REMOTE_ARG" ]]; then
     BASE="${REMOTE_ARG#*:}"
     [[ "$BASE" != "$REMOTE_ARG" ]] || BASE=""   # no ':' in the arg
 else
-    # from the config file (INI or JSON), keys export_remote / export_base_path
+    # from the config file (INI), keys export_remote / export_base_path
     if [[ -z "$CONFIG" ]]; then
-        for c in config.ini config.conf config.cfg config.json; do
+        for c in config.ini config.conf config.cfg; do
             [[ -r "$c" ]] && CONFIG="$c" && break
         done
     fi
     if [[ -n "$CONFIG" && -r "$CONFIG" ]]; then
-        case "$CONFIG" in
-            *.json)
-                vals="$(python3 - "$CONFIG" << 'PYEOF'
-import json, sys
-try:
-    with open(sys.argv[1]) as fh:
-        cfg = json.load(fh)
-    g = cfg.get("global", cfg)
-    print(g.get("export_remote") or "")
-    print(g.get("export_base_path") or "")
-except Exception:
-    print("")
-    print("")
-PYEOF
-)" ;;
-            *)
-                vals="$(awk -F= '
-                    /^\[/ { ing = ($0 ~ /^\[global\]/) ? 1 : 0 }
-                    ing && /^[ \t]*export_remote[ \t]*=/ { gsub(/^[ \t]+|[ \t]+$/, "", $2); sub(/[ \t#;].*$/, "", $2); print $2 }
-                    ing && /^[ \t]*export_base_path[ \t]*=/ { gsub(/^[ \t]+|[ \t]+$/, "", $2); sub(/[ \t#;].*$/, "", $2); print $2 }
-                ' "$CONFIG")" ;;
-        esac
+        # v2.4.4 (purge du JSON) : la config est INI, extraction awk directe.
+        vals="$(awk -F= '
+            /^\[/ { ing = ($0 ~ /^\[global\]/) ? 1 : 0 }
+            ing && /^[ \t]*export_remote[ \t]*=/ { gsub(/^[ \t]+|[ \t]+$/, "", $2); sub(/[ \t#;].*$/, "", $2); print $2 }
+            ing && /^[ \t]*export_base_path[ \t]*=/ { gsub(/^[ \t]+|[ \t]+$/, "", $2); sub(/[ \t#;].*$/, "", $2); print $2 }
+        ' "$CONFIG")"
         REMOTE="$(printf '%s\n' "$vals" | sed -n 1p)"
         BASE="$(printf '%s\n' "$vals" | sed -n 2p)"
         REMOTE="${REMOTE#\"}"; REMOTE="${REMOTE%\"}"

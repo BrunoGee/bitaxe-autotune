@@ -9,6 +9,7 @@ import unittest
 from contextlib import redirect_stdout
 from unittest import mock
 
+from bitaxe_autotune.iniconfig import dump_ini_config
 from bitaxe_autotune.autonomy import AutonomyController
 from bitaxe_autotune.config import load_config
 from bitaxe_autotune.main import main
@@ -50,8 +51,8 @@ def load_raw(miner_overrides=None, global_overrides=None):
     miner.update(copy.deepcopy(miner_overrides or {}))
     raw = {"miners": [miner]}
     raw.update(global_overrides or {})
-    with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as fh:
-        json.dump(raw, fh)
+    with tempfile.NamedTemporaryFile("w", suffix=".ini", delete=False) as fh:
+        dump_ini_config(raw, fh)
         path = fh.name
     try:
         return load_config(path)
@@ -339,9 +340,8 @@ class TestSimpleStatus(unittest.TestCase):
         os.makedirs(status_dir)
         raw = {"status_dir": status_dir, "history_enabled": False,
                "miners": [BASE_MINER]}
-        config_path = os.path.join(root, "config.json")
-        with open(config_path, "w", encoding="utf-8") as fh:
-            json.dump(raw, fh)
+        config_path = os.path.join(root, "config.ini")
+        dump_ini_config(raw, config_path)
         payload = {"miner": "t1", "state": "stopped", "target": {},
                    "measured": {}, "performance": {},
                    "autonomy": {"state": "disabled", "enabled": False}}

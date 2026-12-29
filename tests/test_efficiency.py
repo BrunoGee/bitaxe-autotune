@@ -9,8 +9,9 @@ import time
 import unittest
 from unittest import mock
 
+from bitaxe_autotune.iniconfig import dump_ini_config
 from bitaxe_autotune.alerts import Alerter
-from bitaxe_autotune.config import load_config
+from bitaxe_autotune.config import build_config, load_config
 from bitaxe_autotune.efficiency import Decision, EfficiencyController, j_per_th
 from bitaxe_autotune.tuner import MinerTuner
 from bitaxe_autotune.wizard import ask_float, build_entry
@@ -293,13 +294,28 @@ def load_raw(miner_overrides=None, global_overrides=None):
     miner.update(miner_overrides or {})
     raw = {"miners": [miner]}
     raw.update(global_overrides or {})
-    with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as fh:
-        json.dump(raw, fh)
+    if any("validated" in m for m in raw["miners"]):
+        # « validated » n'est pas encore exprimable en INI (sous-section
+        # [miner.X.validated] prévue en v2.6.0) : ces tests valident le
+        # daemon via build_config, sans round-trip fichier.
+        return build_config(raw)
+    with tempfile.NamedTemporaryFile("w", suffix=".ini", delete=False) as fh:
+        dump_ini_config(raw, fh)
         path = fh.name
     try:
         return load_config(path)
     finally:
         os.unlink(path)
+
+
+def build_raw(miner_overrides=None, global_overrides=None):
+    """Validation directe par build_config (valeurs non INI-représentables :
+    booléens, chaînes, NaN, décimaux sur clés entières...)."""
+    miner = copy.deepcopy(BASE_MINER)
+    miner.update(copy.deepcopy(miner_overrides or {}))
+    raw = {"miners": [miner]}
+    raw.update(global_overrides or {})
+    return build_config(raw)
 
 
 def make_tuner(miner_overrides=None, no_apply=False, global_overrides=None):
@@ -352,15 +368,15 @@ class TestEfficiencyConfig(unittest.TestCase):
         for key, value in cases:
             with self.subTest(key=key, value=value):
                 with self.assertRaises(ValueError):
-                    load_raw({"efficiency": {key: value}})
+                    build_raw({"efficiency": {key: value}})
 
     def test_efficiency_section_must_be_an_object(self):
         with self.assertRaisesRegex(ValueError, "efficiency must be an object"):
-            load_raw({"efficiency": []})
+            build_raw({"efficiency": []})
 
     def test_window_must_fit_sample_count(self):
         with self.assertRaisesRegex(ValueError, "window_s is too short"):
-            load_raw({"efficiency": {"window_s": 0.5, "min_samples": 2}})
+            build_raw({"efficiency": {"window_s": 0.5, "min_samples": 2}})
 
     def test_validated_bounds_are_used_by_controller(self):
         tuner = make_tuner({

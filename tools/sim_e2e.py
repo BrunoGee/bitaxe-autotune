@@ -25,7 +25,8 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from bitaxe_autotune.alerts import Alerter
-from bitaxe_autotune.config import load_config
+from bitaxe_autotune.config import build_config, load_config
+from bitaxe_autotune.iniconfig import dump_ini_config
 from bitaxe_autotune.tuner import MinerTuner
 
 STATE = {"temp": 70.0, "hashRate": 1200.0, "patches": [], "restarts": 0,
@@ -197,8 +198,8 @@ def main():
         }],
     }
     # the API client builds http://<ip>, so ip may carry the port
-    with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as fh:
-        json.dump(cfg_raw, fh)
+    with tempfile.NamedTemporaryFile("w", suffix=".ini", delete=False) as fh:
+        dump_ini_config(cfg_raw, fh)
         path = fh.name
     cfg = load_config(path)
     os.unlink(path)
@@ -386,8 +387,8 @@ def main():
             "on_exit": True, "on_unreachable": False,
             "unreachable_after_s": 300,
         }
-        with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as fh:
-            json.dump(safe_raw, fh)
+        with tempfile.NamedTemporaryFile("w", suffix=".ini", delete=False) as fh:
+            dump_ini_config(safe_raw, fh)
             safe_path = fh.name
         try:
             safe_cfg = load_config(safe_path)
@@ -431,13 +432,10 @@ def main():
             "on_exit": False, "on_unreachable": False,
             "unreachable_after_s": 300,
         }
-        with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as fh:
-            json.dump(validated_raw, fh)
-            validated_path = fh.name
-        try:
-            validated_cfg = load_config(validated_path)
-        finally:
-            os.unlink(validated_path)
+        # « validated » n'est pas encore exprimable en INI (sous-section
+        # [miner.X.validated] prévue en v2.6.0) : la simulation valide le
+        # daemon via build_config directement, sans round-trip fichier.
+        validated_cfg = build_config(validated_raw)
         STATE.update({"temp": 50.0, "hashRate": 2000.0, "vary": True,
                       "frequency": 900, "coreVoltage": 1210,
                       "voltage": 5020, "track_patches": True})
@@ -470,8 +468,8 @@ def main():
         rail_raw["miners"][0]["limits"]["max_frequency"] = 600
         rail_raw["miners"][0]["limits"]["input_margin_v"] = 0.1
         rail_raw["miners"][0]["tuning"]["climb_interval_s"] = 60
-        with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as fh:
-            json.dump(rail_raw, fh)
+        with tempfile.NamedTemporaryFile("w", suffix=".ini", delete=False) as fh:
+            dump_ini_config(rail_raw, fh)
             rail_path = fh.name
         try:
             rail_cfg = load_config(rail_path)
@@ -518,8 +516,8 @@ def main():
             "climb_interval_s": 60, "hang_identical_reads": 1000,
             "hang_restart_enabled": False,
         })
-        with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as fh:
-            json.dump(eff_raw, fh)
+        with tempfile.NamedTemporaryFile("w", suffix=".ini", delete=False) as fh:
+            dump_ini_config(eff_raw, fh)
             eff_path = fh.name
         try:
             eff_cfg = load_config(eff_path)
@@ -595,8 +593,8 @@ def main():
                     "window_s": 0.3, "min_samples": 3, "max_evaluations": 2,
                 })
             with tempfile.NamedTemporaryFile(
-                    "w", suffix=".json", delete=False) as fh:
-                json.dump(raw, fh)
+                    "w", suffix=".ini", delete=False) as fh:
+                dump_ini_config(raw, fh)
                 watchdog_path = fh.name
             try:
                 watchdog_cfg = load_config(watchdog_path)
@@ -725,8 +723,8 @@ def main():
                 "hang_restart_enabled": False, "hang_confirm_readings": 1,
             })
             with tempfile.NamedTemporaryFile(
-                    "w", suffix=".json", delete=False) as fh:
-                json.dump(raw, fh)
+                    "w", suffix=".ini", delete=False) as fh:
+                dump_ini_config(raw, fh)
                 path = fh.name
             try:
                 config = load_config(path)
@@ -943,9 +941,9 @@ def main():
         m21["tuning"].update({"sample_interval_s": 0.1,
                               "hang_identical_reads": 100000,
                               "hang_restart_enabled": False})
-        with tempfile.NamedTemporaryFile("w", suffix=".json",
+        with tempfile.NamedTemporaryFile("w", suffix=".ini",
                                          delete=False) as fh:
-            json.dump(raw21, fh)
+            dump_ini_config(raw21, fh)
             path21 = fh.name
         fan_cfg = load_config(path21)
         os.unlink(path21)

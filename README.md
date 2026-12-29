@@ -61,11 +61,10 @@ sudo chown -R bitaxe:bitaxe /opt/bitaxe-autotune
 
 # 4. configuration: scan the LAN and generate a config, or copy the example
 cd /opt/bitaxe-autotune
-sudo -u bitaxe HOME=/opt/bitaxe-autotune venv/bin/python -m bitaxe_autotune.wizard --lang en --out config.json
-#    full v2.0 feature set: use the INI instead
+sudo -u bitaxe HOME=/opt/bitaxe-autotune venv/bin/python -m bitaxe_autotune.wizard --lang en --out config.ini
+#    or start from the documented example:
 #    sudo cp config.example.ini config.ini    # then edit it (Old/New examples inside)
-#    the unit below points at config.json: either keep a JSON config (still loads)
-#    or change its -c path to /opt/bitaxe-autotune/config.ini
+#    the service unit below points at /opt/bitaxe-autotune/config.ini
 
 # 5. install + start the systemd service
 sudo cp systemd/bitaxe-autotune.service /etc/systemd/system/
@@ -87,7 +86,7 @@ its working directory, hence the `chown` in step 3. Those runtime files
 are gitignored: never commit them. Settings are applied with
 `PATCH /api/system` on ESP-Miner v2.15.x; re-test after any firmware update.
 The config file can hold pool or wallet credentials: keep it out of git
-(`config.json` is gitignored) and never paste it with its secrets.
+(`config.ini` is gitignored) and never paste it with its secrets.
 
 ### The three usage modes
 
@@ -139,13 +138,11 @@ keep them symmetric, an automated test enforces it.
 
 Alternative: the wizard `python -m bitaxe_autotune.wizard` scans the
 network, detects your Bitaxes, asks the language (fr/en, English by
-default; `--lang fr` preselects French) and writes `config.json` (the
-daemon also accepts JSON).
+default; `--lang fr` preselects French) and writes `config.ini`.
 
-Which format? **The INI (`config.example.ini` → `config.ini`) is the
-reference format**: it carries the full v2.x feature set and is the one
-this README documents. The JSON config still loads for backward
-compatibility with older setups, but new keys are INI-only. Note: the
+**The INI (`config.example.ini` → `config.ini`) is the only config
+format** (v2.4.4 removed the legacy JSON config entirely: the daemon,
+the wizard and the tools all read and write INI). Note: the
 wizard language above only sets its own prompts; the daemon's alert
 messages follow `alert_language` (default `fr`).
 
@@ -288,7 +285,7 @@ i.e. base64-encoded, not encrypted. bitaxe-autotune therefore assumes a
 miner password over reusing a sensitive one. The webhook URL (which embeds
 its own secret) is sent over HTTPS by Telegram/Discord/ntfy, but never
 leaves the Pi otherwise; the daemon also writes a secret-free config copy
-(`status/config.public.json`) so read-only tools need no secrets. Log
+(`status/config.public.ini`) so read-only tools need no secrets. Log
 lines always mask the webhook URL (token and chat id replaced with `***`),
 so the system journal never carries the secret. State files on disk never
 store the raw webhook URL either: they keep a non-reversible fingerprint

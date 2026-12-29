@@ -8,6 +8,7 @@ import os
 import tempfile
 import unittest
 
+from bitaxe_autotune.iniconfig import dump_ini_config
 from bitaxe_autotune.config import load_config
 from bitaxe_autotune.tuner import MinerTuner
 
@@ -167,26 +168,29 @@ class TestStaircaseEndToEnd(unittest.TestCase):
 
 
 class TestWizardPermissions(unittest.TestCase):
-    """The wizard writes config.json owner-only (0600)."""
+    """The wizard writes config.ini owner-only (0600)."""
+
+    MINIMAL = {"miners": [{"name": "t1", "ip": "10.0.0.1"}]}
 
     def test_write_config_creates_0600(self):
         from bitaxe_autotune.wizard import _write_config
         with tempfile.TemporaryDirectory() as tmp:
-            path = os.path.join(tmp, "config.json")
-            _write_config(path, {"miners": []})
+            path = os.path.join(tmp, "config.ini")
+            _write_config(path, self.MINIMAL)
             self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
-            with open(path, encoding="utf-8") as fh:
-                data = json.load(fh)
-            self.assertEqual(data, {"miners": []})
+            # v2.4.4 (purge du JSON) : sortie INI relisible par le daemon
+            from bitaxe_autotune.iniconfig import load_ini_config
+            cfg = load_ini_config(path)
+            self.assertEqual(cfg["miners"][0]["ip"], "10.0.0.1")
 
     def test_write_config_tightens_existing_wide_file(self):
         from bitaxe_autotune.wizard import _write_config
         with tempfile.TemporaryDirectory() as tmp:
-            path = os.path.join(tmp, "config.json")
+            path = os.path.join(tmp, "config.ini")
             with open(path, "w", encoding="utf-8") as fh:
-                fh.write("{}")
+                fh.write("[global]\n")
             os.chmod(path, 0o664)
-            _write_config(path, {"miners": []})
+            _write_config(path, self.MINIMAL)
             self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
 
 
@@ -209,9 +213,9 @@ class TestConfigKey(unittest.TestCase):
                 "regulation": {"climb_volt_step": 0},
             }],
         }
-        with tempfile.NamedTemporaryFile("w", suffix=".json",
+        with tempfile.NamedTemporaryFile("w", suffix=".ini",
                                          delete=False) as fh:
-            json.dump(cfg_raw, fh)
+            dump_ini_config(cfg_raw, fh)
             path = fh.name
         try:
             with self.assertRaises(ValueError):

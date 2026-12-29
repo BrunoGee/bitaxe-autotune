@@ -15,7 +15,8 @@ Scans the network, lets you pick which Bitaxes to monitor, asks the few
 settings that matter per miner (mode, target temperature, optional target
 hashrate, power cap, optional J/TH ceiling), then asks the global alert
 webhook (v2.3: Discord/Telegram URL + minimum severity) and writes
-config.json with 0600 permissions, followed by its offline --dry-run
+config.ini with 0600 permissions (INI is the daemon's only config
+format since the v2.4.4 JSON purge), followed by its offline --dry-run
 validation. A target hashrate is translated into a
 frequency ceiling (hashrate / gh_per_mhz, rounded to the frequency step).
 """
@@ -38,6 +39,7 @@ from .config import (DEFAULT_AUTONOMY, DEFAULT_COREWATCH, DEFAULT_EFFICIENCY,
                      DEFAULT_PERFORMANCE, DEFAULT_SAFE, DEFAULT_THERMAL,
                      DEFAULT_TUNING, _deep_merge)
 from .corewatcher import cores_for_model
+from .iniconfig import dump_ini_config
 
 PROBE_PATH = "/api/system/info"
 PROBE_TIMEOUT = 0.8
@@ -161,8 +163,8 @@ STRINGS = {
     "help_scan_only": {"en": "only list detected miners, write nothing",
                        "fr": "liste seulement les mineurs détectés, n'écrit "
                              "rien"},
-    "help_out": {"en": "output config file (default config.json)",
-                 "fr": "fichier de config de sortie (défaut config.json)"},
+    "help_out": {"en": "output config file (default config.ini)",
+                 "fr": "fichier de config de sortie (défaut config.ini)"},
     "help_yes": {"en": "non-interactive: include all miners, accept all "
                          "defaults",
                  "fr": "non interactif : inclut tous les mineurs, accepte "
@@ -588,8 +590,8 @@ def _write_config(path, config):
     """
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as fh:
-        json.dump(config, fh, indent=2, ensure_ascii=False)
-        fh.write("\n")
+        # v2.4.4 (purge du JSON) : l'INI est le seul format de config.
+        dump_ini_config(config, fh)
     try:
         os.chmod(path, 0o600)
     except OSError:
@@ -619,7 +621,7 @@ def main(argv=None):
                         help=t("help_probe_timeout", d=PROBE_TIMEOUT))
     parser.add_argument("--scan-only", action="store_true",
                         help=t("help_scan_only"))
-    parser.add_argument("--out", default="config.json",
+    parser.add_argument("--out", default="config.ini",
                         help=t("help_out"))
     parser.add_argument("--yes", action="store_true",
                         help=t("help_yes"))

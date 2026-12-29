@@ -6,6 +6,7 @@ import tempfile
 import unittest
 from unittest import mock
 
+from bitaxe_autotune.iniconfig import dump_ini_config
 from bitaxe_autotune.config import load_config
 from bitaxe_autotune.tuner import MinerTuner
 
@@ -26,8 +27,8 @@ def make_tuner(miner_overrides=None):
         }],
     }
     cfg_raw["miners"][0].update(miner_overrides or {})
-    with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as fh:
-        json.dump(cfg_raw, fh)
+    with tempfile.NamedTemporaryFile("w", suffix=".ini", delete=False) as fh:
+        dump_ini_config(cfg_raw, fh)
         path = fh.name
     try:
         cfg = load_config(path)

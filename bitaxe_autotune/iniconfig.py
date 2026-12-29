@@ -105,6 +105,25 @@ _MINER_SUBSECTIONS = {
     "safe": ("safe", DEFAULT_SAFE),
 }
 
+# v2.4.4 (purge du JSON) : ces clés « secondes / fenêtre » acceptent des
+# DÉCIMAUX dans build_config depuis la v1.6.4 (test « exact decimal window
+# boundary » ; la simulation E2E s'appuie dessus). Le type INI déduit des
+# défauts entiers les refuserait : la purge ne doit pas retirer une
+# capacité réelle du daemon, l'INI sait donc les écrire et les relire.
+_KIND_OVERRIDES = {
+    ("tuning", "sample_interval_s"): "f",
+    ("tuning", "settle_s"): "f",
+    ("tuning", "climb_interval_s"): "f",
+    ("performance", "window_s"): "f",
+    ("efficiency", "window_s"): "f",
+}
+
+
+def _ini_kind(subsection, key, default):
+    """Type INI d'une clé de sous-section, override inclus."""
+    return _KIND_OVERRIDES.get((subsection, key),
+                               _type_of_default(default))
+
 # Clés directes de [miner.<nom>] : clé INI -> (clé JSON, type).
 _MINER_KEYS = {
     "ip": ("ip", "s"),
@@ -294,7 +313,7 @@ def load_ini_config(path):
                     f"section [{section}] : sous-section inconnue "
                     f"« {sub} » (valides : {valid})")
             json_key, defaults = _MINER_SUBSECTIONS[sub]
-            keymap = {k: (k, _type_of_default(v))
+            keymap = {k: (k, _ini_kind(sub, k, v))
                       for k, v in defaults.items()}
             values = _read_section(parser, section, keymap)
             miners_by_name[name][json_key] = values
@@ -305,3 +324,257 @@ def load_ini_config(path):
             "([miner.<nom>] avec une clé ip)")
 
     return build_config(raw)
+
+
+# ---------------------------------------------------------------------------
+# Écriture (v2.4.4, purge du JSON) : sérialiseur inverse de load_ini_config.
+# ---------------------------------------------------------------------------
+
+# Clé INI canonique pour chaque destination (première occurrence : les
+# alias comme start_core_voltage ne sont jamais écrits, seul
+# start_coreVoltage l'est, pour éviter l'erreur « même valeur deux fois »).
+_MINER_DEST_TO_INI = {}
+for _ini_key, (_dst, _kind) in _MINER_KEYS.items():
+    _MINER_DEST_TO_INI.setdefault(_dst, (_ini_key, _kind))
+
+# Parents des destinations imbriquées de [global] : alert, api, hard_envelope.
+_GLOBAL_PARENTS = {}
+for _ini_key, (_dst, _kind) in _GLOBAL_KEYS.items():
+    if isinstance(_dst, tuple):
+        _GLOBAL_PARENTS.setdefault(_dst[0], {})[_dst[1]] = (_ini_key, _kind)
+
+
+def _format_ini_value(value, kind, section, key):
+    """Convertit une valeur Python en texte INI selon le type attendu.
+
+    Miroir de ``_convert`` : toute valeur non représentable est refusée
+    avec une erreur française plutôt que silencieusement dénaturée.
+    """
+    if isinstance(value, bool):
+        if kind != "b":
+            raise ValueError(
+                f"section [{section}] : la clé « {key} » n'attend pas un "
+                f"booléen, reçu {value!r}")
+        return "true" if value else "false"
+    if kind == "b":
+        raise ValueError(
+            f"section [{section}] : la clé « {key} » attend true ou false, "
+            f"reçu {value!r}")
+    if isinstance(value, int):
+        return str(value)
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise ValueError(
+                f"section [{section}] : la clé « {key} » attend un nombre "
+                f"fini, reçu {value!r}")
+        if kind == "i":
+            if value != int(value):
+                raise ValueError(
+                    f"section [{section}] : la clé « {key} » attend un "
+                    f"nombre entier, reçu {value!r}")
+            return str(int(value))
+        return repr(value)
+    if kind in ("i", "f"):
+        raise ValueError(
+            f"section [{section}] : la clé « {key} » attend un nombre "
+            f"({kind}), reçu {value!r}")
+    # Chaîne (kinds "s" et "n")
+    text = value if isinstance(value, str) else str(value)
+    if "\n" in text or "\r" in text:
+        raise ValueError(
+            f"section [{section}] : la clé « {key} » ne peut pas contenir "
+            f"de saut de ligne")
+    if " #" in text or " ;" in text:
+        raise ValueError(
+            f"section [{section}] : la clé « {key} » contient « # » ou "
+            f"« ; » précédé d'un espace ; la relecture INI tronquerait la "
+            f"valeur. Retirez l'espace ou le caractère.")
+    return text
+
+
+def _dump_global(raw, lines):
+    """Écrit la section [global] à partir des réglages de ``raw``."""
+    known = set()
+    for ini_key, (dst, kind) in _GLOBAL_KEYS.items():
+        known.add(dst)
+    known.update(_GLOBAL_PARENTS)
+    for key in raw:
+        if key in ("miners",):
+            continue
+        if key not in known:
+            raise ValueError(
+                f"réglage global inconnu « {key} » : aucune clé INI ne "
+                f"correspond dans [global]")
+        if key in _GLOBAL_PARENTS and isinstance(raw[key], dict):
+            for leaf in raw[key]:
+                if leaf not in _GLOBAL_PARENTS[key]:
+                    raise ValueError(
+                        f"réglage inconnu « {key}.{leaf} » : aucune clé "
+                        f"INI ne correspond dans [global]")
+    section_lines = []
+    for ini_key, (dst, kind) in _GLOBAL_KEYS.items():
+        if isinstance(dst, tuple):
+            parent, leaf = dst
+            container = raw.get(parent)
+            if container is None:
+                continue
+            if not isinstance(container, dict):
+                raise ValueError(
+                    f"le réglage global « {parent} » doit être une section "
+                    f"(dictionnaire), reçu {container!r}")
+            if leaf not in container:
+                continue
+            value = container[leaf]
+        else:
+            if dst not in raw:
+                continue
+            value = raw[dst]
+        if value is None:
+            continue  # clé facultative : absente = null à la relecture
+        section_lines.append(
+            f"{ini_key} = {_format_ini_value(value, kind, 'global', ini_key)}")
+    if section_lines:
+        lines.append("[global]")
+        lines.extend(section_lines)
+        lines.append("")
+
+
+def _dump_miner(miner, index, lines):
+    """Écrit les sections [miner.<nom>] et ses sous-sections."""
+    if not isinstance(miner, dict):
+        raise ValueError(f"le mineur n°{index} doit être un dictionnaire")
+    ip = miner.get("ip")
+    if not ip or not isinstance(ip, str):
+        raise ValueError(
+            f"le mineur n°{index} : la clé « ip » est obligatoire "
+            f"(adresse du Bitaxe, ex. 192.168.1.20)")
+    # même défaut que config.build_config : bitaxe-<ip>
+    name = miner.get("name") or f"bitaxe-{ip}"
+    if not isinstance(name, str):
+        raise ValueError(
+            f"le mineur « {ip} » : le nom doit être une chaîne, "
+            f"reçu {name!r}")
+    if any(ch in name for ch in ".[]\n\r") or name != name.strip():
+        raise ValueError(
+            f"nom de mineur « {name} » invalide : pas de point, crochets, "
+            f"espace aux bords ni saut de ligne (le nom devient une "
+            f"section INI)")
+    known_top = set(_MINER_DEST_TO_INI)
+    known_top.add("name")
+    # parents des destinations imbriquées (start.frequency, ...)
+    known_top.update(dst[0] for dst in _MINER_DEST_TO_INI if isinstance(dst, tuple))
+    known_top.update(sub[0] for sub in _MINER_SUBSECTIONS.values())
+    for key in miner:
+        if key not in known_top:
+            raise ValueError(
+                f"mineur « {name} » : clé inconnue « {key} », aucune "
+                f"section INI ne correspond")
+
+    miner_lines = [f"ip = {ip}"]
+    for dst, (ini_key, kind) in _MINER_DEST_TO_INI.items():
+        if dst == "ip":
+            continue
+        if isinstance(dst, tuple):
+            parent, leaf = dst
+            container = miner.get(parent)
+            if not isinstance(container, dict) or leaf not in container:
+                continue
+            value = container[leaf]
+        else:
+            if dst not in miner:
+                continue
+            value = miner[dst]
+        if value is None:
+            continue
+        miner_lines.append(
+            f"{ini_key} = "
+            f"{_format_ini_value(value, kind, f'miner.{name}', ini_key)}")
+    lines.append(f"[miner.{name}]")
+    lines.extend(miner_lines)
+    lines.append("")
+
+    for sub, (json_key, defaults) in _MINER_SUBSECTIONS.items():
+        if json_key not in miner:
+            continue
+        values = miner[json_key]
+        if values is None:
+            continue
+        if not isinstance(values, dict):
+            raise ValueError(
+                f"mineur « {name} » : la sous-section « {json_key} » doit "
+                f"être un dictionnaire, reçu {values!r}")
+        for key in values:
+            if key not in defaults:
+                raise ValueError(
+                    f"section [miner.{name}.{sub}] : clé inconnue "
+                    f"« {key} » (absente des réglages connus)")
+        sub_lines = []
+        for key, default in defaults.items():
+            if key not in values:
+                continue
+            value = values[key]
+            if value is None:
+                if default is None:
+                    continue  # facultatif : absent = null à la relecture
+                raise ValueError(
+                    f"section [miner.{name}.{sub}] : la clé « {key} » ne "
+                    f"peut pas être null (valeur par défaut "
+                    f"{default!r})")
+            sub_lines.append(
+                f"{key} = {_format_ini_value(value, _ini_kind(sub, key, default), f'miner.{name}.{sub}', key)}")
+        if sub_lines:
+            lines.append(f"[miner.{name}.{sub}]")
+            lines.extend(sub_lines)
+            lines.append("")
+
+
+def dump_ini_config(raw, dest):
+    """Sérialise une configuration au format INI (inverse de load_ini_config).
+
+    ``raw`` suit la forme dict acceptée par ``config.build_config`` :
+    réglages généraux au premier niveau (ou imbriqués dans alert / api /
+    hard_envelope) et liste ``miners``. La forme CONSTRUITE par
+    ``build_config`` (``{"global": {...}, "miners": [...]}``, celle de la
+    copie publique) est aussi acceptée. ``dest`` est un chemin de fichier
+    ou un objet fichier ouvert en écriture. Renvoie le texte INI écrit.
+
+    Toute clé inconnue ou valeur non représentable lève une ValueError en
+    français : le sérialiseur ne perd jamais un réglage en silence.
+    """
+    if not isinstance(raw, dict):
+        raise ValueError("la configuration doit être un dictionnaire")
+    built = (isinstance(raw.get("global"), dict)
+             and isinstance(raw.get("miners"), list))
+    if built:
+        global_src = raw["global"]
+        miners_src = list(raw["miners"])
+    else:
+        global_src = raw
+        miners_src = raw.get("miners")
+    lines = []
+    _dump_global(global_src, lines)
+    if not isinstance(miners_src, list) or not miners_src:
+        raise ValueError(
+            "la configuration doit contenir une liste « miners » non vide")
+    for index, miner in enumerate(miners_src, 1):
+        if built:
+            miner = dict(miner)
+            # clé calculée par build_config à la relecture : jamais écrite
+            if isinstance(miner.get("corewatch"), dict):
+                miner["corewatch"] = {k: v for k, v in
+                                      miner["corewatch"].items()
+                                      if k != "num_cores_auto"}
+            if miner.get("validated") is not None:
+                raise ValueError(
+                    f"mineur « {miner.get('name', index)} » : l'enveloppe "
+                    f"« validated » n'est pas représentable en INI "
+                    f"(sous-section [miner.X.validated] prévue en v2.6.0)")
+            miner.pop("validated", None)
+        _dump_miner(miner, index, lines)
+    text = "\n".join(lines).rstrip("\n") + "\n"
+    if hasattr(dest, "write"):
+        dest.write(text)
+    else:
+        with open(dest, "w", encoding="utf-8") as fh:
+            fh.write(text)
+    return text

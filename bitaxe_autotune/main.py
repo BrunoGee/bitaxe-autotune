@@ -1,4 +1,4 @@
-"""Entry point: python -m bitaxe_autotune.main -c config.json"""
+"""Entry point: python -m bitaxe_autotune.main -c config.ini"""
 
 import argparse
 import json
@@ -107,10 +107,9 @@ def main(argv=None):
         prog="bitaxe-autotune",
         description="Multi-Bitaxe auto-tuning daemon with silent-core "
                     "detection (AxeOS / ESP-Miner).")
-    parser.add_argument("-c", "--config", default="config.json",
-                        help="path to the config file, INI (recommended, "
-                             "see config.example.ini) or JSON "
-                             "(default: config.json)")
+    parser.add_argument("-c", "--config", default="config.ini",
+                        help="path to the INI config file "
+                             "(default: config.ini)")
     parser.add_argument("--dry-run", action="store_true",
                         help="validate the config and exit")
     parser.add_argument("--no-apply", action="store_true",
@@ -258,7 +257,7 @@ def main(argv=None):
     logger = logging.getLogger("main")
     _log_config_warnings(cfg)
 
-    # v2.4: write the secret-free config copy (status/config.public.json,
+    # v2.4: write the secret-free config copy (status/config.public.ini,
     # mode 0644) so `status.sh` can be run without sudo; regenerated at
     # every daemon start, so it never goes stale.
     public_path = write_public_config(cfg, cfg["global"]["status_dir"])

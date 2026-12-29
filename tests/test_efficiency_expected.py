@@ -6,6 +6,7 @@ import tempfile
 import unittest
 from unittest import mock
 
+from bitaxe_autotune.iniconfig import dump_ini_config
 from bitaxe_autotune.alerts import Alerter
 from bitaxe_autotune.config import load_config
 from bitaxe_autotune.efficiency import Decision, EfficiencyController
@@ -71,8 +72,8 @@ class TestTunerPassesExpectedHashrate(unittest.TestCase):
                 "corewatch": {"enabled": False},
             }],
         }
-        with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as fh:
-            json.dump(raw, fh)
+        with tempfile.NamedTemporaryFile("w", suffix=".ini", delete=False) as fh:
+            dump_ini_config(raw, fh)
             path = fh.name
         try:
             cfg = load_config(path)

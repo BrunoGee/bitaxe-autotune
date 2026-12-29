@@ -145,13 +145,13 @@ class TestWizard(unittest.TestCase):
     def test_run_dry_run_delegates_to_daemon_main(self):
         with mock.patch("bitaxe_autotune.main.main",
                         return_value=0) as daemon_main:
-            self.assertEqual(wizard.run_dry_run("custom.json"), 0)
+            self.assertEqual(wizard.run_dry_run("custom.ini"), 0)
         daemon_main.assert_called_once_with(
-            ["-c", "custom.json", "--dry-run"])
+            ["-c", "custom.ini", "--dry-run"])
 
     def test_main_runs_dry_run_without_starting_daemon(self):
         with tempfile.TemporaryDirectory() as tmp:
-            out = os.path.join(tmp, "custom.json")
+            out = os.path.join(tmp, "custom.ini")
             stdout = io.StringIO()
             with mock.patch.object(wizard, "scan",
                                    return_value=[detected_miner()]), \
@@ -163,13 +163,14 @@ class TestWizard(unittest.TestCase):
             self.assertEqual(status, 0)
             self.assertTrue(os.path.isfile(out))
             self.assertIn("config OK: 1 miner(s)", stdout.getvalue())
-            with open(out, encoding="utf-8") as fh:
-                config = json.load(fh)
+            # v2.4.4 (purge du JSON) : le wizard écrit de l'INI
+            from bitaxe_autotune.iniconfig import load_ini_config
+            config = load_ini_config(out)
             self.assertEqual(config["miners"][0]["ip"], "127.0.0.1")
 
     def test_main_propagates_dry_run_failure(self):
         with tempfile.TemporaryDirectory() as tmp:
-            out = os.path.join(tmp, "config.json")
+            out = os.path.join(tmp, "config.ini")
             with mock.patch.object(wizard, "scan",
                                    return_value=[detected_miner()]), \
                     mock.patch.object(wizard, "run_dry_run",
@@ -184,7 +185,7 @@ class TestWizard(unittest.TestCase):
 
     def test_scan_only_skips_dry_run_and_write(self):
         with tempfile.TemporaryDirectory() as tmp:
-            out = os.path.join(tmp, "config.json")
+            out = os.path.join(tmp, "config.ini")
             with mock.patch.object(wizard, "scan",
                                    return_value=[detected_miner()]), \
                     mock.patch.object(wizard, "run_dry_run") as dry_run, \

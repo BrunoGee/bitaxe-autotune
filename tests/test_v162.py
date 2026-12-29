@@ -11,7 +11,8 @@ from collections import deque
 from contextlib import redirect_stderr, redirect_stdout
 from unittest import mock
 
-from bitaxe_autotune.config import load_config
+from bitaxe_autotune.iniconfig import dump_ini_config
+from bitaxe_autotune.config import build_config, load_config
 from bitaxe_autotune.corewatcher import CoreWatcher
 from bitaxe_autotune.main import _log_config_warnings
 from bitaxe_autotune.main import main as daemon_main
@@ -39,8 +40,13 @@ BASE_MINER = {
 def load_raw(miner_overrides=None, global_overrides=None):
     raw = {"miners": [dict(BASE_MINER, **(miner_overrides or {}))]}
     raw.update(global_overrides or {})
-    with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as fh:
-        json.dump(raw, fh)
+    if any("validated" in m for m in raw["miners"]):
+        # « validated » n'est pas encore exprimable en INI (sous-section
+        # [miner.X.validated] prévue en v2.6.0) : ces tests valident le
+        # daemon via build_config, sans round-trip fichier.
+        return build_config(raw)
+    with tempfile.NamedTemporaryFile("w", suffix=".ini", delete=False) as fh:
+        dump_ini_config(raw, fh)
         path = fh.name
     try:
         return load_config(path)
@@ -540,8 +546,8 @@ class TestGenericEnvelopeAndStatus(unittest.TestCase):
             "max_frequency": 925, "max_core_voltage": 1320,
             "max_vr_temp": 86,
         })]}
-        with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as fh:
-            json.dump(raw, fh)
+        with tempfile.NamedTemporaryFile("w", suffix=".ini", delete=False) as fh:
+            dump_ini_config(raw, fh)
             path = fh.name
         stdout, stderr = io.StringIO(), io.StringIO()
         try:

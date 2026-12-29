@@ -9,6 +9,7 @@ import time
 import unittest
 from unittest import mock
 
+from bitaxe_autotune.iniconfig import dump_ini_config
 from bitaxe_autotune.alerts import Alerter
 from bitaxe_autotune.config import DEFAULT_GLOBAL, build_config, load_config
 from bitaxe_autotune.tuner import MinerTuner
@@ -34,9 +35,9 @@ def make_tuner(miner_overrides=None, global_overrides=None):
     }
     cfg_raw["miners"][0].update(miner_overrides or {})
     cfg_raw.update(global_overrides or {})
-    with tempfile.NamedTemporaryFile("w", suffix=".json",
+    with tempfile.NamedTemporaryFile("w", suffix=".ini",
                                      delete=False) as fh:
-        json.dump(cfg_raw, fh)
+        dump_ini_config(cfg_raw, fh)
         path = fh.name
     try:
         cfg = load_config(path)

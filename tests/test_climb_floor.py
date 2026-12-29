@@ -16,6 +16,7 @@ from unittest.mock import MagicMock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+from bitaxe_autotune.iniconfig import dump_ini_config
 from bitaxe_autotune.config import load_config
 from bitaxe_autotune.tuner import MinerTuner
 
@@ -49,7 +50,7 @@ BASE_MINER = {
     "corewatch": {
         "enabled": False, "num_cores": 128, "window_s": 300,
         "min_results": 10, "min_silent_run": 16,
-        "max_backoffs": 3, "num_cores_auto": True,
+        "max_backoffs": 3,
         "backoff_freq_step": 25,
     },
 }
@@ -57,9 +58,9 @@ BASE_MINER = {
 
 def make_tuner(miner_overrides=None):
     cfg_raw = {"miners": [dict(BASE_MINER, **(miner_overrides or {}))]}
-    with tempfile.NamedTemporaryFile("w", suffix=".json",
+    with tempfile.NamedTemporaryFile("w", suffix=".ini",
                                      delete=False) as fh:
-        json.dump(cfg_raw, fh)
+        dump_ini_config(cfg_raw, fh)
         path = fh.name
     try:
         cfg = load_config(path)

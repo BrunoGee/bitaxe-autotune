@@ -7,6 +7,7 @@ import time
 import unittest
 from unittest import mock
 
+from bitaxe_autotune.iniconfig import dump_ini_config
 from bitaxe_autotune.alerts import Alerter
 from bitaxe_autotune.config import load_config
 from bitaxe_autotune.tuner import MinerTuner
@@ -27,9 +28,9 @@ CONFIG = {
 
 
 def make_tuner():
-    with tempfile.NamedTemporaryFile("w", suffix=".json",
+    with tempfile.NamedTemporaryFile("w", suffix=".ini",
                                      delete=False) as fh:
-        json.dump(CONFIG, fh)
+        dump_ini_config(CONFIG, fh)
         path = fh.name
     try:
         cfg = load_config(path)

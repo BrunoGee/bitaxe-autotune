@@ -38,11 +38,13 @@ import unittest
 import urllib.error
 from unittest import mock
 
+from bitaxe_autotune.iniconfig import dump_ini_config
 import bitaxe_autotune
 from bitaxe_autotune import messages_en, messages_fr
 from bitaxe_autotune.alerts import Alerter, _mask_webhook_url
 from bitaxe_autotune.api import AxeOSClient
-from bitaxe_autotune.config import build_config, public_config_copy
+from bitaxe_autotune.config import (build_config, load_config,
+                                        public_config_copy)
 from bitaxe_autotune.efficiency import EfficiencyController
 from bitaxe_autotune.performance import Decision
 from bitaxe_autotune.tuner import MinerTuner
@@ -67,12 +69,13 @@ def make_tuner(miner_overrides=None):
         "curve_dir": tempfile.mkdtemp(),
         "miners": [dict(BASE_MINER, **(miner_overrides or {}))],
     }
-    with tempfile.NamedTemporaryFile("w", suffix=".json",
+    with tempfile.NamedTemporaryFile("w", suffix=".ini",
                                      delete=False) as fh:
-        json.dump(cfg_raw, fh)
+        dump_ini_config(cfg_raw, fh)
         path = fh.name
     try:
-        cfg = build_config(cfg_raw)
+        # v2.4.4 (purge du JSON) : round-trip INI réel à chaque tuner de test
+        cfg = load_config(path)
     finally:
         os.unlink(path)
     alerter = mock.Mock()

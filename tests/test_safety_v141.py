@@ -7,8 +7,9 @@ import time
 import unittest
 from unittest import mock
 
+from bitaxe_autotune.iniconfig import dump_ini_config
 from bitaxe_autotune.alerts import Alerter
-from bitaxe_autotune.config import load_config
+from bitaxe_autotune.config import build_config, load_config
 from bitaxe_autotune.envelope import pair_violation
 from bitaxe_autotune.tuner import MinerTuner
 
@@ -36,8 +37,13 @@ def old_validated():
 def load_raw(miner_overrides=None, global_overrides=None):
     raw = {"miners": [dict(BASE_MINER, **(miner_overrides or {}))]}
     raw.update(global_overrides or {})
-    with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as fh:
-        json.dump(raw, fh)
+    if any("validated" in m for m in raw["miners"]):
+        # « validated » n'est pas encore exprimable en INI (sous-section
+        # [miner.X.validated] prévue en v2.6.0) : ces tests valident le
+        # daemon via build_config, sans round-trip fichier.
+        return build_config(raw)
+    with tempfile.NamedTemporaryFile("w", suffix=".ini", delete=False) as fh:
+        dump_ini_config(raw, fh)
         path = fh.name
     try:
         return load_config(path)

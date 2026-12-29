@@ -7,6 +7,7 @@ import time
 import unittest
 from unittest import mock
 
+from bitaxe_autotune.iniconfig import dump_ini_config
 from bitaxe_autotune.alerts import Alerter
 from bitaxe_autotune.config import load_config
 from bitaxe_autotune.tuner import MinerTuner
@@ -182,8 +183,8 @@ class TestWatchdogConfig(unittest.TestCase):
         miner.update(miner_overrides or {})
         raw = {"miners": [miner]}
         raw.update(global_overrides or {})
-        with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as fh:
-            json.dump(raw, fh)
+        with tempfile.NamedTemporaryFile("w", suffix=".ini", delete=False) as fh:
+            dump_ini_config(raw, fh)
             path = fh.name
         try:
             return load_config(path)
@@ -239,8 +240,8 @@ class TestTunerWatchdogIntegration(unittest.TestCase):
         }
         raw = dict(global_cfg)
         raw["miners"] = [miner]
-        with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as fh:
-            json.dump(raw, fh)
+        with tempfile.NamedTemporaryFile("w", suffix=".ini", delete=False) as fh:
+            dump_ini_config(raw, fh)
             path = fh.name
         try:
             cfg = load_config(path)
@@ -387,9 +388,9 @@ class TestProtectiveCheckOrder(unittest.TestCase):
             "history_dir": tempfile.mkdtemp(),
             "miners": [miner],
         }
-        with tempfile.NamedTemporaryFile("w", suffix=".json",
+        with tempfile.NamedTemporaryFile("w", suffix=".ini",
                                          delete=False) as fh:
-            json.dump(raw, fh)
+            dump_ini_config(raw, fh)
             path = fh.name
         try:
             cfg = load_config(path)

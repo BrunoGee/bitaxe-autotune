@@ -7,7 +7,8 @@ import tempfile
 import unittest
 from unittest import mock
 
-from bitaxe_autotune.config import load_config
+from bitaxe_autotune.iniconfig import dump_ini_config
+from bitaxe_autotune.config import build_config, load_config
 from bitaxe_autotune.performance import HashrateController
 from bitaxe_autotune.tuner import MinerTuner, pick_hashrate_sample
 from bitaxe_autotune.wizard import build_entry
@@ -41,8 +42,8 @@ def load_raw(miner_overrides=None, global_overrides=None):
     miner.update(copy.deepcopy(miner_overrides or {}))
     raw = {"miners": [miner]}
     raw.update(global_overrides or {})
-    with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as fh:
-        json.dump(raw, fh)
+    with tempfile.NamedTemporaryFile("w", suffix=".ini", delete=False) as fh:
+        dump_ini_config(raw, fh)
         path = fh.name
     try:
         return load_config(path)
@@ -347,8 +348,8 @@ class TestV164Config(unittest.TestCase):
     def test_windowed_is_default_and_legacy_is_forced_to_windowed(self):
         miner = copy.deepcopy(BASE_MINER)
         del miner["performance"]
-        with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as fh:
-            json.dump({"miners": [miner]}, fh)
+        with tempfile.NamedTemporaryFile("w", suffix=".ini", delete=False) as fh:
+            dump_ini_config({"miners": [miner]}, fh)
             path = fh.name
         try:
             cfg = load_config(path)
@@ -381,7 +382,10 @@ class TestV164Config(unittest.TestCase):
         tuning = dict(BASE_MINER["tuning"], sample_interval_s=0.1)
         performance = {"policy": "windowed", "window_s": 0.3,
                        "min_samples": 4, "min_gain_ratio": 0.0}
-        cfg = load_raw({"tuning": tuning, "performance": performance})
+        # décimaux sur clés entières : capacités de build_config, non
+        # représentables en INI (le round-trip INI les refuserait avant)
+        cfg = build_config({"miners": [dict(BASE_MINER, tuning=tuning,
+                                           performance=performance)]})
         self.assertEqual(cfg["miners"][0]["performance"]["window_s"], 0.3)
 
     def test_wizard_writes_visible_windowed_defaults(self):

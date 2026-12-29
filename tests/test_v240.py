@@ -31,6 +31,7 @@ import time
 import unittest
 from unittest import mock
 
+from bitaxe_autotune.iniconfig import dump_ini_config
 from bitaxe_autotune.api import AxeOSClient
 from bitaxe_autotune.config import (build_config, load_config,
                                     public_config_copy, write_public_config)
@@ -55,9 +56,9 @@ def load_raw(miner_overrides=None, global_overrides=None):
            }]}
     raw["miners"][0].update(miner_overrides or {})
     raw.update(global_overrides or {})
-    with tempfile.NamedTemporaryFile("w", suffix=".json",
+    with tempfile.NamedTemporaryFile("w", suffix=".ini",
                                      delete=False) as fh:
-        json.dump(raw, fh)
+        dump_ini_config(raw, fh)
         path = fh.name
     try:
         return load_config(path)
@@ -457,7 +458,18 @@ class TestPublicConfigCopy(unittest.TestCase):
              "webhook_url": "https://hooks.example/top-level",
              "export_remote": "gdrive", "export_base_path": "bitaxe"}
         g.update(global_overrides or {})
-        return load_raw({"password": "s3cret"}, g)
+        # webhook_url au premier niveau = forme historique non INI :
+        # construction directe, la copie publique reste testée telle quelle
+        raw = {"miners": [{
+            "name": "t1", "ip": "10.0.0.1", "mode": "climb",
+            "password": "s3cret",
+            "start": {"frequency": 525, "coreVoltage": 1150},
+            "tuning": {"sample_interval_s": 15, "settle_s": 90,
+                       "climb_interval_s": 0, "hang_identical_reads": 3},
+            "corewatch": {"enabled": False},
+        }]}
+        raw.update(g)
+        return build_config(raw)
 
     def test_secret_keys_are_stripped(self):
         cfg = self._cfg()
@@ -483,9 +495,13 @@ class TestPublicConfigCopy(unittest.TestCase):
         self.assertTrue(os.path.exists(path))
         mode = stat.S_IMODE(os.stat(path).st_mode)
         self.assertEqual(mode, 0o644)
+        # v2.4.4 (purge du JSON) : copie publique en INI, sans secrets
         with open(path, encoding="utf-8") as fh:
-            data = json.load(fh)
-        self.assertNotIn("webhook_url", data["global"])
+            text = fh.read()
+        self.assertNotIn("webhook_url", text)
+        self.assertNotIn("s3cret", text)
+        reloaded = load_config(path)  # ce que fait status.sh via main -c
+        self.assertEqual(reloaded["miners"][0]["ip"], "10.0.0.1")
 
     def test_write_public_config_can_be_disabled(self):
         cfg = self._cfg({"status_public_config": False})

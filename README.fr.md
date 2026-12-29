@@ -65,11 +65,10 @@ sudo chown -R bitaxe:bitaxe /opt/bitaxe-autotune
 
 # 4. configuration : scan du LAN et génération, ou copie de l'exemple
 cd /opt/bitaxe-autotune
-sudo -u bitaxe HOME=/opt/bitaxe-autotune venv/bin/python -m bitaxe_autotune.wizard --lang fr --out config.json
-#    ensemble complet des fonctions 2.0 : utiliser plutôt l'INI
+sudo -u bitaxe HOME=/opt/bitaxe-autotune venv/bin/python -m bitaxe_autotune.wizard --lang fr --out config.ini
+#    ou partir de l'exemple documenté :
 #    sudo cp config.example.ini config.ini    # puis éditez-la (exemples Old/New inclus)
-#    l'unité ci-dessous pointe sur config.json : garder une config JSON (toujours lue)
-#    ou changer son chemin -c en /opt/bitaxe-autotune/config.ini
+#    l'unité de service ci-dessous pointe sur /opt/bitaxe-autotune/config.ini
 
 # 5. installer + démarrer le service systemd
 sudo cp systemd/bitaxe-autotune.service /etc/systemd/system/
@@ -91,7 +90,7 @@ son répertoire de travail, d'où le `chown` de l'étape 3. Ces fichiers
 d'exécution sont gitignorés : ne jamais les committer. Les réglages sont
 appliqués par `PATCH /api/system` sur ESP-Miner v2.15.x ; re-tester après
 toute mise à jour du firmware. Le fichier de config peut contenir des
-identifiants pool ou wallet : le garder hors de git (`config.json` est
+identifiants pool ou wallet : le garder hors de git (`config.ini` est
 gitignoré) et ne jamais le coller avec ses secrets.
 
 ### Les 3 modes d'utilisation
@@ -147,14 +146,12 @@ l'exige.
 
 Alternative : l'assistant `python -m bitaxe_autotune.wizard` scanne le
 réseau, détecte vos Bitaxe, demande la langue (fr/en, anglais par défaut ;
-`--lang fr` pré-sélectionne le français) et écrit `config.json` (le démon
-accepte aussi le JSON).
+`--lang fr` pré-sélectionne le français) et écrit `config.ini`.
 
-Quel format choisir ? **L'INI (`config.example.ini` → `config.ini`) est le
-format de référence** : il porte l'ensemble des fonctionnalités v2.x et
-c'est celui que ce README documente. Le JSON se charge encore par
-compatibilité avec les installations anciennes, mais les nouvelles clés
-sont INI uniquement. Précision : la langue de l'assistant ci-dessus ne
+**L'INI (`config.example.ini` → `config.ini`) est le seul format de
+configuration** (la v2.4.4 supprime totalement la config JSON héritée :
+le démon, l'assistant et les outils ne lisent et n'écrivent que de
+l'INI). Précision : la langue de l'assistant ci-dessus ne
 concerne que ses propres prompts ; les messages d'alerte du démon suivent
 `alert_language` (défaut `fr`).
 
@@ -306,7 +303,7 @@ que vous contrôlez et préférez un mot de passe dédié au mineur plutôt
 qu'un mot de passe sensible réutilisé. L'URL de webhook (qui embarque son
 propre secret) part en HTTPS vers Telegram/Discord/ntfy mais ne quitte
 jamais le Pi autrement ; le démon écrit aussi une copie de config sans
-secrets (`status/config.public.json`) pour que les outils en lecture seule
+secrets (`status/config.public.ini`) pour que les outils en lecture seule
 n'aient besoin d'aucun secret. Les lignes de journal masquent toujours
 l'URL de webhook (token et chat id remplacés par `***`) : le journal
 système ne porte jamais le secret. Les fichiers d'état sur disque ne

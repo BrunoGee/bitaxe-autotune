@@ -7,6 +7,7 @@ import time
 import unittest
 from unittest import mock
 
+from bitaxe_autotune.iniconfig import dump_ini_config
 from bitaxe_autotune.alerts import Alerter
 from bitaxe_autotune.config import load_config
 from bitaxe_autotune.coretest import (build_report, contiguous_silent_runs,
@@ -26,8 +27,8 @@ BASE_MINER = {
 def load_raw(miner_overrides=None, global_overrides=None):
     raw = {"miners": [dict(BASE_MINER, **(miner_overrides or {}))]}
     raw.update(global_overrides or {})
-    with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as fh:
-        json.dump(raw, fh)
+    with tempfile.NamedTemporaryFile("w", suffix=".ini", delete=False) as fh:
+        dump_ini_config(raw, fh)
         path = fh.name
     try:
         return load_config(path)

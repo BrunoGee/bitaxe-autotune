@@ -6,6 +6,7 @@ import os
 import tempfile
 import unittest
 
+from bitaxe_autotune.iniconfig import dump_ini_config
 from bitaxe_autotune.config import load_config
 from bitaxe_autotune.history import HistoryWriter, build_record
 
@@ -171,8 +172,8 @@ class TestHistoryConfig(unittest.TestCase):
     def load_raw(self, **overrides):
         raw = {"miners": [{"ip": "10.0.0.1"}]}
         raw.update(overrides)
-        with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as fh:
-            json.dump(raw, fh)
+        with tempfile.NamedTemporaryFile("w", suffix=".ini", delete=False) as fh:
+            dump_ini_config(raw, fh)
             path = fh.name
         try:
             return load_config(path)

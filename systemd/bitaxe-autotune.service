@@ -8,7 +8,7 @@ Type=simple
 User=bitaxe
 Group=bitaxe
 WorkingDirectory=/opt/bitaxe-autotune
-ExecStart=/opt/bitaxe-autotune/venv/bin/python -m bitaxe_autotune.main -c /opt/bitaxe-autotune/config.json
+ExecStart=/opt/bitaxe-autotune/venv/bin/python -m bitaxe_autotune.main -c /opt/bitaxe-autotune/config.ini
 Restart=on-failure
 RestartSec=10
 # Allow the per-miner clean-shutdown safe PATCH to finish.

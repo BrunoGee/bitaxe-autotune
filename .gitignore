@@ -1,5 +1,6 @@
 # Local configuration can contain pool credentials and API passwords
-config.json
+config.ini
+*.ini.local
 
 # Runtime state and telemetry
 *.log

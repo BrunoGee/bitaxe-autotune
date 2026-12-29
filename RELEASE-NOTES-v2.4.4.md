@@ -8,6 +8,9 @@ arms a cooldown, a restart is a request that the uptime drop confirms, and
 the firmware's own overheat backoff is detected instead of silently
 fighting it.
 
+This release also completes the **total JSON config purge** (2026-12-29):
+INI is the one and only config format, everywhere.
+
 ## Confirmed restarts (design B)
 
 - **A restart POST is only a REQUEST** (`_restart`): the recovery (restore
@@ -123,13 +126,45 @@ fighting it.
   anti-oscillation tests bypass the hard-backoff dwell per iteration so
   they still exercise three REAL backoffs.
 
+## Total JSON config purge (2026-12-29)
+
+The stock systemd unit still launched the daemon with `-c config.json`,
+which broke the service start on fresh installs (the daemon now defaults
+to `config.ini` everywhere). JSON as a CONFIG format is gone entirely:
+
+- `systemd/bitaxe-autotune.service` points at `/opt/bitaxe-autotune/config.ini`.
+- `main.py`: `-c` defaults to `config.ini`; `load_config` is INI-only
+  (the JSON branch is removed, no historical compatibility).
+- The wizard writes INI (`--out config.ini` by default) via a new
+  serializer `iniconfig.dump_ini_config`, the exact inverse of
+  `load_ini_config`: every unknown key or non-representable value raises
+  a French ValueError instead of being silently dropped.
+- The secret-free public copy is now INI too (`status/config.public.ini`,
+  still 0644): `status.sh` passes it to `main -c`, so it must be readable
+  by the INI loader.
+- `tools/export-history.sh`: the `config.json` fallback and the JSON
+  extraction branch are removed.
+- `.gitignore` ignores `config.ini` and `*.ini.local` (and no longer
+  mentions `config.json`).
+- README EN/FR document INI as the only config format.
+- Kept on purpose (data, not config): `--status-json` output, `.jsonl`
+  history files, per-miner status/snapshot `.json` files.
+
+**Migration**: if you still run a `config.json`, rename nothing: run the
+wizard (`--out config.ini`) or translate the file by hand
+(`config.example.ini` documents every key). A JSON config now fails
+with a clear French INI syntax error.
+
 ## Compatibility
 
-- No configuration change is required: every new key has a default.
+- No configuration change is required if you already run INI: every new
+  key has a default. A legacy `config.json` must be converted (see the
+  purge section above): it is no longer read.
 - Design decisions preserved on purpose: the autonomy escalation
   (R1-10/R1-14/R1-17) and the hashrate-watchdog path are unchanged.
 - The two reviewed features (per-miner `[miner.X.validated]` INI
-  subsection and post-overheat autofan) are deferred to v2.5.0.
+  subsection and post-overheat autofan) are deferred to v2.6.0
+  (v2.5.0 is the architecture-only release).
 
 ---
 
@@ -176,7 +211,26 @@ entièrement masquée ; `config.ini` et `*.ini.local` gitignorés ; mot de
 passe wizard via `getpass` ; `critical` accepté pour `alert_min_level`.
 86 tests de régression nouveaux, suite complète 728 verts (21 sautés),
 simulation E2E 22 phases verte (le mineur factice redémarre vraiment au
-POST, preuve du design B). Aucun changement de configuration requis ;
-choix de conception préservés ; les deux fonctionnalités revues
-(sous-section `[miner.X.validated]` et autofan post-surchauffe) passent en
-v2.5.0.
+POST, preuve du design B). Choix de conception préservés ; les deux
+fonctionnalités revues (sous-section `[miner.X.validated]` et autofan
+post-surchauffe) passent en v2.6.0 (la v2.5.0 est la release
+d'architecture seule).
+
+**Purge totale du JSON (29/12/2026)** : l'INI est le seul format de
+configuration, partout. L'unité systemd du dépôt pointait encore sur
+`-c config.json` et cassait le démarrage du service sur installation
+fraîche ; elle pointe désormais sur `config.ini`, comme le défaut de
+`-c` de `main.py`. `load_config` ne lit plus que l'INI (branche JSON
+supprimée, aucune compatibilité historique) ; l'assistant écrit de
+l'INI via le nouveau sérialiseur `iniconfig.dump_ini_config` (inverse
+exact de `load_ini_config`, toute clé inconnue ou valeur non
+représentable lève une ValueError française plutôt que d'être perdue en
+silence) ; la copie publique sans secrets devient INI
+(`status/config.public.ini`, toujours 0644, sinon le repli de
+`status.sh` cassait) ; `export-history.sh` perd son repli `config.json` ;
+`.gitignore` ignore `config.ini` et `*.ini.local` ; README EN/FR
+documentent l'INI comme seul format. Restent en JSON, par conception
+(données, pas config) : la sortie `--status-json`, l'historique
+`.jsonl`, les statuts/snapshots par mineur. Une config JSON héritée
+n'est plus lue : la régénérer via l'assistant ou la traduire à la main
+(`config.example.ini` documente chaque clé).
