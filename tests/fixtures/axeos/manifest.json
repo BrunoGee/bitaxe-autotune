@@ -1,0 +1,102 @@
+{
+  "description": "AxeOS v2.15.x fixtures for the v2.5.0 safety net (step 0a). 'real' entries are live captures sanitized at capture time by a whitelist script; 'derived' entries are test mutations, always derived from a real capture or from an observed behaviour, and never presented as captures.",
+  "capture_context": {
+    "date": "2026-12-29 evening (Paris time)",
+    "firmware": "ESP-Miner v2.15.4, AxeOS Unified",
+    "hardware": "Bitaxe Gamma, BM1370, boardVersion 601",
+    "miner_source_ips": "replaced by documentation IPs in tests: old=192.0.2.20, new=192.0.2.21",
+    "daemon_running": "the tuner was running during the captures; the PATCH fixtures are no-op re-applications of the current values"
+  },
+  "sanitization_rules": [
+    "Capture script kept only whitelisted telemetry fields; every other field was never written",
+    "macAddr truncated at capture time to the first 2 and last 2 groups",
+    "No credentials, network names, mining destinations or addresses exist in any fixture"
+  ],
+  "fixtures": [
+    {
+      "file": "old_get_info_real.json",
+      "format": "body",
+      "kind": "real",
+      "source": "GET /api/system/info",
+      "miner": "old",
+      "captured_at": "2026-12-29T18:31:59+01:00"
+    },
+    {
+      "file": "new_get_info_real.json",
+      "format": "body",
+      "kind": "real",
+      "source": "GET /api/system/info",
+      "miner": "new",
+      "captured_at": "2026-12-29T18:32:00+01:00"
+    },
+    {
+      "file": "old_patch_noop_real.json",
+      "format": "envelope",
+      "kind": "real",
+      "source": "PATCH /api/system",
+      "miner": "old",
+      "captured_at": "2026-12-29T18:32:16+01:00"
+    },
+    {
+      "file": "new_patch_noop_real.json",
+      "format": "envelope",
+      "kind": "real",
+      "source": "PATCH /api/system",
+      "miner": "new",
+      "captured_at": "2026-12-29T18:32:16+01:00"
+    },
+    {
+      "file": "unknown_route_404_real.json",
+      "format": "envelope",
+      "kind": "real",
+      "source": "PATCH /api/system/info",
+      "miner": "both",
+      "captured_at": "2026-12-29T18:32:30+01:00"
+    },
+    {
+      "file": "old_info_1m_null_derived.json",
+      "format": "body",
+      "kind": "derived",
+      "source": "GET /api/system/info",
+      "miner": "old",
+      "derived_from": "old_get_info_real.json",
+      "mutation": "hashRate_1m set to null while hashRate_10m stays valid: the three hashrate policies diverge on this input"
+    },
+    {
+      "file": "old_info_instant_only_derived.json",
+      "format": "body",
+      "kind": "derived",
+      "source": "GET /api/system/info",
+      "miner": "old",
+      "derived_from": "old_get_info_real.json",
+      "mutation": "both smoothed fields removed, only the instantaneous hashRate remains"
+    },
+    {
+      "file": "old_info_negative_1m_derived.json",
+      "format": "body",
+      "kind": "derived",
+      "source": "GET /api/system/info",
+      "miner": "old",
+      "derived_from": "old_get_info_real.json",
+      "mutation": "hashRate_1m set to a negative value"
+    },
+    {
+      "file": "non_dict_body_derived.json",
+      "format": "envelope",
+      "kind": "derived",
+      "source": "GET /api/system/info",
+      "miner": "old",
+      "derived_from": "old_get_info_real.json",
+      "mutation": "HTTP 200 whose body is a JSON list instead of an object"
+    },
+    {
+      "file": "restart_response_derived.json",
+      "format": "envelope",
+      "kind": "derived",
+      "source": "POST /api/system/restart",
+      "miner": "both",
+      "derived_from": "old_patch_noop_real.json",
+      "mutation": "restart response modelled on the observed PATCH behaviour (HTTP 200, empty body); no live restart was performed"
+    }
+  ]
+}

@@ -1,0 +1,10 @@
+{
+  "kind": "derived",
+  "source": "POST /api/system/restart",
+  "miner": "both",
+  "response": {
+    "status": 200,
+    "body": ""
+  },
+  "note": "DERIVED, not captured: no live restart was performed for the safety net. Modelled on the observed PATCH behaviour of the same firmware (HTTP 200, empty body)."
+}

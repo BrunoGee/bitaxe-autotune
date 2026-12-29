@@ -287,14 +287,25 @@ def main():
         print(f"phase 3 OK: frozen hashrate restart and start-pair restore "
               f"(restarts={STATE['restarts']})")
 
-        # status file written
+        # status file written. The tuner cycle that restored the start pair
+        # may still be running: its autonomy intervention diagnostic (a real
+        # ping on a real host) can block the cycle for seconds before the
+        # status write that publishes the hold. Poll the file until it
+        # reflects the post-restart hold instead of trusting the last write,
+        # which may predate the restart confirmation.
         spath = os.path.join(cfg["global"]["status_dir"], "sim.json")
-        with open(spath, encoding="utf-8") as fh:
-            status = json.load(fh)
+        deadline = time.monotonic() + 10
+        while True:
+            with open(spath, encoding="utf-8") as fh:
+                status = json.load(fh)
+            if status["climb_progress"]["post_restart_hold"] is True:
+                break
+            assert time.monotonic() < deadline, \
+                "status file never reported post_restart_hold"
+            time.sleep(0.05)
         assert status["miner"] == "sim" and "corewatch" in status
         assert status["measured"]["chip_temp_c"] == 50.0
         assert set(status["target"]) == {"frequency_mhz", "core_voltage_mv"}
-        assert status["climb_progress"]["post_restart_hold"] is True
         history_files = [name for name in os.listdir(
             cfg["global"]["history_dir"]) if name.endswith(".jsonl")]
         assert history_files, "telemetry history was not written"

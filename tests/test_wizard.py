@@ -186,8 +186,14 @@ class TestWizard(unittest.TestCase):
     def test_scan_only_skips_dry_run_and_write(self):
         with tempfile.TemporaryDirectory() as tmp:
             out = os.path.join(tmp, "config.ini")
-            with mock.patch.object(wizard, "scan",
-                                   return_value=[detected_miner()]), \
+            # v2.5.0: without --yes the wizard asks the language question
+            # as soon as stdin is a terminal (wizard.main isatty gate), and
+            # redirect_stdout swallows the prompt: on an interactive run
+            # the suite would silently wait for a keypress. Force a
+            # non-tty stdin so the test is hermetic on a real terminal.
+            with mock.patch("sys.stdin", io.StringIO("")), \
+                    mock.patch.object(wizard, "scan",
+                                      return_value=[detected_miner()]), \
                     mock.patch.object(wizard, "run_dry_run") as dry_run, \
                     contextlib.redirect_stdout(io.StringIO()):
                 status = wizard.main([

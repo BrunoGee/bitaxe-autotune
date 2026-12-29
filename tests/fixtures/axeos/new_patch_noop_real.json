@@ -1,0 +1,16 @@
+{
+  "kind": "real",
+  "source": "PATCH /api/system",
+  "miner": "new",
+  "firmware": "v2.15.4 (AxeOS Unified)",
+  "captured_at": "2026-12-29T18:32:16+01:00",
+  "request": {
+    "method": "PATCH",
+    "path": "/api/system",
+    "payload": {"frequency": 900, "coreVoltage": 1300}
+  },
+  "response": {"status": 200, "body": ""},
+  "before": {"frequency": 900, "coreVoltage": 1300, "uptimeSeconds": 250990},
+  "reread": {"frequency": 900, "coreVoltage": 1300, "uptimeSeconds": 250990},
+  "note": "No-op PATCH: the payload re-applies the values read just before. The real firmware answers HTTP 200 with an EMPTY body (debt T20: the client accepts it as a confirmation). Uptime unchanged: no restart happened."
+}

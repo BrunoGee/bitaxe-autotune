@@ -1,0 +1,43 @@
+{
+  "ASICModel": "BM1370",
+  "asicModel": null,
+  "autofanspeed": 1,
+  "axeOSVersion": "Unified",
+  "bestDiff": 13377588644,
+  "boardVersion": "601",
+  "coreVoltage": 1160,
+  "deviceModel": null,
+  "expectedHashrate": 1621.8000488,
+  "fanrpm": 7040,
+  "fanspeed": 98.97894287109375,
+  "frequency": 795,
+  "hashRate": 1623.439209,
+  "hashrateMonitor": {
+    "asics": [
+      {
+        "domains": [
+          416.5939025878906,
+          425.197509765625,
+          438.0772705078125,
+          435.9452819824219
+        ],
+        "errorCount": 42196,
+        "total": 1623.439208984375
+      }
+    ]
+  },
+  "hostname": "bitaxe-Old",
+  "macAddr": "10:20:XX:XX:7A:10",
+  "minFanSpeed": 89,
+  "miningPaused": false,
+  "power": 27.6867676,
+  "sharesAccepted": 2934,
+  "sharesRejected": 6,
+  "temp": 60.75,
+  "temptarget": 59,
+  "uptimeSeconds": 31139,
+  "version": "v2.15.4",
+  "voltage": 5085.9375,
+  "vrTemp": 71,
+  "wifiRSSI": -51
+}

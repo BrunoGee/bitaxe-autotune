@@ -1,0 +1,401 @@
+=== asic_freeze_zone ===
+ℹ️ 🟠 — ASIC 66 °C: freeze zone reached (>= 1 °C), ascent frozen, point held [asic_freeze_zone]
+⚙️ Setup: 800 MHz / 1200 mV | 1600 GH/s | ASIC 61 °C | VR 71 °C | 27.7 W | rail 4.90 V | 6 rejected
+
+=== autonomy_intervention ===
+❌ 🟠 — intervention required: protection or unstable shares at the safe pair; network healthy (ping 1, WiFi 1 dBm, uptime 27 s) [autonomy_intervention]
+💡 Tuning stays blocked to avoid a loop. Inspect (--status, journal, AxeOS) then restart the service.
+⚙️ Setup: 800 MHz / 1200 mV | 1600 GH/s | ASIC 61 °C | VR 71 °C | 27.7 W | rail 4.90 V | 6 rejected
+
+=== autonomy_resumed ===
+ℹ️ 🟠 — recovery complete: tuning resumes from a fresh baseline [autonomy_resumed]
+⚙️ Setup: 800 MHz / 1200 mV | 1600 GH/s | ASIC 61 °C | VR 71 °C | 27.7 W | rail 4.90 V | 6 rejected
+
+=== autonomy_safe ===
+⚠️ 🟠 — autonomous recovery: back to the validated safe pair 800 MHz / 1200 mV [autonomy_safe]
+💡 Protective return to the validated pair. Tuning resumes after stability.
+⚙️ Setup: 800 MHz / 1200 mV | 1600 GH/s | ASIC 61 °C | VR 71 °C | 27.7 W | rail 4.90 V | 6 rejected
+
+=== autonomy_safe_failed ===
+❌ 🟠 — failed: validated safe pair 800 MHz / 1200 mV not applied [autonomy_safe_failed]
+💡 The safe-pair PATCH failed: check the miner (AxeOS, network); inspect before resuming.
+⚙️ Setup: 800 MHz / 1200 mV | 1600 GH/s | ASIC 61 °C | VR 71 °C | 27.7 W | rail 4.90 V | 6 rejected
+
+=== climb_floor ===
+❌ 🟠 — climb floor reached [climb_floor]
+💡 The tuner cannot find anything better above: it holds the point. Normal at the end of a climb.
+⚙️ Setup: 800 MHz / 1200 mV | 1600 GH/s | ASIC 61 °C | VR 71 °C | 27.7 W | rail 4.90 V | 6 rejected
+
+=== cores_recovered ===
+ℹ️ 🟠 — all cores active again (sensor fault) [cores_recovered]
+⚙️ Setup: 800 MHz / 1200 mV | 1600 GH/s | ASIC 61 °C | VR 71 °C | 27.7 W | rail 4.90 V | 6 rejected
+
+=== curve_divergence ===
+⚠️ 🟠 — learned curve divergence [curve_divergence]
+💡 The learned curve drifts from the measurements: it will be relearned. Watch the tuning.
+⚙️ Setup: 800 MHz / 1200 mV | 1600 GH/s | ASIC 61 °C | VR 71 °C | 27.7 W | rail 4.90 V | 6 rejected
+
+=== curve_mac_conflict ===
+❌ 🟠 — curve conflict: gold.json is bound to another card (…7A10) but this miner is …1; nothing was overwritten, the curve is disabled for this session (rename the miner or the file) [curve_mac_conflict]
+💡 Two cards share a curve name: rename the miner or the curve file to separate them.
+⚙️ Setup: 800 MHz / 1200 mV | 1600 GH/s | ASIC 61 °C | VR 71 °C | 27.7 W | rail 4.90 V | 6 rejected
+
+=== curve_renamed ===
+ℹ️ 🟠 — learned curve renamed from 2.4.4 to 2.5.0 (miner renamed), data preserved [curve_renamed]
+⚙️ Setup: 800 MHz / 1200 mV | 1600 GH/s | ASIC 61 °C | VR 71 °C | 27.7 W | rail 4.90 V | 6 rejected
+
+=== daemon_started ===
+ℹ️ 🟠 — started [daemon_started]
+⚙️ Setup: 800 MHz / 1200 mV | 1600 GH/s | ASIC 61 °C | VR 71 °C | 27.7 W | rail 4.90 V | 6 rejected
+
+=== efficiency_accept ===
+ℹ️ 🟠 — efficiency point accepted: 2.4.4 -> 2.5.0 J/TH [efficiency_accept]
+⚙️ Setup: 800 MHz / 1200 mV | 1600 GH/s | ASIC 61 °C | VR 71 °C | 27.7 W | rail 4.90 V | 6 rejected
+
+=== efficiency_apply_failed ===
+❌ 🟠 — could not apply 800 MHz / 1200 mV: sensor fault [efficiency_apply_failed]
+💡 The PATCH failed: check the miner then restart the service after inspection.
+⚙️ Setup: 800 MHz / 1200 mV | 1600 GH/s | ASIC 61 °C | VR 71 °C | 27.7 W | rail 4.90 V | 6 rejected
+
+=== efficiency_baseline ===
+ℹ️ 🟠 — efficiency baseline: 17.1 J/TH at 800 MHz / 1200 mV [efficiency_baseline]
+⚙️ Setup: 800 MHz / 1200 mV | 1600 GH/s | ASIC 61 °C | VR 71 °C | 27.7 W | rail 4.90 V | 6 rejected
+
+=== efficiency_ceiling ===
+⚠️ 🟠 — efficiency ceiling exceeded: 17.1 J/TH > 1 J/TH [efficiency_ceiling]
+💡 The point exceeds the configured J/TH ceiling: the tuner returns to the best point.
+⚙️ Setup: 800 MHz / 1200 mV | 1600 GH/s | ASIC 61 °C | VR 71 °C | 27.7 W | rail 4.90 V | 6 rejected
+
+=== efficiency_ceiling_ok ===
+ℹ️ 🟠 — efficiency ceiling met: 17.1 J/TH <= 1 J/TH [efficiency_ceiling_ok]
+⚙️ Setup: 800 MHz / 1200 mV | 1600 GH/s | ASIC 61 °C | VR 71 °C | 27.7 W | rail 4.90 V | 6 rejected
+
+=== efficiency_hold ===
+ℹ️ 🟠 — efficiency search held at 800 MHz / 1200 mV (17.1 J/TH): sensor fault [efficiency_hold]
+⚙️ Setup: 800 MHz / 1200 mV | 1600 GH/s | ASIC 61 °C | VR 71 °C | 27.7 W | rail 4.90 V | 6 rejected
+
+=== efficiency_range ===
+⚠️ 🟠 — pair outside efficiency bounds (sensor fault): optimization paused [efficiency_range]
+💡 The applied pair leaves the configured bounds: check the limits in config.ini.
+⚙️ Setup: 800 MHz / 1200 mV | 1600 GH/s | ASIC 61 °C | VR 71 °C | 27.7 W | rail 4.90 V | 6 rejected
+
+=== efficiency_sensor_fault ===
+ℹ️ 🟠 — efficiency measurement invalid (1): tuning paused [efficiency_sensor_fault]
+⚙️ Setup: 800 MHz / 1200 mV | 1600 GH/s | ASIC 61 °C | VR 71 °C | 27.7 W | rail 4.90 V | 6 rejected
+
+=== efficiency_unstable ===
+⚠️ 🟠 — efficiency baseline unstable at 800 MHz / 1200 mV: start from a stable pair [efficiency_unstable]
+💡 The measured point is not stable: the tuner marks the pair unstable and waits.
+⚙️ Setup: 800 MHz / 1200 mV | 1600 GH/s | ASIC 61 °C | VR 71 °C | 27.7 W | rail 4.90 V | 6 rejected
+
+=== firmware_updated ===
+ℹ️ 🟠 — ESP-Miner firmware updated: 2.4.4 -> 2.5.0 [firmware_updated]
+⚙️ Setup: 800 MHz / 1200 mV | 1600 GH/s | ASIC 61 °C | VR 71 °C | 27.7 W | rail 4.90 V | 6 rejected
+
+=== hang ===
+❌ 🟠 — miner hung: hashrate frozen at 1600 GH/s, restarting miner [hang]
+💡 Watchdog requested a restart. If repeated, check PSU and temperature.
+⚙️ Setup: 800 MHz / 1200 mV | 1600 GH/s | ASIC 61 °C | VR 71 °C | 27.7 W | rail 4.90 V | 6 rejected
+
+=== hang_restart_failed ===
+❌ 🟠 — miner hung at 1600 GH/s but the restart request failed: the detector stays armed and will retry [hang_restart_failed]
+💡 The restart POST failed: check the AxeOS page and the network; the hang detector will retry on the next cycle.
+⚙️ Setup: 800 MHz / 1200 mV | 1600 GH/s | ASIC 61 °C | VR 71 °C | 27.7 W | rail 4.90 V | 6 rejected
+
+=== hashrate_restart_failed ===
+🚨 🟠 — confirmed hashrate fault, but the miner restart request failed; new consecutive confirmations are required before another attempt [hashrate_restart_failed]
+💡 The API restart request failed: check the AxeOS page and the network; power-cycle if the miner is stuck.
+⚙️ Setup: 800 MHz / 1200 mV | 1600 GH/s | ASIC 61 °C | VR 71 °C | 27.7 W | rail 4.90 V | 6 rejected
+
+=== input_voltage ===
+❌ 🟠 — 5 V rail out of range (1200 V): protective backoff applied [input_voltage]
+💡 The tuner already backed off. Check PSU terminal/wiring and measure voltage with a multimeter; power-cycle only if it repeats.
+⚙️ Setup: 800 MHz / 1200 mV | 1600 GH/s | ASIC 61 °C | VR 71 °C | 27.7 W | rail 4.90 V | 6 rejected
+
+=== input_voltage_margin ===
+⚠️ 🟠 — 5 V rail at 1200 V, within 0.02 V of the 4.8 V minimum: silent backoff [input_voltage_margin]
+💡 Soft rail margin: the tuner backs off before the hard floor. Check the PSU if it repeats.
+⚙️ Setup: 800 MHz / 1200 mV | 1600 GH/s | ASIC 61 °C | VR 71 °C | 27.7 W | rail 4.90 V | 6 rejected
+
+=== low_hashrate ===
+⚠️ 🟠 — low hashrate: 1600 GH/s vs 1836 GH/s expected (95.5%) for 3 checks, tuning paused [low_hashrate]
+💡 Hashrate is under the threshold: the tuner waits for confirmation before acting.
+⚙️ Setup: 800 MHz / 1200 mV | 1600 GH/s | ASIC 61 °C | VR 71 °C | 27.7 W | rail 4.90 V | 6 rejected
+
+=== low_hashrate_persist ===
+🚨 🟠 — hashrate 1600 GH/s vs 1836 GH/s expected (95.5%) for 3 checks: restart suppressed (90 s left), manual check advised [low_hashrate_persist]
+💡 The automatic restart is in cooldown: inspect the miner (AxeOS, PSU, temperature).
+⚙️ Setup: 800 MHz / 1200 mV | 1600 GH/s | ASIC 61 °C | VR 71 °C | 27.7 W | rail 4.90 V | 6 rejected
+
+=== low_hashrate_restart ===
+❌ 🟠 — hashrate 1600 GH/s vs 1836 GH/s expected (95.5%) for 3 checks: restarting miner [low_hashrate_restart]
+💡 Confirmed fault: the daemon restarts the miner via the API. Watch the recovery (post_restart_restore).
+⚙️ Setup: 800 MHz / 1200 mV | 1600 GH/s | ASIC 61 °C | VR 71 °C | 27.7 W | rail 4.90 V | 6 rejected
+
+=== miner_zombie ===
+🚨 🟠 — unreachable for 1 s: API restarts exhausted, physical power-cycle required [miner_zombie]
+💡 PHYSICAL power-cycle required: unplug the USB-C PSU for 10 s, replug, ~1 min boot.
+⚙️ Setup: 800 MHz / 1200 mV | 1600 GH/s | ASIC 61 °C | VR 71 °C | 27.7 W | rail 4.90 V | 6 rejected
+
+=== overpower ===
+❌ 🟠 — power limit exceeded (40 W): frequency backoff [overpower]
+💡 Backoff applied. Check the PSU (5 V rail) and the power setting.
+⚙️ Setup: 800 MHz / 1200 mV | 1600 GH/s | ASIC 61 °C | VR 71 °C | 27.7 W | rail 4.90 V | 6 rejected
+
+=== overpower_margin ===
+⚠️ 🟠 — power 40 W, within 0.02 W of the 1 W ceiling: frequency backoff [overpower_margin]
+💡 Soft power margin: the tuner backs off before the hard ceiling. Watch the PSU.
+⚙️ Setup: 800 MHz / 1200 mV | 1600 GH/s | ASIC 61 °C | VR 71 °C | 27.7 W | rail 4.90 V | 6 rejected
+
+=== overtemp ===
+🚨 🟠 — ASIC hard limit exceeded (66 °C): cascading backoff applied [overtemp]
+💡 Cascading backoff applied. Check fan and airflow.
+⚙️ Setup: 800 MHz / 1200 mV | 1600 GH/s | ASIC 61 °C | VR 71 °C | 27.7 W | rail 4.90 V | 6 rejected
+
+=== overtemp_margin ===
+⚠️ 🟠 — ASIC temperature margin reached [overtemp_margin]
+💡 The tuner backs off before the hard limit. Check the cooling.
+⚙️ Setup: 800 MHz / 1200 mV | 1600 GH/s | ASIC 61 °C | VR 71 °C | 27.7 W | rail 4.90 V | 6 rejected
+
+=== performance_accept ===
+ℹ️ 🟠 — probe accepted: 1 GH/s average over 1 samples (1) [performance_accept]
+⚙️ Setup: 800 MHz / 1200 mV | 1600 GH/s | ASIC 61 °C | VR 71 °C | 27.7 W | rail 4.90 V | 6 rejected
+
+=== performance_apply_failed ===
+❌ 🟠 — could not apply 800 MHz / 1200 mV (1): automatic tuning held [performance_apply_failed]
+💡 The PATCH failed: check the miner (AxeOS page, network) then restart the service after inspection.
+⚙️ Setup: 800 MHz / 1200 mV | 1600 GH/s | ASIC 61 °C | VR 71 °C | 27.7 W | rail 4.90 V | 6 rejected
+
+=== performance_baseline ===
+ℹ️ 🟠 — baseline established: 1 GH/s average over 1 samples (1) [performance_baseline]
+⚙️ Setup: 800 MHz / 1200 mV | 1600 GH/s | ASIC 61 °C | VR 71 °C | 27.7 W | rail 4.90 V | 6 rejected
+
+=== performance_collapse ===
+🚨 🟠 — collapse: median 1723.7 GH/s = 95.5% of expected 1836 GH/s without rejects (silent cores or undervolt suspected) [performance_collapse]
+💡 Emergency: check the miner is hashing (AxeOS), cooling and PSU; physical power-cycle if unreachable.
+⚙️ Setup: 800 MHz / 1200 mV | 1600 GH/s | ASIC 61 °C | VR 71 °C | 27.7 W | rail 4.90 V | 6 rejected
+
+=== performance_incomparable ===
+⚠️ 🟠 — incomparable measurement (source or duration): candidate 1 vs best 1, climb locked pending recovery [performance_incomparable]
+💡 The measured window is not comparable to the baseline. The tuner waits for a healthy window before resuming.
+⚙️ Setup: 800 MHz / 1200 mV | 1600 GH/s | ASIC 61 °C | VR 71 °C | 27.7 W | rail 4.90 V | 6 rejected
+
+=== performance_non_conform ===
+⚠️ 🟠 — non-conform: median 1723.7 GH/s = 95.5% of expected 1836 GH/s (required >= 98%) [performance_non_conform]
+💡 Hashrate stable but below baseline. No action if stable; check --status and the 15 s history if it worsens.
+⚙️ Setup: 800 MHz / 1200 mV | 1600 GH/s | ASIC 61 °C | VR 71 °C | 27.7 W | rail 4.90 V | 6 rejected
+
+=== performance_pair_hold ===
+❌ 🟠 — AxeOS reports 800 MHz / 1200 mV instead of target 1 / 1 for 3 consecutive readings: automatic tuning HELD until the miner runs the target pair again (or a validated envelope adopts the external pair) [performance_pair_hold]
+💡 The miner does not record the requested pair (overheating firmware, persisted reduced point?): inspection recommended.
+⚙️ Setup: 800 MHz / 1200 mV | 1600 GH/s | ASIC 61 °C | VR 71 °C | 27.7 W | rail 4.90 V | 6 rejected
+
+=== performance_pair_mismatch ===
+⚠️ 🟠 — AxeOS reports 800 MHz / 1200 mV instead of target 1 / 1: window invalidated, tuning paused [performance_pair_mismatch]
+💡 The miner did not record the requested pair: check the AxeOS page (applied settings) before resuming.
+⚙️ Setup: 800 MHz / 1200 mV | 1600 GH/s | ASIC 61 °C | VR 71 °C | 27.7 W | rail 4.90 V | 6 rejected
+
+=== performance_pair_resumed ===
+ℹ️ 🟠 — AxeOS runs the target pair again (800 MHz / 1200 mV): automatic tuning resumed [performance_pair_resumed]
+⚙️ Setup: 800 MHz / 1200 mV | 1600 GH/s | ASIC 61 °C | VR 71 °C | 27.7 W | rail 4.90 V | 6 rejected
+
+=== performance_reject ===
+ℹ️ 🟠 — probe rejected: average 1 GH/s vs best 1 GH/s (required >= 98 GH/s) [performance_reject]
+⚙️ Setup: 800 MHz / 1200 mV | 1600 GH/s | ASIC 61 °C | VR 71 °C | 27.7 W | rail 4.90 V | 6 rejected
+
+=== performance_restored_hold ===
+⚠️ 🟠 — best pair re-measured at 1 GH/s: sensor fault [performance_restored_hold]
+💡 Back to the last verified conform pair. Tuning resumes after stabilization.
+⚙️ Setup: 800 MHz / 1200 mV | 1600 GH/s | ASIC 61 °C | VR 71 °C | 27.7 W | rail 4.90 V | 6 rejected
+
+=== performance_unstable ===
+⚠️ 🟠 — unstable point: sensor fault, climb locked [performance_unstable]
+💡 The held pair is not stable: the tuner locks the climb while diagnosing.
+⚙️ Setup: 800 MHz / 1200 mV | 1600 GH/s | ASIC 61 °C | VR 71 °C | 27.7 W | rail 4.90 V | 6 rejected
+
+=== post_restart_healthy ===
+ℹ️ 🟠 — 3 healthy post-restart samples at 1600 GH/s: tuning may resume after the climb interval [post_restart_healthy]
+⚙️ Setup: 800 MHz / 1200 mV | 1600 GH/s | ASIC 61 °C | VR 71 °C | 27.7 W | rail 4.90 V | 6 rejected
+
+=== post_restart_pair_invalid ===
+⚠️ 🟠 — AxeOS reports no valid frequency/coreVoltage after restart: tuning remains held [post_restart_pair_invalid]
+💡 Wait for the miner to finish booting; if it persists, inspect the AxeOS page.
+⚙️ Setup: 800 MHz / 1200 mV | 1600 GH/s | ASIC 61 °C | VR 71 °C | 27.7 W | rail 4.90 V | 6 rejected
+
+=== post_restart_pair_mismatch ===
+⚠️ 🟠 — AxeOS reports 800 MHz / 1200 mV instead of 1 / 1: restoring and holding tuning [post_restart_pair_mismatch]
+💡 The miner did not record the requested pair: the tuner restores and keeps tuning held.
+⚙️ Setup: 800 MHz / 1200 mV | 1600 GH/s | ASIC 61 °C | VR 71 °C | 27.7 W | rail 4.90 V | 6 rejected
+
+=== post_restart_restore ===
+ℹ️ 🟠 — start pair restored (800 MHz / 1200 mV): waiting for healthy measurements [post_restart_restore]
+⚙️ Setup: 800 MHz / 1200 mV | 1600 GH/s | ASIC 61 °C | VR 71 °C | 27.7 W | rail 4.90 V | 6 rejected
+
+=== post_restart_restore_failed ===
+❌ 🟠 — could not restore the 800 MHz / 1200 mV pair after restart: retrying and holding tuning [post_restart_restore_failed]
+💡 The start pair could not be re-applied: check the AxeOS page.
+⚙️ Setup: 800 MHz / 1200 mV | 1600 GH/s | ASIC 61 °C | VR 71 °C | 27.7 W | rail 4.90 V | 6 rejected
+
+=== prefix_duplicate ===
+⚠️ 🟠 — duplicate prefix in the fleet [prefix_duplicate]
+💡 Two miners share the same alert_prefix: fix it in config.ini so alerts are not attributed to the wrong card.
+⚙️ Setup: 800 MHz / 1200 mV | 1600 GH/s | ASIC 61 °C | VR 71 °C | 27.7 W | rail 4.90 V | 6 rejected
+
+=== rail_limited ===
+⚠️ 🟠 — rail-limited memory active [rail_limited]
+💡 After a rail backoff, high frequencies are blocked for rail_cooldown_s. Let the rail recover before forcing.
+⚙️ Setup: 800 MHz / 1200 mV | 1600 GH/s | ASIC 61 °C | VR 71 °C | 27.7 W | rail 4.90 V | 6 rejected
+
+=== reject_rate ===
+⚠️ 🟠 — 1% of shares rejected over 3 consecutive intervals (last 1/1): chip likely undervolted at 800 MHz [reject_rate]
+💡 Unstable pair: the tuner follows the anti-reject procedure. Watch conformity.
+⚙️ Setup: 800 MHz / 1200 mV | 1600 GH/s | ASIC 61 °C | VR 71 °C | 27.7 W | rail 4.90 V | 6 rejected
+
+=== restart_not_confirmed ===
+⚠️ 🟠 — restart requested 1 s ago but never observed (uptime unchanged): tuning resumes without waiting for a restore [restart_not_confirmed]
+💡 The firmware did not restart despite an accepted POST: check the AxeOS page; the tuner does not stay blocked either.
+⚙️ Setup: 800 MHz / 1200 mV | 1600 GH/s | ASIC 61 °C | VR 71 °C | 27.7 W | rail 4.90 V | 6 rejected
+
+=== safe_mode ===
+⚠️ 🟠 — safe pair applied: 800 MHz / 1200 mV (sensor fault) [safe_mode]
+💡 The tuner returned to a safe pair. See the reason in parentheses.
+⚙️ Setup: 800 MHz / 1200 mV | 1600 GH/s | ASIC 61 °C | VR 71 °C | 27.7 W | rail 4.90 V | 6 rejected
+
+=== safe_mode_failed ===
+🚨 🟠 — failed: safe pair 800 MHz / 1200 mV not applied (sensor fault) [safe_mode_failed]
+💡 The return to the safe pair failed: check the miner then restart the service after inspection.
+⚙️ Setup: 800 MHz / 1200 mV | 1600 GH/s | ASIC 61 °C | VR 71 °C | 27.7 W | rail 4.90 V | 6 rejected
+
+=== sensor_fault ===
+❌ 🟠 — temperature sensor unreadable (1): tuning frozen until the sensor reads again [sensor_fault]
+💡 Temperature sensor unreadable. Check probe and wiring; do not raise frequency while the reading is wrong.
+⚙️ Setup: 800 MHz / 1200 mV | 1600 GH/s | ASIC 61 °C | VR 71 °C | 27.7 W | rail 4.90 V | 6 rejected
+
+=== silent_cores ===
+⚠️ 🟠 — silent cores: sensor fault, frequency backoff (1/900) [silent_cores]
+💡 Frequency backoff applied. If persistent, inspect the board.
+⚙️ Setup: 800 MHz / 1200 mV | 1600 GH/s | ASIC 61 °C | VR 71 °C | 27.7 W | rail 4.90 V | 6 rejected
+
+=== silent_cores_backoff_failed ===
+❌ 🟠 — sensor fault: frequency backoff PATCH failed; evidence and budget kept, retrying on the next reading [silent_cores_backoff_failed]
+💡 The protective backoff could not be applied: check the AxeOS page; the watcher will retry without consuming the budget.
+⚙️ Setup: 800 MHz / 1200 mV | 1600 GH/s | ASIC 61 °C | VR 71 °C | 27.7 W | rail 4.90 V | 6 rejected
+
+=== silent_cores_persist ===
+🚨 🟠 — sensor fault after 900 backoffs: holding at 800 MHz, manual check needed [silent_cores_persist]
+💡 Persistent silent cores: hardware inspection advised (cooling, PSU, board).
+⚙️ Setup: 800 MHz / 1200 mV | 1600 GH/s | ASIC 61 °C | VR 71 °C | 27.7 W | rail 4.90 V | 6 rejected
+
+=== silent_cores_restart ===
+🚨 🟠 — sensor fault after 900 backoffs: restarting miner [silent_cores_restart]
+💡 Frequency backoffs were not enough: API restart of the miner.
+⚙️ Setup: 800 MHz / 1200 mV | 1600 GH/s | ASIC 61 °C | VR 71 °C | 27.7 W | rail 4.90 V | 6 rejected
+
+=== silent_cores_restart_failed ===
+❌ 🟠 — sensor fault: restart request failed; cooldown not armed, retrying when the API answers [silent_cores_restart_failed]
+💡 The restart POST failed: check the AxeOS page and the network; no cooldown was armed.
+⚙️ Setup: 800 MHz / 1200 mV | 1600 GH/s | ASIC 61 °C | VR 71 °C | 27.7 W | rail 4.90 V | 6 rejected
+
+=== silent_domains ===
+⚠️ 🟠 — ASIC domain(s) at zero for 3 checks, tuning paused [silent_domains]
+💡 An ASIC domain stopped hashing: the tuner waits for confirmation before acting.
+⚙️ Setup: 800 MHz / 1200 mV | 1600 GH/s | ASIC 61 °C | VR 71 °C | 27.7 W | rail 4.90 V | 6 rejected
+
+=== silent_domains_persist ===
+🚨 🟠 — ASIC domain(s) at zero for 3 checks: restart suppressed (90 s left), manual check advised [silent_domains_persist]
+💡 The automatic restart is in cooldown: inspect the miner (AxeOS, PSU).
+⚙️ Setup: 800 MHz / 1200 mV | 1600 GH/s | ASIC 61 °C | VR 71 °C | 27.7 W | rail 4.90 V | 6 rejected
+
+=== silent_domains_restart ===
+❌ 🟠 — ASIC domain(s) at zero for 3 checks: restarting miner [silent_domains_restart]
+💡 Known silent-domain BM1370 bug (AxeOS): the daemon restarts the miner via the API.
+⚙️ Setup: 800 MHz / 1200 mV | 1600 GH/s | ASIC 61 °C | VR 71 °C | 27.7 W | rail 4.90 V | 6 rejected
+
+=== tuner_died ===
+❌ 🟠 — tuner thread died: the daemon keeps running for the other miners [tuner_died]
+💡 The daemon still runs for the other miners. Restart the service after diagnosis.
+⚙️ Setup: 800 MHz / 1200 mV | 1600 GH/s | ASIC 61 °C | VR 71 °C | 27.7 W | rail 4.90 V | 6 rejected
+
+=== tuner_updated ===
+ℹ️ 🟠 — tuner updated: 2.4.4 -> 2.5.0 [tuner_updated]
+⚙️ Setup: 800 MHz / 1200 mV | 1600 GH/s | ASIC 61 °C | VR 71 °C | 27.7 W | rail 4.90 V | 6 rejected
+
+=== unreachable ===
+❌ 🟠 — miner unreachable (1 consecutive API failures) [unreachable]
+💡 Check PSU, Wi-Fi and the AxeOS page. If it persists, see the miner_zombie alert (physical power-cycle).
+⚙️ Setup: 800 MHz / 1200 mV | 1600 GH/s | ASIC 61 °C | VR 71 °C | 27.7 W | rail 4.90 V | 6 rejected
+
+=== unstable_floor ===
+⚠️ 🟠 — unstable floor [unstable_floor]
+💡 The low point is not stable: the tuner stays at the floor while diagnosing.
+⚙️ Setup: 800 MHz / 1200 mV | 1600 GH/s | ASIC 61 °C | VR 71 °C | 27.7 W | rail 4.90 V | 6 rejected
+
+=== validated_range ===
+⚠️ 🟠 — validated range: safe preset applied (sensor fault) [validated_range]
+💡 The miner is back in its validated range. Check the applied preset in AxeOS.
+⚙️ Setup: 800 MHz / 1200 mV | 1600 GH/s | ASIC 61 °C | VR 71 °C | 27.7 W | rail 4.90 V | 6 rejected
+
+=== vr_anti_oscillation ===
+⚠️ 🟠 — 3 VR backoffs from 800 MHz / 1200 mV within 1 min: holding the lower step for 1 h (anti-oscillation) [vr_anti_oscillation]
+💡 The VR oscillates between two steps: the tuner holds the lower step for the cooldown.
+⚙️ Setup: 800 MHz / 1200 mV | 1600 GH/s | ASIC 61 °C | VR 71 °C | 27.7 W | rail 4.90 V | 6 rejected
+
+=== vr_freeze_zone ===
+ℹ️ 🟠 — VR 66 °C: freeze zone reached (>= 1 °C), ascent frozen, point held [vr_freeze_zone]
+⚙️ Setup: 800 MHz / 1200 mV | 1600 GH/s | ASIC 61 °C | VR 71 °C | 27.7 W | rail 4.90 V | 6 rejected
+
+=== vr_overtemp ===
+🚨 🟠 — VR hard limit exceeded (66 °C): immediate backoff [vr_overtemp]
+💡 Immediate cascading backoff. Check the VR regulator and its cooling.
+⚙️ Setup: 800 MHz / 1200 mV | 1600 GH/s | ASIC 61 °C | VR 71 °C | 27.7 W | rail 4.90 V | 6 rejected
+
+=== vr_overtemp_margin ===
+⚠️ 🟠 — VR temperature margin reached [vr_overtemp_margin]
+💡 The tuner backs off before the hard limit. Check the VR cooling.
+⚙️ Setup: 800 MHz / 1200 mV | 1600 GH/s | ASIC 61 °C | VR 71 °C | 27.7 W | rail 4.90 V | 6 rejected
+
+=== vr_resume ===
+ℹ️ 🟠 — VR back under 1 °C for 1 min: climbing resumes from a fresh baseline [vr_resume]
+⚙️ Setup: 800 MHz / 1200 mV | 1600 GH/s | ASIC 61 °C | VR 71 °C | 27.7 W | rail 4.90 V | 6 rejected
+
+=== webhook_unhealthy ===
+❌ 🟠 — webhook unhealthy (5 consecutive failures) [webhook_unhealthy]
+💡 Alerts are not being delivered. Check the URL, the bot and connectivity; see --status.
+⚙️ Setup: 800 MHz / 1200 mV | 1600 GH/s | ASIC 61 °C | VR 71 °C | 27.7 W | rail 4.90 V | 6 rejected
+
+=== welcome ===
+ℹ️ 🟠 — webhook operational [welcome]
+⚙️ Setup: 800 MHz / 1200 mV | 1600 GH/s | ASIC 61 °C | VR 71 °C | 27.7 W | rail 4.90 V | 6 rejected
+
+=== performance_non_conform@probe ===
+⚠️ 🟠 — probe 825 MHz / 1200 mV: non-conform: median 1723.7 GH/s = 95.5% of expected 1836 GH/s (required >= 98%) [performance_non_conform]
+💡 Hashrate stable but below baseline. No action if stable; check --status and the 15 s history if it worsens.
+⚙️ Setup: 800 MHz / 1200 mV | 1600 GH/s | ASIC 61 °C | VR 71 °C | 27.7 W | rail 4.90 V | 6 rejected
+
+=== welcome ===
+bitaxe-autotune 2.4.4 — webhook operational
+This message is sent only once (and if the URL changes).
+
+Monitored miners:
+🟠 gold — 192.0.2.20
+
+Message format example:
+⚠️ 🟠 bitaxe-Old — non conforme : médiane 1723,7 GH/s = 95,5 % de l'attendu 1836,0 GH/s (requis ≥ 98 %) [performance_non_conform]
+💡 Hashrate stable mais sous la référence. Aucune action si stable ; consulter --status et l'historique 15 s si ça s'aggrave.
+⚙️ Setup : 875 MHz / 1200 mV | 1723 GH/s | ASIC 57 °C | VR 61 °C | 27,4 W | rail 5,12 V | 12 rejet(s)
+
+Your settings and how to change them (edit config.ini, then sudo systemctl restart bitaxe-autotune):
+• Message language: en — key `alert_language` in [global] (`fr` or `en`)
+• Minimum level sent: warn — key `alert_min_level` (`info`, `warn`, `error`, `critical`)
+• [codes] shown: shown — key `alert_show_code` (`true`/`false`)
+• Hints ("→"): shown — key `alert_show_hint` (`true`/`false`)
+• Startup message: enabled — key `notify_on_start` (`true`/`false`)
+• gold prefix: 🟠 — key `alert_prefix` in [miner.gold]
+• Anti-spam: minimum repeat of the same alert: 3600 s — key `alert_repeat_s`
+• Zombie threshold: 600 s — key `zombie_after_s`
+
+=== startup_banner ===
+ℹ️ bitaxe-autotune 2.4.4 started — 1 miners monitored
+🟠: http://192.0.2.20 — 800 MHz / 1200 mV, mode climb
+⚠️ 🟠 gold [prefix_duplicate]
+→ Two miners share the same alert_prefix: fix it in config.ini so alerts are not attributed to the wrong card.

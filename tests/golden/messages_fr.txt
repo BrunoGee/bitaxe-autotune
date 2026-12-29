@@ -1,0 +1,401 @@
+=== asic_freeze_zone ===
+ℹ️ 🟠 — ASIC 66 °C : zone de gel atteinte (≥ 1 °C), montée gelée, point tenu [asic_freeze_zone]
+⚙️ Setup : 800 MHz / 1200 mV | 1600 GH/s | ASIC 61 °C | VR 71 °C | 27.7 W | rail 4.90 V | 6 rejet(s)
+
+=== autonomy_intervention ===
+❌ 🟠 — intervention requise : protection ou shares instables au couple sûr ; réseau sain (ping 1, WiFi 1 dBm, uptime 27 s) [autonomy_intervention]
+💡 Le tuning reste bloqué pour éviter une boucle. Inspecter (--status, journal, AxeOS) puis redémarrer le service.
+⚙️ Setup : 800 MHz / 1200 mV | 1600 GH/s | ASIC 61 °C | VR 71 °C | 27.7 W | rail 4.90 V | 6 rejet(s)
+
+=== autonomy_resumed ===
+ℹ️ 🟠 — récupération terminée : le tuning reprend sur une nouvelle référence [autonomy_resumed]
+⚙️ Setup : 800 MHz / 1200 mV | 1600 GH/s | ASIC 61 °C | VR 71 °C | 27.7 W | rail 4.90 V | 6 rejet(s)
+
+=== autonomy_safe ===
+⚠️ 🟠 — récupération autonome : retour au couple sûr validé 800 MHz / 1200 mV [autonomy_safe]
+💡 Retour protecteur au couple validé. Le tuning reprend après stabilité.
+⚙️ Setup : 800 MHz / 1200 mV | 1600 GH/s | ASIC 61 °C | VR 71 °C | 27.7 W | rail 4.90 V | 6 rejet(s)
+
+=== autonomy_safe_failed ===
+❌ 🟠 — échec : couple sûr validé 800 MHz / 1200 mV non appliqué [autonomy_safe_failed]
+💡 Le PATCH du couple sûr a échoué : vérifier la carte (AxeOS, réseau) ; intervention avant reprise.
+⚙️ Setup : 800 MHz / 1200 mV | 1600 GH/s | ASIC 61 °C | VR 71 °C | 27.7 W | rail 4.90 V | 6 rejet(s)
+
+=== climb_floor ===
+❌ 🟠 — plancher de montée atteint [climb_floor]
+💡 Le tuner ne trouve pas mieux au-dessus : il tient le point. Normal en fin de montée.
+⚙️ Setup : 800 MHz / 1200 mV | 1600 GH/s | ASIC 61 °C | VR 71 °C | 27.7 W | rail 4.90 V | 6 rejet(s)
+
+=== cores_recovered ===
+ℹ️ 🟠 — tous les cœurs minent à nouveau (sensor fault) [cores_recovered]
+⚙️ Setup : 800 MHz / 1200 mV | 1600 GH/s | ASIC 61 °C | VR 71 °C | 27.7 W | rail 4.90 V | 6 rejet(s)
+
+=== curve_divergence ===
+⚠️ 🟠 — divergence de courbe apprise [curve_divergence]
+💡 La courbe apprise s'écarte des mesures : elle sera réapprise. Surveiller le tuning.
+⚙️ Setup : 800 MHz / 1200 mV | 1600 GH/s | ASIC 61 °C | VR 71 °C | 27.7 W | rail 4.90 V | 6 rejet(s)
+
+=== curve_mac_conflict ===
+❌ 🟠 — conflit de courbe : gold.json est liée à la carte …7A10 mais ce mineur est …1 ; rien n'a été écrasé, courbe désactivée pour la session (renommer le mineur ou le fichier) [curve_mac_conflict]
+💡 Deux cartes partagent un nom de courbe : renommer le mineur ou le fichier de courbe pour les séparer.
+⚙️ Setup : 800 MHz / 1200 mV | 1600 GH/s | ASIC 61 °C | VR 71 °C | 27.7 W | rail 4.90 V | 6 rejet(s)
+
+=== curve_renamed ===
+ℹ️ 🟠 — courbe apprise renommée de 2.4.4 vers 2.5.0 (mineur renommé), données conservées [curve_renamed]
+⚙️ Setup : 800 MHz / 1200 mV | 1600 GH/s | ASIC 61 °C | VR 71 °C | 27.7 W | rail 4.90 V | 6 rejet(s)
+
+=== daemon_started ===
+ℹ️ 🟠 — démarré [daemon_started]
+⚙️ Setup : 800 MHz / 1200 mV | 1600 GH/s | ASIC 61 °C | VR 71 °C | 27.7 W | rail 4.90 V | 6 rejet(s)
+
+=== efficiency_accept ===
+ℹ️ 🟠 — point d'efficacité accepté : 2.4.4 → 2.5.0 J/TH [efficiency_accept]
+⚙️ Setup : 800 MHz / 1200 mV | 1600 GH/s | ASIC 61 °C | VR 71 °C | 27.7 W | rail 4.90 V | 6 rejet(s)
+
+=== efficiency_apply_failed ===
+❌ 🟠 — échec d'application de 800 MHz / 1200 mV : sensor fault [efficiency_apply_failed]
+💡 Le PATCH a échoué : vérifier la carte puis redémarrer le service après inspection.
+⚙️ Setup : 800 MHz / 1200 mV | 1600 GH/s | ASIC 61 °C | VR 71 °C | 27.7 W | rail 4.90 V | 6 rejet(s)
+
+=== efficiency_baseline ===
+ℹ️ 🟠 — référence d'efficacité : 17.1 J/TH à 800 MHz / 1200 mV [efficiency_baseline]
+⚙️ Setup : 800 MHz / 1200 mV | 1600 GH/s | ASIC 61 °C | VR 71 °C | 27.7 W | rail 4.90 V | 6 rejet(s)
+
+=== efficiency_ceiling ===
+⚠️ 🟠 — plafond d'efficacité dépassé : 17.1 J/TH > 1 J/TH [efficiency_ceiling]
+💡 Le point dépasse le plafond J/TH configuré : le tuner revient au meilleur point.
+⚙️ Setup : 800 MHz / 1200 mV | 1600 GH/s | ASIC 61 °C | VR 71 °C | 27.7 W | rail 4.90 V | 6 rejet(s)
+
+=== efficiency_ceiling_ok ===
+ℹ️ 🟠 — plafond d'efficacité atteint : 17.1 J/TH ≤ 1 J/TH [efficiency_ceiling_ok]
+⚙️ Setup : 800 MHz / 1200 mV | 1600 GH/s | ASIC 61 °C | VR 71 °C | 27.7 W | rail 4.90 V | 6 rejet(s)
+
+=== efficiency_hold ===
+ℹ️ 🟠 — recherche d'efficacité en pause à 800 MHz / 1200 mV (17.1 J/TH) : sensor fault [efficiency_hold]
+⚙️ Setup : 800 MHz / 1200 mV | 1600 GH/s | ASIC 61 °C | VR 71 °C | 27.7 W | rail 4.90 V | 6 rejet(s)
+
+=== efficiency_range ===
+⚠️ 🟠 — couple hors bornes d'efficacité (sensor fault) : optimisation en pause [efficiency_range]
+💡 Le couple appliqué sort des bornes configurées : vérifier les limites dans config.ini.
+⚙️ Setup : 800 MHz / 1200 mV | 1600 GH/s | ASIC 61 °C | VR 71 °C | 27.7 W | rail 4.90 V | 6 rejet(s)
+
+=== efficiency_sensor_fault ===
+ℹ️ 🟠 — mesure d'efficacité invalide (1) : tuning en pause [efficiency_sensor_fault]
+⚙️ Setup : 800 MHz / 1200 mV | 1600 GH/s | ASIC 61 °C | VR 71 °C | 27.7 W | rail 4.90 V | 6 rejet(s)
+
+=== efficiency_unstable ===
+⚠️ 🟠 — référence d'efficacité instable à 800 MHz / 1200 mV : repartir d'un couple stable [efficiency_unstable]
+💡 Le point mesuré n'est pas stable : le tuner marque le couple instable et attend.
+⚙️ Setup : 800 MHz / 1200 mV | 1600 GH/s | ASIC 61 °C | VR 71 °C | 27.7 W | rail 4.90 V | 6 rejet(s)
+
+=== firmware_updated ===
+ℹ️ 🟠 — ESP-Miner mis à jour : 2.4.4 → 2.5.0 [firmware_updated]
+⚙️ Setup : 800 MHz / 1200 mV | 1600 GH/s | ASIC 61 °C | VR 71 °C | 27.7 W | rail 4.90 V | 6 rejet(s)
+
+=== hang ===
+❌ 🟠 — carte figée : hashrate bloqué à 1600 GH/s, redémarrage du mineur [hang]
+💡 Redémarrage demandé par le watchdog. Si ça se répète, vérifier alimentation et température.
+⚙️ Setup : 800 MHz / 1200 mV | 1600 GH/s | ASIC 61 °C | VR 71 °C | 27.7 W | rail 4.90 V | 6 rejet(s)
+
+=== hang_restart_failed ===
+❌ 🟠 — carte figée à 1600 GH/s mais la demande de redémarrage a échoué : le détecteur reste armé et réessaiera [hang_restart_failed]
+💡 Le POST de redémarrage a échoué : vérifier la page AxeOS et le réseau ; le détecteur de gel réessaiera au prochain cycle.
+⚙️ Setup : 800 MHz / 1200 mV | 1600 GH/s | ASIC 61 °C | VR 71 °C | 27.7 W | rail 4.90 V | 6 rejet(s)
+
+=== hashrate_restart_failed ===
+🚨 🟠 — panne de hashrate confirmée mais le redémarrage a échoué : de nouvelles confirmations seront requises avant une nouvelle tentative [hashrate_restart_failed]
+💡 La demande de redémarrage API a échoué : vérifier la page AxeOS et le réseau ; power-cycle si la carte est bloquée.
+⚙️ Setup : 800 MHz / 1200 mV | 1600 GH/s | ASIC 61 °C | VR 71 °C | 27.7 W | rail 4.90 V | 6 rejet(s)
+
+=== input_voltage ===
+❌ 🟠 — rail 5 V hors plage (1200 V) : recul protecteur appliqué [input_voltage]
+💡 Le tuner a déjà reculé. Vérifier bornier/câble d'alim et tension au multimètre ; power-cycle seulement si ça se répète.
+⚙️ Setup : 800 MHz / 1200 mV | 1600 GH/s | ASIC 61 °C | VR 71 °C | 27.7 W | rail 4.90 V | 6 rejet(s)
+
+=== input_voltage_margin ===
+⚠️ 🟠 — rail 5 V à 1200 V, à 0.02 V du minimum 4.8 V : recul silencieux [input_voltage_margin]
+💡 Marge douce du rail : le tuner recule avant le plafond dur. Vérifier l'alimentation si ça se répète.
+⚙️ Setup : 800 MHz / 1200 mV | 1600 GH/s | ASIC 61 °C | VR 71 °C | 27.7 W | rail 4.90 V | 6 rejet(s)
+
+=== low_hashrate ===
+⚠️ 🟠 — hashrate bas : 1600 GH/s contre 1836 GH/s attendus (95.5 %) depuis 3 vérifications, tuning en pause [low_hashrate]
+💡 Le hashrate est sous le seuil : le tuner attend la confirmation avant d'agir.
+⚙️ Setup : 800 MHz / 1200 mV | 1600 GH/s | ASIC 61 °C | VR 71 °C | 27.7 W | rail 4.90 V | 6 rejet(s)
+
+=== low_hashrate_persist ===
+🚨 🟠 — hashrate 1600 GH/s contre 1836 GH/s attendus (95.5 %) depuis 3 vérifications : redémarrage suspendu (90 s restants), inspection conseillée [low_hashrate_persist]
+💡 Le redémarrage automatique est en cooldown : inspecter la carte (AxeOS, alimentation, température).
+⚙️ Setup : 800 MHz / 1200 mV | 1600 GH/s | ASIC 61 °C | VR 71 °C | 27.7 W | rail 4.90 V | 6 rejet(s)
+
+=== low_hashrate_restart ===
+❌ 🟠 — hashrate 1600 GH/s contre 1836 GH/s attendus (95.5 %) depuis 3 vérifications : redémarrage du mineur [low_hashrate_restart]
+💡 Panne confirmée : le daemon redémarre la carte via l'API. Surveiller la reprise (post_restart_restore).
+⚙️ Setup : 800 MHz / 1200 mV | 1600 GH/s | ASIC 61 °C | VR 71 °C | 27.7 W | rail 4.90 V | 6 rejet(s)
+
+=== miner_zombie ===
+🚨 🟠 — injoignable depuis 1 s : redémarrages API épuisés, power-cycle physique requis [miner_zombie]
+💡 Power-cycle PHYSIQUE requis : débrancher l'alim USB-C 10 s, rebrancher, ~1 min de boot.
+⚙️ Setup : 800 MHz / 1200 mV | 1600 GH/s | ASIC 61 °C | VR 71 °C | 27.7 W | rail 4.90 V | 6 rejet(s)
+
+=== overpower ===
+❌ 🟠 — plafond de puissance dépassé (40 W) : recul de fréquence [overpower]
+💡 Recul appliqué. Vérifier l'alimentation (rail 5 V) et le réglage de puissance.
+⚙️ Setup : 800 MHz / 1200 mV | 1600 GH/s | ASIC 61 °C | VR 71 °C | 27.7 W | rail 4.90 V | 6 rejet(s)
+
+=== overpower_margin ===
+⚠️ 🟠 — puissance 40 W, à 0.02 W du plafond 1 W : recul de fréquence [overpower_margin]
+💡 Marge douce de puissance : le tuner recule avant le plafond dur. Surveiller l'alimentation.
+⚙️ Setup : 800 MHz / 1200 mV | 1600 GH/s | ASIC 61 °C | VR 71 °C | 27.7 W | rail 4.90 V | 6 rejet(s)
+
+=== overtemp ===
+🚨 🟠 — plafond dur ASIC dépassé (66 °C) : recul en cascade appliqué [overtemp]
+💡 Recul en cascade appliqué. Vérifier ventilateur et flux d'air.
+⚙️ Setup : 800 MHz / 1200 mV | 1600 GH/s | ASIC 61 °C | VR 71 °C | 27.7 W | rail 4.90 V | 6 rejet(s)
+
+=== overtemp_margin ===
+⚠️ 🟠 — marge de température ASIC atteinte [overtemp_margin]
+💡 Le tuner recule avant le plafond dur. Vérifier le refroidissement.
+⚙️ Setup : 800 MHz / 1200 mV | 1600 GH/s | ASIC 61 °C | VR 71 °C | 27.7 W | rail 4.90 V | 6 rejet(s)
+
+=== performance_accept ===
+ℹ️ 🟠 — sonde acceptée : 1 GH/s de moyenne sur 1 échantillons (1) [performance_accept]
+⚙️ Setup : 800 MHz / 1200 mV | 1600 GH/s | ASIC 61 °C | VR 71 °C | 27.7 W | rail 4.90 V | 6 rejet(s)
+
+=== performance_apply_failed ===
+❌ 🟠 — échec d'application de 800 MHz / 1200 mV (1) : tuning automatique bloqué [performance_apply_failed]
+💡 Le PATCH a échoué : vérifier la carte (page AxeOS, réseau) puis redémarrer le service après inspection.
+⚙️ Setup : 800 MHz / 1200 mV | 1600 GH/s | ASIC 61 °C | VR 71 °C | 27.7 W | rail 4.90 V | 6 rejet(s)
+
+=== performance_baseline ===
+ℹ️ 🟠 — référence établie : 1 GH/s de moyenne sur 1 échantillons (1) [performance_baseline]
+⚙️ Setup : 800 MHz / 1200 mV | 1600 GH/s | ASIC 61 °C | VR 71 °C | 27.7 W | rail 4.90 V | 6 rejet(s)
+
+=== performance_collapse ===
+🚨 🟠 — effondrement : médiane 1723.7 GH/s = 95.5 % de l'attendu 1836 GH/s sans rejets (cœurs silencieux ou undervolt suspectés) [performance_collapse]
+💡 Urgence : vérifier que la carte mine (AxeOS), le refroidissement et l'alimentation ; power-cycle physique si injoignable.
+⚙️ Setup : 800 MHz / 1200 mV | 1600 GH/s | ASIC 61 °C | VR 71 °C | 27.7 W | rail 4.90 V | 6 rejet(s)
+
+=== performance_incomparable ===
+⚠️ 🟠 — mesures incomparables (source ou durée) : candidat 1 contre référence 1, montée bloquée en attente de récupération [performance_incomparable]
+💡 La fenêtre mesurée n'est pas comparable à la référence. Le tuner attend une fenêtre saine avant de reprendre.
+⚙️ Setup : 800 MHz / 1200 mV | 1600 GH/s | ASIC 61 °C | VR 71 °C | 27.7 W | rail 4.90 V | 6 rejet(s)
+
+=== performance_non_conform ===
+⚠️ 🟠 — non conforme : médiane 1723.7 GH/s = 95.5 % de l'attendu 1836 GH/s (requis ≥ 98 %) [performance_non_conform]
+💡 Hashrate stable mais sous la référence. Aucune action si stable ; consulter --status et l'historique 15 s si ça s'aggrave.
+⚙️ Setup : 800 MHz / 1200 mV | 1600 GH/s | ASIC 61 °C | VR 71 °C | 27.7 W | rail 4.90 V | 6 rejet(s)
+
+=== performance_pair_hold ===
+❌ 🟠 — AxeOS rapporte 800 MHz / 1200 mV au lieu de 1 / 1 depuis 3 lectures consécutives : tuning automatique SUSPENDU jusqu'à ce que la carte revienne au couple cible (ou qu'une enveloppe validée adopte le couple externe) [performance_pair_hold]
+💡 La carte n'enregistre pas le couple demandé (firmware en surchauffe, point réduit persisté ?) : inspection recommandée.
+⚙️ Setup : 800 MHz / 1200 mV | 1600 GH/s | ASIC 61 °C | VR 71 °C | 27.7 W | rail 4.90 V | 6 rejet(s)
+
+=== performance_pair_mismatch ===
+⚠️ 🟠 — AxeOS rapporte 800 MHz / 1200 mV au lieu de la cible 1 / 1 : fenêtre invalidée, tuning en pause [performance_pair_mismatch]
+💡 La carte n'a pas enregistré le couple demandé : vérifier la page AxeOS (réglages appliqués) avant de reprendre.
+⚙️ Setup : 800 MHz / 1200 mV | 1600 GH/s | ASIC 61 °C | VR 71 °C | 27.7 W | rail 4.90 V | 6 rejet(s)
+
+=== performance_pair_resumed ===
+ℹ️ 🟠 — AxeOS roule à nouveau le couple cible (800 MHz / 1200 mV) : tuning automatique repris [performance_pair_resumed]
+⚙️ Setup : 800 MHz / 1200 mV | 1600 GH/s | ASIC 61 °C | VR 71 °C | 27.7 W | rail 4.90 V | 6 rejet(s)
+
+=== performance_reject ===
+ℹ️ 🟠 — sonde rejetée : moyenne 1 GH/s contre le meilleur 1 GH/s (requis ≥ 98 GH/s) [performance_reject]
+⚙️ Setup : 800 MHz / 1200 mV | 1600 GH/s | ASIC 61 °C | VR 71 °C | 27.7 W | rail 4.90 V | 6 rejet(s)
+
+=== performance_restored_hold ===
+⚠️ 🟠 — meilleur couple re-mesuré à 1 GH/s : sensor fault [performance_restored_hold]
+💡 Retour au dernier couple conforme vérifié. Le tuning reprend après stabilisation.
+⚙️ Setup : 800 MHz / 1200 mV | 1600 GH/s | ASIC 61 °C | VR 71 °C | 27.7 W | rail 4.90 V | 6 rejet(s)
+
+=== performance_unstable ===
+⚠️ 🟠 — point instable : sensor fault, montée bloquée [performance_unstable]
+💡 Le couple tenu n'est pas stable : le tuner bloque la montée le temps du diagnostic.
+⚙️ Setup : 800 MHz / 1200 mV | 1600 GH/s | ASIC 61 °C | VR 71 °C | 27.7 W | rail 4.90 V | 6 rejet(s)
+
+=== post_restart_healthy ===
+ℹ️ 🟠 — 3 mesures saines après redémarrage à 1600 GH/s : reprise possible après l'intervalle de montée [post_restart_healthy]
+⚙️ Setup : 800 MHz / 1200 mV | 1600 GH/s | ASIC 61 °C | VR 71 °C | 27.7 W | rail 4.90 V | 6 rejet(s)
+
+=== post_restart_pair_invalid ===
+⚠️ 🟠 — AxeOS ne rapporte aucun couple valide après redémarrage : tuning toujours bloqué [post_restart_pair_invalid]
+💡 Attendre que la carte finisse de booter ; si ça persiste, inspecter la page AxeOS.
+⚙️ Setup : 800 MHz / 1200 mV | 1600 GH/s | ASIC 61 °C | VR 71 °C | 27.7 W | rail 4.90 V | 6 rejet(s)
+
+=== post_restart_pair_mismatch ===
+⚠️ 🟠 — AxeOS rapporte 800 MHz / 1200 mV au lieu de 1 / 1 : restauration et tuning bloqué [post_restart_pair_mismatch]
+💡 La carte n'a pas enregistré le couple demandé : le tuner restaure et garde le tuning bloqué.
+⚙️ Setup : 800 MHz / 1200 mV | 1600 GH/s | ASIC 61 °C | VR 71 °C | 27.7 W | rail 4.90 V | 6 rejet(s)
+
+=== post_restart_restore ===
+ℹ️ 🟠 — couple de départ restauré (800 MHz / 1200 mV) : attente de mesures saines [post_restart_restore]
+⚙️ Setup : 800 MHz / 1200 mV | 1600 GH/s | ASIC 61 °C | VR 71 °C | 27.7 W | rail 4.90 V | 6 rejet(s)
+
+=== post_restart_restore_failed ===
+❌ 🟠 — échec de restauration du couple 800 MHz / 1200 mV après redémarrage : nouvelle tentative, tuning bloqué [post_restart_restore_failed]
+💡 Le couple de départ n'a pas pu être réappliqué : vérifier la page AxeOS.
+⚙️ Setup : 800 MHz / 1200 mV | 1600 GH/s | ASIC 61 °C | VR 71 °C | 27.7 W | rail 4.90 V | 6 rejet(s)
+
+=== prefix_duplicate ===
+⚠️ 🟠 — préfixe dupliqué dans la flotte [prefix_duplicate]
+💡 Deux mineurs partagent le même alert_prefix : corrigez-le dans config.ini pour éviter les alertes attribuées à la mauvaise carte.
+⚙️ Setup : 800 MHz / 1200 mV | 1600 GH/s | ASIC 61 °C | VR 71 °C | 27.7 W | rail 4.90 V | 6 rejet(s)
+
+=== rail_limited ===
+⚠️ 🟠 — mémoire rail-limited active [rail_limited]
+💡 Après un recul rail, les hautes fréquences sont bloquées pendant rail_cooldown_s. Laissez le rail remonter avant de forcer.
+⚙️ Setup : 800 MHz / 1200 mV | 1600 GH/s | ASIC 61 °C | VR 71 °C | 27.7 W | rail 4.90 V | 6 rejet(s)
+
+=== reject_rate ===
+⚠️ 🟠 — 1 % de parts rejetées sur 3 intervalles consécutifs (dernier 1/1) : undervolt probable à 800 MHz [reject_rate]
+💡 Couple instable : le tuner suit la procédure anti-rejets. Surveiller la conformité.
+⚙️ Setup : 800 MHz / 1200 mV | 1600 GH/s | ASIC 61 °C | VR 71 °C | 27.7 W | rail 4.90 V | 6 rejet(s)
+
+=== restart_not_confirmed ===
+⚠️ 🟠 — redémarrage demandé il y a 1 s mais jamais observé (uptime inchangé) : reprise du tuning sans attente de restauration [restart_not_confirmed]
+💡 Le firmware n'a pas redémarré malgré un POST accepté : vérifier la page AxeOS ; le tuner ne reste pas bloqué pour autant.
+⚙️ Setup : 800 MHz / 1200 mV | 1600 GH/s | ASIC 61 °C | VR 71 °C | 27.7 W | rail 4.90 V | 6 rejet(s)
+
+=== safe_mode ===
+⚠️ 🟠 — couple sûr appliqué : 800 MHz / 1200 mV (sensor fault) [safe_mode]
+💡 Le tuner est revenu à un couple sûr. Voir le motif entre parenthèses.
+⚙️ Setup : 800 MHz / 1200 mV | 1600 GH/s | ASIC 61 °C | VR 71 °C | 27.7 W | rail 4.90 V | 6 rejet(s)
+
+=== safe_mode_failed ===
+🚨 🟠 — échec : couple sûr 800 MHz / 1200 mV non appliqué (sensor fault) [safe_mode_failed]
+💡 Le retour au couple sûr a échoué : vérifier la carte puis redémarrer le service après inspection.
+⚙️ Setup : 800 MHz / 1200 mV | 1600 GH/s | ASIC 61 °C | VR 71 °C | 27.7 W | rail 4.90 V | 6 rejet(s)
+
+=== sensor_fault ===
+❌ 🟠 — capteur de température illisible (1) : tuning gelé jusqu'à ce que le capteur réponde [sensor_fault]
+💡 Capteur illisible. Vérifier la sonde et le câblage ; ne pas monter en fréquence tant que la mesure est fausse.
+⚙️ Setup : 800 MHz / 1200 mV | 1600 GH/s | ASIC 61 °C | VR 71 °C | 27.7 W | rail 4.90 V | 6 rejet(s)
+
+=== silent_cores ===
+⚠️ 🟠 — cœurs silencieux : sensor fault, recul de fréquence (1/900) [silent_cores]
+💡 Backoff de fréquence appliqué. Si persistant, inspecter la carte.
+⚙️ Setup : 800 MHz / 1200 mV | 1600 GH/s | ASIC 61 °C | VR 71 °C | 27.7 W | rail 4.90 V | 6 rejet(s)
+
+=== silent_cores_backoff_failed ===
+❌ 🟠 — sensor fault : le PATCH de recul de fréquence a échoué ; preuves et budget conservés, nouvel essai à la prochaine lecture [silent_cores_backoff_failed]
+💡 Le recul protecteur n'a pas pu être appliqué : vérifier la page AxeOS ; le watcher réessaiera sans consommer de budget.
+⚙️ Setup : 800 MHz / 1200 mV | 1600 GH/s | ASIC 61 °C | VR 71 °C | 27.7 W | rail 4.90 V | 6 rejet(s)
+
+=== silent_cores_persist ===
+🚨 🟠 — sensor fault après 900 reculs : maintien à 800 MHz, inspection nécessaire [silent_cores_persist]
+💡 Cœurs silencieux persistants : inspection matérielle conseillée (refroidissement, alimentation, carte).
+⚙️ Setup : 800 MHz / 1200 mV | 1600 GH/s | ASIC 61 °C | VR 71 °C | 27.7 W | rail 4.90 V | 6 rejet(s)
+
+=== silent_cores_restart ===
+🚨 🟠 — sensor fault après 900 reculs : redémarrage du mineur [silent_cores_restart]
+💡 Les reculs de fréquence n'ont pas suffi : redémarrage API de la carte.
+⚙️ Setup : 800 MHz / 1200 mV | 1600 GH/s | ASIC 61 °C | VR 71 °C | 27.7 W | rail 4.90 V | 6 rejet(s)
+
+=== silent_cores_restart_failed ===
+❌ 🟠 — sensor fault : la demande de redémarrage a échoué ; cooldown non armé, nouvel essai quand l'API répondra [silent_cores_restart_failed]
+💡 Le POST de redémarrage a échoué : vérifier la page AxeOS et le réseau ; aucun cooldown n'a été armé.
+⚙️ Setup : 800 MHz / 1200 mV | 1600 GH/s | ASIC 61 °C | VR 71 °C | 27.7 W | rail 4.90 V | 6 rejet(s)
+
+=== silent_domains ===
+⚠️ 🟠 — domaine(s) ASIC à zéro depuis 3 vérifications, tuning en pause [silent_domains]
+💡 Un domaine de l'ASIC ne hashe plus : le tuner attend la confirmation avant d'agir.
+⚙️ Setup : 800 MHz / 1200 mV | 1600 GH/s | ASIC 61 °C | VR 71 °C | 27.7 W | rail 4.90 V | 6 rejet(s)
+
+=== silent_domains_persist ===
+🚨 🟠 — domaine(s) ASIC à zéro depuis 3 vérifications : redémarrage suspendu (90 s restants), inspection conseillée [silent_domains_persist]
+💡 Le redémarrage automatique est en cooldown : inspecter la carte (AxeOS, alimentation).
+⚙️ Setup : 800 MHz / 1200 mV | 1600 GH/s | ASIC 61 °C | VR 71 °C | 27.7 W | rail 4.90 V | 6 rejet(s)
+
+=== silent_domains_restart ===
+❌ 🟠 — domaine(s) ASIC à zéro depuis 3 vérifications : redémarrage du mineur [silent_domains_restart]
+💡 Bug connu des domaines BM1370 silencieux (AxeOS) : le daemon redémarre la carte via l'API.
+⚙️ Setup : 800 MHz / 1200 mV | 1600 GH/s | ASIC 61 °C | VR 71 °C | 27.7 W | rail 4.90 V | 6 rejet(s)
+
+=== tuner_died ===
+❌ 🟠 — fil de tuning mort : le daemon continue pour les autres mineurs [tuner_died]
+💡 Le daemon tourne encore pour les autres mineurs. Redémarrer le service après diagnostic.
+⚙️ Setup : 800 MHz / 1200 mV | 1600 GH/s | ASIC 61 °C | VR 71 °C | 27.7 W | rail 4.90 V | 6 rejet(s)
+
+=== tuner_updated ===
+ℹ️ 🟠 — tuner mis à jour : 2.4.4 → 2.5.0 [tuner_updated]
+⚙️ Setup : 800 MHz / 1200 mV | 1600 GH/s | ASIC 61 °C | VR 71 °C | 27.7 W | rail 4.90 V | 6 rejet(s)
+
+=== unreachable ===
+❌ 🟠 — carte injoignable (1 échecs API consécutifs) [unreachable]
+💡 Vérifier alimentation, Wi-Fi et page AxeOS. Si ça dure, voir l'alerte miner_zombie (power-cycle physique).
+⚙️ Setup : 800 MHz / 1200 mV | 1600 GH/s | ASIC 61 °C | VR 71 °C | 27.7 W | rail 4.90 V | 6 rejet(s)
+
+=== unstable_floor ===
+⚠️ 🟠 — plancher instable [unstable_floor]
+💡 Le point bas n'est pas stable : le tuner reste au plancher le temps du diagnostic.
+⚙️ Setup : 800 MHz / 1200 mV | 1600 GH/s | ASIC 61 °C | VR 71 °C | 27.7 W | rail 4.90 V | 6 rejet(s)
+
+=== validated_range ===
+⚠️ 🟠 — plage validée : preset sûr appliqué (sensor fault) [validated_range]
+💡 La carte est revenue dans sa plage validée. Vérifier le preset appliqué dans AxeOS.
+⚙️ Setup : 800 MHz / 1200 mV | 1600 GH/s | ASIC 61 °C | VR 71 °C | 27.7 W | rail 4.90 V | 6 rejet(s)
+
+=== vr_anti_oscillation ===
+⚠️ 🟠 — 3 reculs VR depuis 800 MHz / 1200 mV en 1 min : palier bas maintenu 1 h (anti-oscillation) [vr_anti_oscillation]
+💡 Le VR oscille entre deux paliers : le tuner tient le palier bas le temps du cooldown.
+⚙️ Setup : 800 MHz / 1200 mV | 1600 GH/s | ASIC 61 °C | VR 71 °C | 27.7 W | rail 4.90 V | 6 rejet(s)
+
+=== vr_freeze_zone ===
+ℹ️ 🟠 — VR 66 °C : zone de gel atteinte (≥ 1 °C), montée gelée, point tenu [vr_freeze_zone]
+⚙️ Setup : 800 MHz / 1200 mV | 1600 GH/s | ASIC 61 °C | VR 71 °C | 27.7 W | rail 4.90 V | 6 rejet(s)
+
+=== vr_overtemp ===
+🚨 🟠 — plafond dur VR dépassé (66 °C) : recul immédiat [vr_overtemp]
+💡 Recul immédiat en cascade. Vérifier le régulateur et son refroidissement.
+⚙️ Setup : 800 MHz / 1200 mV | 1600 GH/s | ASIC 61 °C | VR 71 °C | 27.7 W | rail 4.90 V | 6 rejet(s)
+
+=== vr_overtemp_margin ===
+⚠️ 🟠 — marge de température VR atteinte [vr_overtemp_margin]
+💡 Le tuner recule avant le plafond dur. Vérifier le refroidissement du VR.
+⚙️ Setup : 800 MHz / 1200 mV | 1600 GH/s | ASIC 61 °C | VR 71 °C | 27.7 W | rail 4.90 V | 6 rejet(s)
+
+=== vr_resume ===
+ℹ️ 🟠 — VR redescendu sous 1 °C depuis 1 min : la montée reprend sur une nouvelle référence [vr_resume]
+⚙️ Setup : 800 MHz / 1200 mV | 1600 GH/s | ASIC 61 °C | VR 71 °C | 27.7 W | rail 4.90 V | 6 rejet(s)
+
+=== webhook_unhealthy ===
+❌ 🟠 — webhook défaillant (5 échecs consécutifs) [webhook_unhealthy]
+💡 Les alertes ne partent plus. Vérifier l'URL, le bot et la connectivité ; voir --status.
+⚙️ Setup : 800 MHz / 1200 mV | 1600 GH/s | ASIC 61 °C | VR 71 °C | 27.7 W | rail 4.90 V | 6 rejet(s)
+
+=== welcome ===
+ℹ️ 🟠 — webhook opérationnel [welcome]
+⚙️ Setup : 800 MHz / 1200 mV | 1600 GH/s | ASIC 61 °C | VR 71 °C | 27.7 W | rail 4.90 V | 6 rejet(s)
+
+=== performance_non_conform@probe ===
+⚠️ 🟠 — sonde 825 MHz / 1200 mV : non conforme : médiane 1723.7 GH/s = 95.5 % de l'attendu 1836 GH/s (requis ≥ 98 %) [performance_non_conform]
+💡 Hashrate stable mais sous la référence. Aucune action si stable ; consulter --status et l'historique 15 s si ça s'aggrave.
+⚙️ Setup : 800 MHz / 1200 mV | 1600 GH/s | ASIC 61 °C | VR 71 °C | 27.7 W | rail 4.90 V | 6 rejet(s)
+
+=== welcome ===
+bitaxe-autotune 2.4.4 — webhook opérationnel
+Ce message n'est envoyé qu'une fois (et si l'URL change).
+
+Mineurs surveillés :
+🟠 gold — 192.0.2.20
+
+Exemple de format :
+⚠️ 🟠 bitaxe-Old — non conforme : médiane 1723,7 GH/s = 95,5 % de l'attendu 1836,0 GH/s (requis ≥ 98 %) [performance_non_conform]
+💡 Hashrate stable mais sous la référence. Aucune action si stable ; consulter --status et l'historique 15 s si ça s'aggrave.
+⚙️ Setup : 875 MHz / 1200 mV | 1723 GH/s | ASIC 57 °C | VR 61 °C | 27,4 W | rail 5,12 V | 12 rejet(s)
+
+Vos réglages et comment les modifier (fichier config.ini, puis sudo systemctl restart bitaxe-autotune) :
+• Langue des messages : fr — clé `alert_language` dans [global] (`fr` ou `en`)
+• Niveau minimum envoyé : warn — clé `alert_min_level` (`info`, `warn`, `error`, `critical`)
+• Codes [entre crochets] : affichés — clé `alert_show_code` (`true`/`false`)
+• Indices « → » : affichés — clé `alert_show_hint` (`true`/`false`)
+• Message de démarrage : activé — clé `notify_on_start` (`true`/`false`)
+• Préfixe de gold : 🟠 — clé `alert_prefix` dans [miner.gold]
+• Anti-spam : répétition minimale d'une même alerte : 3600 s — clé `alert_repeat_s`
+• Seuil carte zombie : 600 s — clé `zombie_after_s`
+
+=== startup_banner ===
+ℹ️ bitaxe-autotune 2.4.4 démarré — 1 mineurs surveillés
+🟠 : http://192.0.2.20 — 800 MHz / 1200 mV, mode climb
+⚠️ 🟠 gold [prefix_duplicate]
+→ Deux mineurs partagent le même alert_prefix : corrigez-le dans config.ini pour éviter les alertes attribuées à la mauvaise carte.

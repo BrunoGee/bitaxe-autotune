@@ -1,0 +1,10 @@
+{
+  "kind": "derived",
+  "source": "GET /api/system/info",
+  "miner": "old",
+  "response": {
+    "status": 200,
+    "body": "[1, 2, 3]"
+  },
+  "note": "A 200 whose body is not a JSON object is not valid telemetry (R2-7/R2-8): get_info must return None."
+}

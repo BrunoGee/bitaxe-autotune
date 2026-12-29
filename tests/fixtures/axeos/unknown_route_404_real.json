@@ -1,0 +1,14 @@
+{
+  "kind": "real",
+  "source": "PATCH /api/system/info",
+  "miner": "both",
+  "firmware": "v2.15.4 (AxeOS Unified)",
+  "captured_at": "2026-12-29T18:32:30+01:00",
+  "request": {
+    "method": "PATCH",
+    "path": "/api/system/info",
+    "payload": {}
+  },
+  "response": {"status": 404, "body": "{\"error\":\"unknown route\"}"},
+  "note": "Both miners answered identically. The route does not exist on this firmware generation: nothing is applied. This is the body the client detects with the 'unknown route' marker."
+}
