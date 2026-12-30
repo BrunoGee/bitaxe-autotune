@@ -190,8 +190,8 @@ def make_core_tuner(**cw):
 
 class TestVersionCatalog(unittest.TestCase):
 
-    def test_package_version_is_244(self):
-        self.assertEqual(bitaxe_autotune.__version__, "2.4.4")
+    def test_package_version_is_245(self):
+        self.assertEqual(bitaxe_autotune.__version__, "2.4.5")
 
     def test_new_codes_exist_in_both_catalogs_with_levels(self):
         expected = {"restart_not_confirmed": "WARN",

@@ -328,11 +328,17 @@ Le firmware protège le matériel de son propre chef, indépendamment du tuner :
   le couple cible (ou qu'une enveloppe validée adopte le couple externe).
   La télémétrie est relue à chaque cycle : une correction manuelle dans
   AxeOS reprend le réglage dans le même cycle (`performance_pair_resumed`,
-  INFO).
+  INFO). Depuis v2.4.5, des rejets de shares confirmés déclenchent aussi le
+  backoff protecteur pendant ce hold. Il utilise min(interne, rapporté) sur
+  les deux axes ; le hold n'est levé que lorsque AxeOS rapporte le nouveau
+  couple cible.
 - **Redémarrages confirmés** : un redémarrage protecteur est une REQUÊTE ;
   il est confirmé par la chute d'uptime (design B). Sans chute après
   `restart_confirm_s`, le tuner émet `restart_not_confirmed` et continue
-  le réglage.
+  le réglage. Depuis v2.4.5, une chute d'uptime sans redémarrage demandé
+  adopte le couple valide rapporté comme cible interne, sans PATCH, et
+  réinitialise les mesures. La récupération d'un redémarrage demandé garde
+  la priorité.
 - **Support firmware** : ESP-Miner v2.16.0rc0 supporte déjà l'authentification
   Basic, l'IPv6 et OTA BOOT : le client HTTP du tuner reste compatible.
 

@@ -308,10 +308,16 @@ The firmware protects the hardware on its own, independently of the tuner:
   and HELDS the automatic tuning until the miner runs the target pair again
   (or a validated envelope adopts the external pair). The telemetry is
   re-read every cycle, so a manual correction in AxeOS resumes the tuning in
-  the same cycle (`performance_pair_resumed`, INFO).
+  the same cycle (`performance_pair_resumed`, INFO). Since v2.4.5, confirmed
+  share rejections also trigger the protective backoff during this hold. It
+  uses min(internal, reported) on both axes, and the hold is released only
+  when AxeOS reports the new target pair.
 - **Confirmed restarts**: a protective restart is a REQUEST; it is confirmed
   by the uptime drop (design B). Without a drop after `restart_confirm_s`
-  the tuner raises `restart_not_confirmed` and continues tuning.
+  the tuner raises `restart_not_confirmed` and continues tuning. Since
+  v2.4.5, an uptime drop without a requested restart adopts the valid
+  reported pair as the internal target, without a PATCH, and resets the
+  measurements. Requested-restart recovery keeps priority.
 - **Firmware support**: ESP-Miner v2.16.0rc0 already supports Basic auth,
   IPv6 and OTA BOOT, so the tuner's HTTP client keeps working with it.
 

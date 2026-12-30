@@ -287,10 +287,19 @@ def main():
         print(f"phase 3 OK: frozen hashrate restart and start-pair restore "
               f"(restarts={STATE['restarts']})")
 
-        # status file written
+        # status file written. The in-memory hold is set before the file is
+        # rewritten at the end of the tuner loop: wait for the file to catch
+        # up instead of sampling it immediately (reproduced v2.4.5 E2E flake).
         spath = os.path.join(cfg["global"]["status_dir"], "sim.json")
-        with open(spath, encoding="utf-8") as fh:
-            status = json.load(fh)
+        deadline = time.monotonic() + 5
+        while True:
+            with open(spath, encoding="utf-8") as fh:
+                status = json.load(fh)
+            if status["climb_progress"]["post_restart_hold"] is True:
+                break
+            assert time.monotonic() < deadline, (
+                "status file did not reflect the post-restart hold")
+            time.sleep(0.05)
         assert status["miner"] == "sim" and "corewatch" in status
         assert status["measured"]["chip_temp_c"] == 50.0
         assert set(status["target"]) == {"frequency_mhz", "core_voltage_mv"}
