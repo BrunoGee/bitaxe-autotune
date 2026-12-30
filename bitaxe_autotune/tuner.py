@@ -1014,6 +1014,53 @@ class MinerTuner(threading.Thread):
         self._restart_requested_at = None
         self._arm_restart_recovery()
 
+    def _resync_reported_pair_after_reboot(self, info, previous_uptime,
+                                           uptime):
+        """Adopt the actual pair after an unrequested miner reboot.
+
+        No PATCH is sent: the card already runs the reported pair. A fresh
+        settle and measurement baseline are required before tuning resumes.
+        Requested-restart recovery is handled separately and never calls this
+        helper, so its configured start-pair restore keeps priority.
+        """
+        reported_f = info.get("frequency")
+        reported_v = info.get("coreVoltage")
+        if (not _finite_number(reported_f) or float(reported_f) <= 0
+                or not _finite_number(reported_v)
+                or float(reported_v) <= 0):
+            logger.warning(
+                "%s: miner rebooted (uptime %.0f s < %.0f s) but reported "
+                "no valid frequency/coreVoltage; internal target unchanged",
+                self.cfg["name"], uptime, previous_uptime)
+            return False
+        previous_pair = (self.freq, self.volt)
+        pair = (float(reported_f), float(reported_v))
+        now = time.monotonic()
+        self.freq, self.volt = pair
+        self._base_volt = pair[1]
+        self._last_reported_pair = pair
+        self._last_climb = now
+        self._pair_mismatch_hold = False
+        self._pair_mismatch_streak = 0
+        self._reset_climb_tracking()
+        self._performance_reset()
+        self._reset_efficiency()
+        self.hashrate_watchdog.note_restart(now)
+        self._hashrate_hist.clear()
+        self._last_shares = None
+        self._reject_confirm_count = 0
+        self._rejects_unstable = False
+        self._reject_outage_pending = False
+        if self.watcher:
+            self.watcher.reset()
+        logger.info(
+            "%s: unrequested miner reboot (uptime %.0f s < %.0f s); "
+            "adopted reported pair %.0f MHz / %.0f mV instead of %.0f / "
+            "%.0f, measurements reset",
+            self.cfg["name"], uptime, previous_uptime, pair[0], pair[1],
+            previous_pair[0], previous_pair[1])
+        return True
+
     def _restore_start_after_restart(self):
         """Restore the configured start pair after a protective restart.
 
@@ -1766,11 +1813,12 @@ class MinerTuner(threading.Thread):
         overlaps API failures is ignored: neither counted nor resetting
         (the shares counters may span an outage). The flag is a protective
         signal only: it makes candidate windows untrusted
-        (rejects_unstable) and can latch the performance controller in
-        non-climb modes; a `reject_rate` alert is emitted once the count
-        reaches the threshold (deduplicated by the alerter). The current
-        count is visible in --status (reject_confirm.count).
-        Returns False: this is a signal, not an action.
+        (rejects_unstable), can latch the performance controller in
+        non-climb modes, and lets _performance_tuning back off a mismatched
+        pair. A `reject_rate` alert is emitted once the count reaches the
+        threshold (deduplicated by the alerter). The current count is visible
+        in --status (reject_confirm.count).
+        Returns False: detection itself never applies a PATCH.
         """
         self._rejects_unstable = False
         threshold = float(self.tuning.get("reject_rate_warn_pct", 1.5))
@@ -2015,9 +2063,12 @@ class MinerTuner(threading.Thread):
                     f"AxeOS runs the target pair again "
                     f"({self.freq:.0f} MHz / {self.volt:.0f} mV); "
                     "automatic tuning resumed", level="INFO")
+        # v2.4.5: confirmed rejects may cross only the pair-mismatch gate.
+        # Safety, restart, margin and performance holds keep their priority.
         if (self.cfg["mode"] not in ("climb", "thermal")
                 or self._margin_hold or self._post_restart_hold
-                or self._pair_mismatch_hold
+                or (self._pair_mismatch_hold
+                    and not self._rejects_unstable)
                 or self.performance.hold):
             return
         missing_safety = [key for key in ("temp", "vrTemp", "power", "voltage")
@@ -2052,6 +2103,34 @@ class MinerTuner(threading.Thread):
                     and float(reported_freq) > 0
                     and float(reported_volt) > 0):
                 pair = (float(reported_freq), float(reported_volt))
+        if not pair_applied and self._rejects_unstable:
+            # v2.4.5: a restore could raise a genuinely external pair. Use
+            # the v2.4.4 protective backoff instead: its reduction base is
+            # min(internal, reported) on BOTH axes, so this action cannot
+            # raise either reported setting. Confirmed reject evidence stays
+            # visible even when the PATCH fails or the cooldown refuses it.
+            self._performance_invalidate(
+                "high share-rejection rate at mismatched pair")
+            self.performance.unstable_pair = pair
+            if self.curve is not None:
+                self.curve.mark_unstable(*pair)
+            reason = ("confirmed high share-rejection rate while AxeOS "
+                      "reports a pair different from the target; "
+                      "protective backoff")
+            applied = self._backoff_freq(reason, info=info)
+            if applied:
+                # The protective reset cleared the evidence; restore its
+                # status marker and forget only the stale mismatch streak.
+                # An already latched hold remains until the NEW target is
+                # actually reported by AxeOS.
+                self.performance.unstable_pair = pair
+                self._pair_mismatch_streak = 0
+                logger.info(
+                    "%s: reject-rate backoff applied despite pair mismatch; "
+                    "target %.0f MHz / %.0f mV, mismatch streak reset",
+                    self.cfg["name"], self.freq, self.volt)
+            if applied or self._pair_mismatch_hold:
+                return
         if not pair_applied:
             self._performance_invalidate(
                 "actual frequency/voltage do not match target")
@@ -2993,6 +3072,13 @@ class MinerTuner(threading.Thread):
                         # (restore start pair + hold) only now.
                         if self._restart_requested_at is not None:
                             self._confirm_restart_recovery()
+                        elif not (self._restart_restore_pending
+                                  or self._post_restart_hold):
+                            # v2.4.5: any other reboot adopts the pair the
+                            # card actually runs before tuning resumes. An
+                            # active protective recovery is never replaced.
+                            self._resync_reported_pair_after_reboot(
+                                info, self._last_uptime, uptime)
                     self._last_uptime = uptime
                 # v2.4.4 (review R1-2/R2-2): a restart request that never
                 # rebooted the miner is not a restart: after
