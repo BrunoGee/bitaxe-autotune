@@ -79,6 +79,11 @@
 💡 Le couple appliqué sort des bornes configurées : vérifier les limites dans config.ini.
 ⚙️ Setup : 800 MHz / 1200 mV | 1600 GH/s | ASIC 61 °C | VR 71 °C | 27.7 W | rail 4.90 V | 6 rejet(s)
 
+=== efficiency_recovery_unconfirmed ===
+❌ 🟠 — récupération non confirmée à 1 MHz / 1 mV (lu 1 MHz / 1 mV) : récupération automatique en pause [efficiency_recovery_unconfirmed]
+💡 Le PATCH a été accepté mais la télémétrie ne le confirme pas. Aucun retry aveugle n'est envoyé ; inspecter la carte et intervenir si le couple reste inchangé.
+⚙️ Setup : 800 MHz / 1200 mV | 1600 GH/s | ASIC 61 °C | VR 71 °C | 27.7 W | rail 4.90 V | 6 rejet(s)
+
 === efficiency_sensor_fault ===
 ℹ️ 🟠 — mesure d'efficacité invalide (1) : tuning en pause [efficiency_sensor_fault]
 ⚙️ Setup : 800 MHz / 1200 mV | 1600 GH/s | ASIC 61 °C | VR 71 °C | 27.7 W | rail 4.90 V | 6 rejet(s)

@@ -79,6 +79,11 @@
 💡 The applied pair leaves the configured bounds: check the limits in config.ini.
 ⚙️ Setup: 800 MHz / 1200 mV | 1600 GH/s | ASIC 61 °C | VR 71 °C | 27.7 W | rail 4.90 V | 6 rejected
 
+=== efficiency_recovery_unconfirmed ===
+❌ 🟠 — recovery not confirmed at 1 MHz / 1 mV (reported 1 MHz / 1 mV): automatic recovery paused [efficiency_recovery_unconfirmed]
+💡 The PATCH was accepted but telemetry did not confirm it. No blind retry is sent; inspect the miner and intervene if the pair remains unchanged.
+⚙️ Setup: 800 MHz / 1200 mV | 1600 GH/s | ASIC 61 °C | VR 71 °C | 27.7 W | rail 4.90 V | 6 rejected
+
 === efficiency_sensor_fault ===
 ℹ️ 🟠 — efficiency measurement invalid (1): tuning paused [efficiency_sensor_fault]
 ⚙️ Setup: 800 MHz / 1200 mV | 1600 GH/s | ASIC 61 °C | VR 71 °C | 27.7 W | rail 4.90 V | 6 rejected
