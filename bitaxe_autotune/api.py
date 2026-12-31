@@ -17,8 +17,10 @@ username: base64(":password").
 """
 
 import base64
+import http.client
 import json
 import logging
+import math
 import time
 import urllib.error
 import urllib.request
@@ -32,6 +34,27 @@ DEFAULT_SETTINGS_PATH = "/api/system"
 DEFAULT_RESTART_PATH = "/api/system/restart"
 # backward-compatible alias (tests and older scripts import it)
 SETTINGS_PATH = DEFAULT_SETTINGS_PATH
+
+
+def normalize_frequency_mhz(frequency_mhz, minimum=None, maximum=None):
+    """Return the whole-MHz value sent to AxeOS, within optional bounds.
+
+    The API has always truncated fractional MHz. Keep that wire behavior and
+    let the tuner align its internal target instead of rounding a protective
+    reduction upward. Fractional bounds use the nearest integer inside them.
+    """
+    lower = (int(math.ceil(float(minimum)))
+             if minimum is not None else None)
+    upper = (int(math.floor(float(maximum)))
+             if maximum is not None else None)
+    if lower is not None and upper is not None and lower > upper:
+        raise ValueError("frequency bounds contain no whole-MHz value")
+    normalized = int(frequency_mhz)
+    if lower is not None:
+        normalized = max(normalized, lower)
+    if upper is not None:
+        normalized = min(normalized, upper)
+    return normalized
 
 
 class AxeOSClient:
@@ -94,7 +117,8 @@ class AxeOSClient:
                 last_err = err
                 if attempt < self.retries - 1:
                     time.sleep(self.retry_sleep)
-            except (urllib.error.URLError, OSError, ValueError) as err:
+            except (urllib.error.URLError, http.client.HTTPException,
+                    OSError, ValueError) as err:
                 last_err = err
                 if attempt < self.retries - 1:
                     time.sleep(self.retry_sleep)
@@ -127,7 +151,7 @@ class AxeOSClient:
         miner never sees two PATCHes where one suffices.
         """
         payload = {"coreVoltage": int(core_voltage_mv),
-                   "frequency": int(frequency_mhz)}
+                   "frequency": normalize_frequency_mhz(frequency_mhz)}
         if extra:
             payload.update(extra)
         # v2.4.4 (review R2-7): a PATCH is only CONFIRMED by a JSON object

@@ -30,8 +30,9 @@ import subprocess
 import threading
 import time
 from collections import deque
+from enum import Enum
 
-from .api import AxeOSClient
+from .api import AxeOSClient, normalize_frequency_mhz
 from .autonomy import AutonomyController
 from .corewatcher import CoreWatcher, cores_for_model
 from .efficiency import EfficiencyController, j_per_th
@@ -50,6 +51,19 @@ logger = logging.getLogger(__name__)
 # or a silent-core restart (core_restart_cooldown_s) for no reason.
 # Kept finite so it stays valid JSON if it ever reaches a status payload.
 _NEVER = -1e9
+
+
+class BackoffResult(Enum):
+    """Distinct protective-backoff outcomes with legacy boolean behavior."""
+
+    APPLIED = "applied"
+    WAITING = "waiting"
+    REFUSED = "refused"
+    FAILED = "failed"
+
+    def __bool__(self):
+        # Existing watchdogs only consume a backoff when it really landed.
+        return self is BackoffResult.APPLIED
 
 
 def pick_hashrate(info):
@@ -76,6 +90,18 @@ def _finite_number(value):
         return math.isfinite(float(value))
     except (OverflowError, ValueError):
         return False
+
+
+def _valid_reported_pair(info):
+    """Return a positive finite (frequency, voltage) pair, or None."""
+    if not isinstance(info, dict):
+        return None
+    frequency = info.get("frequency")
+    voltage = info.get("coreVoltage")
+    if (not _finite_number(frequency) or float(frequency) <= 0
+            or not _finite_number(voltage) or float(voltage) <= 0):
+        return None
+    return float(frequency), float(voltage)
 
 
 class MinerTuner(threading.Thread):
@@ -181,6 +207,9 @@ class MinerTuner(threading.Thread):
         self._state = "init"
         self.freq = float(miner_cfg["start"]["frequency"])
         self.volt = float(miner_cfg["start"]["coreVoltage"])
+        # v2.4.5 (issue #2): startup baseline is initialized only from the
+        # first valid frequency/voltage reading, never from an offline {}.
+        self._base_initialized = False
         self._api_failures = 0
         self._unreachable_since = None
         self._safe_mode_active = False
@@ -244,6 +273,12 @@ class MinerTuner(threading.Thread):
         self._last_refine = _NEVER
         # v2.1.2: protective backoff cascade steps are spaced by settle_s.
         self._last_hard_backoff = _NEVER
+        # v2.4.5 (issue #2): actual pair lowered below the effective floor
+        # by our own confirmed protective backoff, not by an external tool.
+        self._own_below_floor_pair = None
+        # C02: an accepted recovery PATCH still needs telemetry confirmation.
+        # Once the dwell expires, alert once and do not send blind retries.
+        self._efficiency_recovery_unconfirmed = False
         # v1.6.2: measure the real gain of each frequency probe. The best
         # stable pair is retained so an unproductive step can be reverted
         # instead of being "rescued" with more voltage.
@@ -370,6 +405,7 @@ class MinerTuner(threading.Thread):
     def _reset_efficiency(self):
         """Reset search state and any uncertain efficiency PATCH marker."""
         self._efficiency_failed_apply = None
+        self._efficiency_recovery_unconfirmed = False
         if self.efficiency is not None:
             self.efficiency.reset()
 
@@ -681,11 +717,20 @@ class MinerTuner(threading.Thread):
         rehearsal), see _apply_commit_state: a failed PATCH leaves the
         miner running the old pair, so the running windows stay valid.
         """
-        if envelope_floor:
-            self.freq = min(max(self.freq, self._limit("min_frequency")),
-                            self._limit("max_frequency"))
-        else:
-            self.freq = min(self.freq, self._limit("max_frequency"))
+        # Issue #2 finding 11: store the same whole-MHz target that
+        # patch_settings sends. Never round a protective reduction upward,
+        # and keep fractional configured bounds inside their integer limits.
+        minimum = self._limit("min_frequency") if envelope_floor else None
+        try:
+            self.freq = float(normalize_frequency_mhz(
+                self.freq, minimum=minimum,
+                maximum=self._limit("max_frequency")))
+        except (ValueError, OverflowError) as err:
+            logger.error(
+                "%s: cannot normalize frequency target %r within the "
+                "configured whole-MHz bounds: %s",
+                self.cfg["name"], self.freq, err)
+            return False
         self.volt = min(max(self.volt, self._limit("min_core_voltage")),
                         self._limit("max_core_voltage"))
         if self.no_apply:
@@ -808,6 +853,23 @@ class MinerTuner(threading.Thread):
             level="WARN" if applied else "ERROR")
         return applied
 
+    def _is_own_below_floor_pair(self, frequency, voltage, bounds):
+        """True only for our confirmed backoff and no other violation."""
+        marker = self._own_below_floor_pair
+        if (marker is None or not _finite_number(frequency)
+                or not _finite_number(voltage)):
+            return False
+        frequency, voltage = float(frequency), float(voltage)
+        if (abs(frequency - marker[0]) > 0.5
+                or abs(voltage - marker[1]) > 0.5
+                or frequency >= float(bounds["min_frequency"])):
+            return False
+        # Ignore only the floor crossing we caused ourselves. An excessive
+        # frequency/voltage or a second out-of-envelope axis still wins.
+        adjusted = dict(bounds)
+        adjusted["min_frequency"] = frequency
+        return pair_violation(frequency, voltage, adjusted) is None
+
     def _check_validated(self, info):
         """Reject an actual pair outside the optional validated envelope."""
         if not self.validated:
@@ -827,6 +889,11 @@ class MinerTuner(threading.Thread):
         violation = pair_violation(float(frequency), float(voltage),
                                    self.validated)
         if not violation:
+            # A confirmed return inside the envelope ends the marker.
+            self._own_below_floor_pair = None
+            self._efficiency_recovery_unconfirmed = False
+            return False
+        if self._is_own_below_floor_pair(frequency, voltage, self.validated):
             return False
         self._validated_fallback(violation)
         # Even a failed PATCH must inhibit tuning while the actual pair is
@@ -857,6 +924,8 @@ class MinerTuner(threading.Thread):
             return
         self.freq, self.volt = pair
         self._base_volt = self.volt
+        self._own_below_floor_pair = None
+        self._efficiency_recovery_unconfirmed = False
         self._last_climb = now
         self._climb_probe = None
         self._performance_reset()
@@ -865,6 +934,40 @@ class MinerTuner(threading.Thread):
         logger.info("%s: adopted external settings inside validated "
                     "envelope: %.0f MHz / %.0f mV",
                     self.cfg["name"], self.freq, self.volt)
+
+    def _efficiency_recovery_blocked(self, info, now, target):
+        """Return True unless an upward floor recovery is safe right now.
+
+        Recovery is an ascent, so it inherits every ascent gate and also
+        requires valid current telemetry. A clean previous cycle is not
+        enough: the caller evaluates the current reject interval first.
+        """
+        if (self._margin_hold or self._vr_ascent_blocked()
+                or self._asic_zone != "ok" or self._rejects_unstable
+                or self._reject_confirm_count or self._pair_mismatch_hold
+                or (self.performance is not None and self.performance.hold)):
+            return True
+        keys = ("temp", "vrTemp", "power", "voltage")
+        if any(not _finite_number(info.get(key)) or float(info[key]) <= 0
+               for key in keys):
+            return True
+        temp = float(info["temp"])
+        vr_temp = float(info["vrTemp"])
+        power = float(info["power"])
+        voltage_in = float(info["voltage"]) / 1000.0
+        if (temp >= float(self.regulation.get("asic_zone_low", 60))
+                or vr_temp >= float(self.regulation.get("vr_zone_low", 80))):
+            return True
+        power_margin = float(self.limits.get("power_margin_w", 0))
+        if power >= float(self.limits["max_power_w"]) - power_margin:
+            return True
+        input_margin = float(self.limits.get("input_margin_v", 0))
+        if voltage_in < float(self.limits["min_input_v"]) + input_margin:
+            return True
+        if self._rail_limited and self._rail_cap(now) is not None:
+            return True
+        return (self.performance is not None
+                and self.performance.is_on_cooldown(target, now))
 
     def _sync_efficiency_pair(self, info):
         """Adopt a valid external pair; block invalid/out-of-bounds ones.
@@ -888,12 +991,98 @@ class MinerTuner(threading.Thread):
             return True
         pair = (float(frequency), float(voltage))
         now = time.monotonic()
-        if (pair != (self.freq, self.volt)
-                and now - self._last_climb
-                < float(self.tuning.get("settle_s", 90))):
+        target = (float(self.freq), float(self.volt))
+        settle_s = float(self.tuning.get("settle_s", 90))
+        bounds = self._efficiency_bounds()
+
+        def close(left, right):
+            return (abs(left[0] - right[0]) <= 0.5
+                    and abs(left[1] - right[1]) <= 0.5)
+
+        marker = self._own_below_floor_pair
+        if marker is not None:
+            marker = (float(marker[0]), float(marker[1]))
+            at_marker = close(pair, marker)
+            at_target = close(pair, target)
+            if (at_target and not at_marker
+                    and pair_violation(pair[0], pair[1], bounds) is None):
+                # Telemetry, not the PATCH return value, confirms recovery.
+                self._own_below_floor_pair = None
+                self._base_volt = self.volt
+                self._reset_efficiency()
+                self._performance_reset()
+                return False
+            if now - self._last_climb < settle_s:
+                # Never reinterpret the old pair as external while the
+                # firmware may still be catching up with our PATCH.
+                return True
+            if at_marker:
+                if not close(target, marker):
+                    # The accepted recovery PATCH is not confirmation. After
+                    # the dwell, make the uncertain state visible once and
+                    # keep the bounded policy: no blind repeated writes.
+                    # Telemetry confirmation or a fresh reset rearms it.
+                    if not self._efficiency_recovery_unconfirmed:
+                        self._efficiency_recovery_unconfirmed = True
+                        self.alerter.alert(
+                            self.cfg["name"],
+                            "efficiency_recovery_unconfirmed",
+                            f"recovery PATCH accepted for "
+                            f"{target[0]:.0f} MHz / {target[1]:.0f} mV, but "
+                            f"AxeOS still reports {pair[0]:.0f} MHz / "
+                            f"{pair[1]:.0f} mV after settle; automatic "
+                            "recovery paused pending telemetry confirmation "
+                            "or manual intervention",
+                            data={
+                                "frequency_mhz": target[0],
+                                "core_voltage_mv": target[1],
+                                "reported_frequency_mhz": pair[0],
+                                "reported_core_voltage_mv": pair[1],
+                            },
+                            level="ERROR")
+                    return True
+                recovery = (
+                    float(bounds["min_frequency"]),
+                    min(pair[1], float(bounds["max_core_voltage"])),
+                )
+                # A lower voltage cannot be clamped upward by _apply: this
+                # recovery must never raise voltage to leave the floor.
+                if recovery[1] < float(bounds["min_core_voltage"]):
+                    return True
+                if self._efficiency_recovery_blocked(info, now, recovery):
+                    return True
+                previous = target
+                self.freq, self.volt = recovery
+                if self._apply(
+                        "efficiency floor recovery after protective backoff"):
+                    # Keep marker until the actual recovered pair is read.
+                    self._reset_efficiency()
+                    self._performance_reset()
+                    self.alerter.alert(
+                        self.cfg["name"], "efficiency_floor_recovery",
+                        f"protective backoff settled; returned to "
+                        f"{recovery[0]:.0f} MHz / {recovery[1]:.0f} mV "
+                        "for a fresh efficiency baseline",
+                        data={"frequency_mhz": recovery[0],
+                              "core_voltage_mv": recovery[1]},
+                        level="INFO")
+                    return True
+                self.freq, self.volt = previous
+                # An upward recovery is retried only after a fresh dwell.
+                self._last_climb = now
+                self.alerter.alert(
+                    self.cfg["name"], "efficiency_apply_failed",
+                    f"could not restore efficiency floor "
+                    f"{recovery[0]:.0f} MHz / {recovery[1]:.0f} mV; "
+                    "previous target restored",
+                    data={"frequency_mhz": recovery[0],
+                          "core_voltage_mv": recovery[1]},
+                    level="ERROR")
+                return True
+
+        if pair != target and now - self._last_climb < settle_s:
             return False
-        violation = pair_violation(pair[0], pair[1],
-                                   self._efficiency_bounds())
+        violation = pair_violation(pair[0], pair[1], bounds)
         if violation:
             self._reset_efficiency()
             self.alerter.alert(
@@ -920,6 +1109,8 @@ class MinerTuner(threading.Thread):
             return False
         self.freq, self.volt = pair
         self._base_volt = self.volt
+        self._own_below_floor_pair = None
+        self._efficiency_recovery_unconfirmed = False
         self._last_climb = now
         self._reset_efficiency()
         self._performance_reset()
@@ -1038,6 +1229,7 @@ class MinerTuner(threading.Thread):
         now = time.monotonic()
         self.freq, self.volt = pair
         self._base_volt = pair[1]
+        self._own_below_floor_pair = None
         self._last_reported_pair = pair
         self._last_climb = now
         self._pair_mismatch_hold = False
@@ -1252,7 +1444,7 @@ class MinerTuner(threading.Thread):
         if now - self._last_hard_backoff < settle_s:
             # Still inside the stabilisation pause of a previous step:
             # hold the line, the ceiling watchdog re-fires afterwards.
-            return False
+            return BackoffResult.WAITING
         # v2.4.4 (review R1-5): the reduction base is the pair the miner
         # REPORTS (frequency/coreVoltage), falling back to the last pair
         # the run loop memorized. With neither, refuse: backing off from a
@@ -1272,7 +1464,7 @@ class MinerTuner(threading.Thread):
                 self.cfg["name"], "sensor_fault",
                 "no usable frequency reading: protective backoff skipped",
                 level="WARN")
-            return False
+            return BackoffResult.REFUSED
         # v2.4.4 (review R1-3): min(internal, reported) on BOTH axes, so a
         # backoff can never raise the setting the miner actually runs.
         base_freq = min(base_freq, self.freq)
@@ -1318,10 +1510,16 @@ class MinerTuner(threading.Thread):
                            "restored to %.0f MHz / %.0f mV, will retry on "
                            "the next reading",
                            self.cfg["name"], self.freq, self.volt)
-            return False
+            return BackoffResult.FAILED
+        # A new protective episode starts with a fresh recovery policy.
+        self._efficiency_recovery_unconfirmed = False
+        if self.freq < float(self._limit("min_frequency")):
+            self._own_below_floor_pair = (float(self.freq), float(self.volt))
+        else:
+            self._own_below_floor_pair = None
         self._last_hard_backoff = now
         self._performance_reset()
-        return True
+        return BackoffResult.APPLIED
 
     def _vr_ascent_blocked(self):
         """v2.0: true while the VR regulation freezes any ascent.
@@ -1426,17 +1624,21 @@ class MinerTuner(threading.Thread):
                 self._rail_window_min = min(self._rail_window_min, voltage_in)
             self._prev_input_v = voltage_in
 
-    def _note_rail_limit(self, voltage_in):
+    def _note_rail_limit(self, voltage_in, previous_input_v=None):
         """v2.4: record the current frequency as rail-limited (RAM only).
 
         The stored drop is the difference between the previous cycle's
         rail and the current one, so the early-release test knows how much
-        margin the rail needs to recover.
+        margin the rail needs to recover. The caller passes the previous
+        sample explicitly because tracking the window updates _prev_input_v.
+        Direct callers may still provide it through _prev_input_v.
         """
-        if not voltage_in or not self._prev_input_v:
+        previous = (self._prev_input_v if previous_input_v is None
+                    else previous_input_v)
+        if not voltage_in or not previous:
             chute = 0.0
         else:
-            chute = max(0.0, self._prev_input_v - voltage_in)
+            chute = max(0.0, previous - voltage_in)
         prev = self._rail_limited.get(float(self.freq))
         if prev is not None:
             chute = max(prev["chute"], chute)
@@ -1537,13 +1739,16 @@ class MinerTuner(threading.Thread):
         power = float(power) if _finite_number(power) else 0.0
         voltage_in = (float(voltage_raw) / 1000.0  # mV -> V
                       if _finite_number(voltage_raw) else 0.0)
+        # Issue #2 finding 5: preserve the previous sample before tracking
+        # overwrites it, otherwise every recorded rail drop is zero.
+        previous_input_v = self._prev_input_v
         self._track_rail_window(voltage_in)
 
         if voltage_in and (voltage_in < self.limits["min_input_v"] or
                            voltage_in > self.limits["max_input_v"]):
             if voltage_in < self.limits["min_input_v"]:
                 # v2.4: remember this frequency as rail-limited (RAM only).
-                self._note_rail_limit(voltage_in)
+                self._note_rail_limit(voltage_in, previous_input_v)
             self._backoff_freq(
                 f"5V rail {voltage_in:.3f} V outside "
                 f"{self.limits['min_input_v']:g}-{self.limits['max_input_v']:g} V",
@@ -1600,7 +1805,7 @@ class MinerTuner(threading.Thread):
             # config.example.ini : une marge élevée (ex. 5 V) fait reculer
             # silencieusement sans alerte de verrou ; le plafond dur
             # min_input_v reste le vrai seuil de protection.
-            self._note_rail_limit(voltage_in)
+            self._note_rail_limit(voltage_in, previous_input_v)
             if (time.monotonic() - self._last_climb
                     >= float(self.tuning.get("settle_s", 90))):
                 self._performance_reset()
@@ -1809,9 +2014,11 @@ class MinerTuner(threading.Thread):
         the current frequency/voltage (typically undervolted for that
         clock). v2.4: reject_confirm_cycles consecutive qualifying
         intervals are required before the point is flagged unstable, so a
-        single noisy interval cannot trip the watchdog. An interval that
-        overlaps API failures is ignored: neither counted nor resetting
-        (the shares counters may span an outage). The flag is a protective
+        single noisy interval cannot trip the watchdog. Samples below
+        reject_min_shares keep the old reference and accumulate into the
+        next window. An interval overlapping API failures is ignored and
+        re-baselined without resetting the confirmation counter. The flag
+        is a protective
         signal only: it makes candidate windows untrusted
         (rejects_unstable), can latch the performance controller in
         non-climb modes, and lets _performance_tuning back off a mismatched
@@ -1832,23 +2039,36 @@ class MinerTuner(threading.Thread):
                 or not isinstance(rejected, (int, float))):
             return False
         accepted, rejected = int(accepted), int(rejected)
-        if self._last_shares is None or accepted < self._last_shares[0]:
-            # first sample, or the cumulative counter went backwards
-            # (miner reboot): re-baseline silently
+        if self._last_shares is None:
+            # First readable sample: there is no interval to evaluate. It
+            # also consumes any outage marker left before the first baseline.
+            self._last_shares = (accepted, rejected)
+            self._reject_confirm_count = 0
+            self._reject_outage_pending = False
+            return False
+        if self._reject_outage_pending:
+            # Interval overlapping an API outage: ignore all of its deltas,
+            # even if a reboot made either counter go backwards. Re-baseline
+            # at the first readable counters and preserve the confirmation
+            # counter built from earlier clean intervals.
+            self._last_shares = (accepted, rejected)
+            self._reject_outage_pending = False
+            return False
+        if (accepted < self._last_shares[0]
+                or rejected < self._last_shares[1]):
+            # Either cumulative counter went backwards (miner reboot):
+            # re-baseline silently instead of accumulating a negative delta.
             self._last_shares = (accepted, rejected)
             self._reject_confirm_count = 0
             return False
         d_acc = accepted - self._last_shares[0]
         d_rej = rejected - self._last_shares[1]
-        self._last_shares = (accepted, rejected)
-        if self._reject_outage_pending:
-            # interval overlapping an API outage: ignored, not counted,
-            # and it does NOT reset the confirmation counter
-            self._reject_outage_pending = False
-            return False
         total = d_acc + d_rej
         if total < max(int(self.tuning.get("reject_min_shares", 5)), 1):
-            return False  # too few shares in the interval to judge
+            # Keep the old reference so low-share intervals accumulate
+            # instead of being discarded one by one.
+            return False
+        self._last_shares = (accepted, rejected)
         rate = d_rej * 100.0 / total
         if rate <= threshold:
             self._reject_confirm_count = 0
@@ -1953,13 +2173,18 @@ class MinerTuner(threading.Thread):
                 else:
                     self._backoffs -= 1
                     self.freq, self.volt = old_pair
-                    self.alerter.alert(
-                        self.cfg["name"], "silent_cores_backoff_failed",
-                        f"{health.reason}: frequency backoff PATCH "
-                        "failed; target restored, retrying on the next "
-                        "reading",
-                        data={"silent_cores": health.silent_cores[:80]},
-                        level="ERROR")
+                    # Issue #2 finding 12: WAITING and REFUSED are not
+                    # transport failures. Only a real unconfirmed PATCH may
+                    # emit the ERROR alert; existing bool callers still see
+                    # False for every non-applied result.
+                    if backed_off is BackoffResult.FAILED:
+                        self.alerter.alert(
+                            self.cfg["name"], "silent_cores_backoff_failed",
+                            f"{health.reason}: frequency backoff PATCH "
+                            "failed; target restored, retrying on the next "
+                            "reading",
+                            data={"silent_cores": health.silent_cores[:80]},
+                            level="ERROR")
             else:
                 # Silent cores survived all frequency backoffs. Field
                 # reports show that neither voltage bumps nor frequency
@@ -2232,6 +2457,9 @@ class MinerTuner(threading.Thread):
         # same PATCH (frequency + fan, one request).
         applied = self._apply(decision.reason)
         if applied:
+            # Issue #2 finding 11: the measurement controller must track the
+            # normalized pair actually sent, not the fractional request.
+            requested_pair = (float(self.freq), float(self.volt))
             self.performance.note_apply(
                 requested_pair, decision.action, True)
             if decision.action == "candidate":
@@ -2327,8 +2555,19 @@ class MinerTuner(threading.Thread):
                 if target is not None and target > new_volt:
                     new_volt = min(
                         float(target), self._limit("max_core_voltage"))
+            candidate = (float(new_freq), float(new_volt))
+            # Issue #2 finding 4: thermal frequency ascents obey the same
+            # VR, rail and measured-rejection gates as climb mode. The
+            # protective voltage refinement above returns before these gates.
+            if self._vr_ascent_blocked():
+                return None, None
+            rail_cap = self._rail_cap(now)
+            if rail_cap is not None and new_freq >= rail_cap:
+                return None, None
+            if self.performance.is_on_cooldown(candidate, now):
+                return None, None
             kind = "coarse" if step >= explore_step else "fine"
-            return (float(new_freq), float(new_volt)), kind
+            return candidate, kind
 
         # v2.1.2 climb mode: zone-driven candidate selection.
         vr = (float(info.get("vrTemp"))
@@ -2926,11 +3165,17 @@ class MinerTuner(threading.Thread):
     # ------------------------------------------------------------- main loop
 
     def _initialize_base(self, info):
-        """Choose the startup baseline without adopting an unsafe pair."""
+        """Choose the startup baseline without adopting an unsafe pair.
+
+        Return False only when a required hold-mode PATCH is unconfirmed.
+        The caller keeps the baseline pending and retries on a later valid
+        reading. Other early returns complete initialization deliberately.
+        """
         # An actual pair outside the validated envelope always wins over
         # adoption, snapshot restoration and hold-mode startup.
         if self._check_validated(info):
-            return
+            self._base_initialized = True
+            return True
         restored = False
         if self.global_cfg.get("restore_on_start"):
             restored = self._restore_snapshot()
@@ -2939,7 +3184,8 @@ class MinerTuner(threading.Thread):
                                            self.validated)
                 if violation:
                     self._validated_fallback(f"snapshot {violation}")
-                    return
+                    self._base_initialized = True
+                    return True
                 # baseline voltage follows the restored value, not the config
                 self._base_volt = self.volt
                 self._apply("restored snapshot")
@@ -2959,7 +3205,8 @@ class MinerTuner(threading.Thread):
             self.freq = float(self.cfg["start"]["frequency"])
             self.volt = float(self.cfg["start"]["coreVoltage"])
             self._base_volt = self.volt
-            self._apply("hold mode baseline")
+            self._base_initialized = self._apply("hold mode baseline")
+            return self._base_initialized
         if self.cfg["mode"] == "efficiency":
             # Legacy startup adopts the miner's actual pair.  Efficiency mode
             # must instead begin inside its effective (validated or hard)
@@ -2974,6 +3221,8 @@ class MinerTuner(threading.Thread):
                 self.freq, self.volt = float(frequency), float(voltage)
                 self._base_volt = self.volt
                 self._apply("efficiency startup clamped to configured bounds")
+        self._base_initialized = True
+        return True
 
     def _run(self):
         logger.info("%s: tuner starting (%s mode%s)",
@@ -2991,8 +3240,12 @@ class MinerTuner(threading.Thread):
                     "ws_path", "/api/ws")))
             self.stream.start()
 
-        startup_info = self.api.get_info() or {}
-        self._initialize_base(startup_info)
+        # Keep the configured values as inert targets until a valid pair is
+        # readable. The first valid loop reading initializes an offline base.
+        startup_info = self.api.get_info()
+        if _valid_reported_pair(startup_info) is not None:
+            self._base_initialized = \
+                self._initialize_base(startup_info) is not False
         # v2.3: align the firmware fan once (autofan on, temptarget just
         # under the ASIC zone, starting floor) before the loop starts.
         self._fan_startup_config()
@@ -3054,6 +3307,16 @@ class MinerTuner(threading.Thread):
                                 self.cfg["name"])
                 self._state = "running"
                 self._api_failures = 0
+                # Issue #2: initialization shares the normal protection and
+                # recovery pipeline. Only baseline adoption/synchronization
+                # and tuning are gated below; watchdogs, post-restart recovery
+                # and autonomy must keep running while initialization retries.
+                initializing = not self._base_initialized
+                pair = None
+                if initializing:
+                    pair = _valid_reported_pair(info)
+                    if pair is not None:
+                        self._last_reported_pair = pair
                 # v2.4: a drop in uptimeSeconds means the miner rebooted;
                 # RAM-only memories (rail-limited) reset with it
                 uptime = info.get("uptimeSeconds")
@@ -3134,31 +3397,42 @@ class MinerTuner(threading.Thread):
                     if not acted:
                         post_restart_blocked = \
                             self._post_restart_tuning_blocked(info)
+                # Hard safety always wins over envelope fallback: a safe
+                # preset must never raise a pair while the chip is still hot.
+                if (not acted and not post_restart_blocked
+                        and not safety_checked):
+                    acted = self._check_safety(info)
+                    safety_checked = True
                 # Reject external/out-of-envelope settings before any tuning,
                 # but never adopt an old external pair during recovery.
                 if (not acted and not post_restart_blocked
                         and not self._post_restart_hold):
                     acted = self._check_validated(info)
                 efficiency_blocked = False
+                rejects_checked = False
                 if (not acted and not post_restart_blocked
-                        and not self._post_restart_hold):
+                        and not self._post_restart_hold and not initializing):
                     if self.cfg["mode"] == "efficiency":
+                        # Current reject evidence must be known before an
+                        # upward floor recovery. Other modes keep their
+                        # historical watchdog ordering below.
+                        self._check_rejects(info)
+                        rejects_checked = True
                         # Efficiency has its own external-pair synchronizer:
                         # running the legacy synchronizer first could erase
                         # the uncertain-PATCH marker after the settle dwell.
                         efficiency_blocked = self._sync_efficiency_pair(info)
                     else:
                         self._sync_validated_pair(info)
-                if not acted and not post_restart_blocked and not safety_checked:
-                    acted = self._check_safety(info)
                 if not acted and not post_restart_blocked:
                     acted = self._check_hang(info)
                 # share-rejection watchdog: pure signal, feeds _climb
-                self._check_rejects(info)
+                if not rejects_checked:
+                    self._check_rejects(info)
                 if not acted and not post_restart_blocked:
                     acted = self._protective_checks(info)
                 if (not acted and not post_restart_blocked
-                        and not efficiency_blocked):
+                        and not efficiency_blocked and not initializing):
                     # v2.3: evaluate the anticipative fan floor first so
                     # a probe PATCH in this same cycle can bundle it.
                     self._fan_evaluate(info)
@@ -3169,11 +3443,27 @@ class MinerTuner(threading.Thread):
                     # An efficiency_blocked pause has already been handled by
                     # _sync_efficiency_pair and must retain its PATCH marker.
                     self._reset_efficiency()
-                if not acted and not post_restart_blocked:
+                if (not acted and not post_restart_blocked
+                        and not initializing):
                     # A staged floor that no probe PATCH absorbed is sent
                     # as its own small PATCH (fan fields only).
                     self._fan_flush()
                 acted = self._autonomy_update(info, acted, time.monotonic())
+                if initializing:
+                    # A watchdog action, recovery gate or protective hold wins
+                    # over baseline adoption for this cycle. Initialization
+                    # remains pending and is retried on a later safe cycle.
+                    protected_hold = (
+                        self._margin_hold or self._vr_ascent_blocked()
+                        or self._asic_zone != "ok" or self._rejects_unstable
+                        or self._pair_mismatch_hold
+                        or (self.performance is not None
+                            and self.performance.hold))
+                    if (not acted and not post_restart_blocked
+                            and not protected_hold and pair is not None):
+                        self._base_initialized = \
+                            self._initialize_base(info) is not False
+                    self._state = "initializing"
                 health = self.watcher.health() if self.watcher else None
                 self._write_status(info, health)
             self._halt.wait(sample_s)

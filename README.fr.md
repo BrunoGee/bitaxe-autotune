@@ -116,9 +116,10 @@ Les commandes ci-dessus supposent une exécution depuis
 comme dans la section Installation. Le service systemd utilise toujours
 l'interpréteur du venv.
 
-Lecture seule, sans danger à tout moment : `--status` (résumé court en
-français depuis les derniers fichiers de statut, sans contacter les
-mineurs), `--status-json` (JSON complet), `./status.sh`. `./start.sh` et
+Lecture seule, sans danger à tout moment : `--status` (résumé court dans
+la langue configurée depuis les derniers fichiers de statut, sans contacter
+les mineurs), `--status-json` (JSON, assaini avec la copie publique),
+`./status.sh`. `./start.sh` et
 `./stop.sh` ne gèrent que le service systemd ; arrêter laisse les réglages
 actuels des Bitaxe inchangés. `--core-test IP` est un diagnostic ponctuel
 pour une suspicion précise, pas une étape de routine.
@@ -261,8 +262,14 @@ Chaque mineur tourne dans l'un des quatre modes (`mode = ...` dans
   `[miner.<nom>.efficiency]`, plafond optionnel `max_j_per_th`).
 
 Les protections (reculs, couple sûr, watchdogs, alertes) restent actives
-dans tous les modes, et un mode inconnu est refusé au chargement de la
-configuration.
+dans tous les modes, y compris pendant l'initialisation et ses retries. Un
+mode inconnu est refusé au chargement de la configuration.
+
+En mode `efficiency`, un PATCH de récupération après un backoff sous le
+plancher doit être confirmé par la télémétrie après `settle_s`. Si l'ancien
+couple persiste, `efficiency_recovery_unconfirmed` alerte une fois et le
+tuner reste en pause sans PATCH aveugle répété. La confirmation du couple
+cible ou une réinitialisation réarme la récupération.
 
 ## Utilisation
 
@@ -303,14 +310,18 @@ que vous contrôlez et préférez un mot de passe dédié au mineur plutôt
 qu'un mot de passe sensible réutilisé. L'URL de webhook (qui embarque son
 propre secret) part en HTTPS vers Telegram/Discord/ntfy mais ne quitte
 jamais le Pi autrement ; le démon écrit aussi une copie de config sans
-secrets (`status/config.public.ini`) pour que les outils en lecture seule
-n'aient besoin d'aucun secret. Les lignes de journal masquent toujours
-l'URL de webhook (token et chat id remplacés par `***`) : le journal
-système ne porte jamais le secret. Les fichiers d'état sur disque ne
-stockent pas non plus l'URL brute : ils gardent une empreinte
-non réversible (sha256) pour détecter un changement de webhook, sont
-écrits pour le propriétaire seul (`0600`), et l'unité systemd pose
-`UMask=0077` pour que tout fichier créé par le démon reste privé.
+secrets et des copies de statut strictement limitées à une liste de champs
+dans `status/public/` (`0644`), pour que les outils en lecture seule
+n'aient besoin d'aucun secret. Les originaux privés restent dans `status/`
+en `0600` ; ce parent est traversable (`0711`) mais pas listable. Pour un
+`status_dir` personnalisé, lancer `BITAXE_STATUS_DIR=/ce/chemin ./status.sh`.
+Les lignes de journal masquent toujours l'URL de webhook (token et chat id
+remplacés par `***`) : le journal système ne porte jamais le secret. Les
+fichiers d'état privés ne stockent pas non plus l'URL brute : ils gardent
+une empreinte non réversible (sha256) pour détecter un changement de
+webhook. Les copies publiques d'alertes omettent cette empreinte, et
+l'unité systemd pose `UMask=0077` pour que les fichiers privés créés par
+le démon restent privés.
 
 ## Comportement du firmware en surchauffe (ESP-Miner v2.15.4)
 

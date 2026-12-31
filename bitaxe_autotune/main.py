@@ -257,9 +257,9 @@ def main(argv=None):
     logger = logging.getLogger("main")
     _log_config_warnings(cfg)
 
-    # v2.4: write the secret-free config copy (status/config.public.ini,
-    # mode 0644) so `status.sh` can be run without sudo; regenerated at
-    # every daemon start, so it never goes stale.
+    # v2.4.5: write the secret-free config copy in status/public (0644)
+    # so `status.sh` can run without sudo; regenerated at every daemon
+    # start. The Alerter publishes only whitelisted public status fields.
     public_path = write_public_config(cfg, cfg["global"]["status_dir"])
     if public_path:
         logger.info("public config copy (no secrets): %s", public_path)
@@ -281,7 +281,9 @@ def main(argv=None):
                       show_code=alert_cfg.get("show_code", True),
                       show_hint=alert_cfg.get("show_hint", True),
                       prefixes=prefixes,
-                      zombie_after_s=alert_cfg.get("zombie_after_s", 600))
+                      zombie_after_s=alert_cfg.get("zombie_after_s", 600),
+                      public_status=cfg["global"].get(
+                          "status_public_config", True))
     # if the webhook is down at startup, the welcome message is retried on
     # the first successful delivery (see Alerter.alert)
     alerter.welcome_args = (cfg["miners"], __version__, alert_cfg)

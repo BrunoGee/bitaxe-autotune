@@ -35,6 +35,7 @@ CODE_LEVEL = {
     "hang": "ERROR", "overpower": "ERROR", "climb_floor": "ERROR",
     "tuner_died": "ERROR", "low_hashrate_restart": "ERROR",
     "silent_domains_restart": "ERROR", "efficiency_apply_failed": "ERROR",
+    "efficiency_recovery_unconfirmed": "ERROR",
     "webhook_unhealthy": "ERROR", "autonomy_intervention": "ERROR",
     "autonomy_safe_failed": "ERROR", "performance_apply_failed": "ERROR",
     "post_restart_restore_failed": "ERROR", "curve_mac_conflict": "ERROR",
@@ -604,6 +605,20 @@ CODES = {
                     r"(?P<reason>.*)"],
         "hint": "Le PATCH a échoué : vérifier la carte puis redémarrer le "
                 "service après inspection.",
+    },
+    "efficiency_recovery_unconfirmed": {
+        "title": "récupération non confirmée à {frequency_mhz} MHz / "
+                 "{core_voltage_mv} mV (lu {reported_frequency_mhz} MHz / "
+                 "{reported_core_voltage_mv} mV) : récupération automatique "
+                 "en pause",
+        "extract": [
+            r"recovery PATCH accepted for (?P<frequency_mhz>\d+) MHz / "
+            r"(?P<core_voltage_mv>\d+) mV, but AxeOS still reports "
+            r"(?P<reported_frequency_mhz>\d+) MHz / "
+            r"(?P<reported_core_voltage_mv>\d+) mV after settle;"],
+        "hint": "Le PATCH a été accepté mais la télémétrie ne le confirme "
+                "pas. Aucun retry aveugle n'est envoyé ; inspecter la carte "
+                "et intervenir si le couple reste inchangé.",
     },
     "efficiency_sensor_fault": {
         "title": "mesure d'efficacité invalide ({err}) : tuning en pause",

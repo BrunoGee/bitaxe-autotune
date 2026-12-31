@@ -109,10 +109,11 @@ the virtualenv active (`source venv/bin/activate`); otherwise prefix
 them with `venv/bin/python` like the installation section does. The
 systemd service always uses the venv interpreter.
 
-Read-only, safe at any time: `--status` (short French summary built from
-the last status files, no miner contact), `--status-json` (full JSON),
-`./status.sh`. `./start.sh` and `./stop.sh` manage only the systemd
-service; stopping leaves the current Bitaxe settings unchanged.
+Read-only, safe at any time: `--status` (short summary built from
+the last status files, no miner contact), `--status-json` (JSON, sanitized
+when the public fallback is used), `./status.sh`. `./start.sh` and
+`./stop.sh` manage only the systemd service; stopping leaves the current
+Bitaxe settings unchanged.
 `--core-test IP` is a one-off diagnostic for a specific suspicion, not a
 routine step.
 
@@ -248,7 +249,13 @@ default `climb`):
   `[miner.<name>.efficiency]`, optional `max_j_per_th` ceiling).
 
 Protections (backoffs, safe pair, watchdogs, alerts) stay active in every
-mode, and an unknown mode is rejected at config load.
+mode, including initialization and its retries. An unknown mode is rejected
+at config load.
+
+In `efficiency` mode, a floor-recovery PATCH must be confirmed by telemetry
+after `settle_s`. If the old pair persists, `efficiency_recovery_unconfirmed`
+alerts once and the tuner stays paused without repeated blind PATCHes.
+Confirming the target pair or resetting the search rearms recovery.
 
 ## Usage
 
@@ -285,13 +292,16 @@ i.e. base64-encoded, not encrypted. bitaxe-autotune therefore assumes a
 miner password over reusing a sensitive one. The webhook URL (which embeds
 its own secret) is sent over HTTPS by Telegram/Discord/ntfy, but never
 leaves the Pi otherwise; the daemon also writes a secret-free config copy
-(`status/config.public.ini`) so read-only tools need no secrets. Log
-lines always mask the webhook URL (token and chat id replaced with `***`),
-so the system journal never carries the secret. State files on disk never
+and strictly whitelisted status copies in `status/public/` (`0644`), so
+read-only tools need no secrets. Private originals stay in `status/` as
+`0600`; that parent is traverse-only (`0711`), not listable. For a custom
+`status_dir`, run `BITAXE_STATUS_DIR=/that/path ./status.sh`. Log lines
+always mask the webhook URL (token and chat id replaced with `***`), so
+the system journal never carries the secret. Private state files never
 store the raw webhook URL either: they keep a non-reversible fingerprint
-(sha256) to detect a webhook change, are written owner-only (`0600`), and
-the systemd unit sets `UMask=0077` so every daemon-created file stays
-private.
+(sha256) to detect a webhook change. Public alert copies omit that
+fingerprint, and the systemd unit sets `UMask=0077` so every daemon-created
+private file stays private.
 
 ## Firmware overheat behaviour (ESP-Miner v2.15.4)
 
