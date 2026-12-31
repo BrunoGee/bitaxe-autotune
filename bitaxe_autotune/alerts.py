@@ -439,11 +439,11 @@ class Alerter:
             "ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
         }
         host = urllib.parse.urlparse(url).netloc.lower()
-        if "discord.com" not in host and "discordapp.com" not in host \
-                and "api.telegram.org" not in host:
+        if host not in ("discord.com", "discordapp.com",
+                        "api.telegram.org"):
             return url, generic
 
-        if "api.telegram.org" in host:
+        if host == "api.telegram.org":
             parsed = urllib.parse.urlparse(url)
             chat_id = (urllib.parse.parse_qs(parsed.query).get("chat_id")
                        or [None])[0]
@@ -511,7 +511,7 @@ class Alerter:
         try:
             ok = self._deliver(miner_name, code, text, level, None)
         except (OSError, ValueError) as err:
-            logger.warning("webhook failed: %s", err)
+            logger.warning("webhook failed: %s", _mask_webhook_url(err))
             ok = False
         self._note_webhook_result(ok)
         return ok
