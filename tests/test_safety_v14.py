@@ -273,8 +273,15 @@ class TestMainExitStatus(unittest.TestCase):
         fake.cfg = {"name": "t1"}
         fake.is_alive.return_value = False
         try:
+            # v2.4.6 (audit 31/12, flake CI) : patcher aussi _firmware_watcher.
+            # Sans cela, main() démarre le vrai thread « firmware-watcher »,
+            # retourne sans le joindre (main.py ne fait que firmware_stop.set()),
+            # et son poll en cours (3 retries x timeout 10 s, jusqu'à ~34 s sur
+            # CI) polluait le urlopen mocké globalement de tests sans rapport
+            # (AttributeError: 'NoneType' object has no attribute 'decode').
             with mock.patch.object(main_module, "MinerTuner",
-                                   return_value=fake):
+                                   return_value=fake), \
+                    mock.patch.object(main_module, "_firmware_watcher"):
                 result = main_module.main(["-c", path])
         finally:
             os.unlink(path)
