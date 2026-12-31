@@ -539,6 +539,17 @@ class HashrateController:
                       f"candidate {result.source}/{result.duration_s:.1f}s vs "
                       f"best {self.best_result.source}/"
                       f"{self.best_result.duration_s:.1f}s")
+            if result.source == self.best_result.source:
+                # Issue #2 finding 8: HTTP retries can change only the window
+                # duration. This is not a measured rejection and must not
+                # latch a protective hold. Restore the trusted pair for a
+                # fresh window; now=None deliberately avoids putting the
+                # candidate on a measured-rejection cooldown and emits no
+                # alert event. Different smoothed sources remain a protective
+                # mismatch: their averages must never be compared or restored
+                # as if they were equivalent measurements.
+                return self._restore_or_hold(
+                    pair, reason, result, unstable=False, quiet=True, now=None)
             self.protect(reason)
             return Decision(message=self.hold_reason,
                             events=[Event("performance_incomparable",

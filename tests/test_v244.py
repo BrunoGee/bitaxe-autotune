@@ -199,7 +199,8 @@ class TestVersionCatalog(unittest.TestCase):
                     "silent_cores_backoff_failed": "ERROR",
                     "silent_cores_restart_failed": "ERROR",
                     "performance_pair_hold": "ERROR",
-                    "performance_pair_resumed": "INFO"}
+                    "performance_pair_resumed": "INFO",
+                    "efficiency_recovery_unconfirmed": "ERROR"}
         for code, level in expected.items():
             self.assertIn(code, messages_fr.CODES)
             self.assertIn(code, messages_en.CODES)
@@ -209,7 +210,7 @@ class TestVersionCatalog(unittest.TestCase):
     def test_fr_and_en_catalogs_are_identical(self):
         self.assertEqual(set(messages_fr.CODES), set(messages_en.CODES))
         self.assertEqual(messages_fr.CODE_LEVEL, messages_en.CODE_LEVEL)
-        self.assertEqual(len(messages_fr.CODES), 78)
+        self.assertEqual(len(messages_fr.CODES), 79)
 
     def test_all_levels_are_normalized(self):
         for catalog in (messages_fr, messages_en):

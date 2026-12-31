@@ -195,8 +195,8 @@ class TestWebhookHealthAndZombie(unittest.TestCase):
             body = json.loads(u.call_args[0][0].data.decode())
             self.assertIn("[miner_zombie]", body["text"])
             self.assertTrue(body["text"].startswith("🚨"))
-        # recovery clears the zombie
-        a.alert("m1", "cores_recovered", "back", level="INFO")
+        # Only a confirmed reachable API re-arms zombie tracking.
+        a.note_reachable("m1")
         self.assertNotIn("m1", a._zombies)
 
 
@@ -246,7 +246,7 @@ class TestBugfixes241(unittest.TestCase):
             a.alert("m1", "miner_zombie", "still down", level="CRITICAL",
                     bypass_level=True)
         self.assertIn("m1", a._zombies)
-        a.alert("m1", "cores_recovered", "back", level="INFO")
+        a.note_reachable("m1")
         self.assertNotIn("m1", a._zombies)
 
     def test_active_alerts_expire(self):

@@ -61,6 +61,7 @@ class TestWizard(unittest.TestCase):
     @classmethod
     def tearDownClass(cls):
         cls.srv.shutdown()
+        cls.srv.server_close()
 
     def test_probe_detects_bitaxe(self):
         info = probe("127.0.0.1", port=self.port)
@@ -197,7 +198,8 @@ class TestWizard(unittest.TestCase):
                     mock.patch.object(wizard, "run_dry_run") as dry_run, \
                     contextlib.redirect_stdout(io.StringIO()):
                 status = wizard.main([
-                    "--scan-only", "--cidr", "127.0.0.0/29", "--out", out])
+                    "--yes", "--scan-only", "--cidr", "127.0.0.0/29",
+                    "--out", out])
             self.assertEqual(status, 0)
             dry_run.assert_not_called()
             self.assertFalse(os.path.exists(out))

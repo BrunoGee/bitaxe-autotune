@@ -31,6 +31,7 @@ v2.4.2 changes:
 """
 
 import hashlib
+import http.client
 import json
 import logging
 import os
@@ -42,6 +43,7 @@ import urllib.parse
 import urllib.request
 
 from . import messages_en, messages_fr
+from .config import ensure_public_status_dir
 
 logger = logging.getLogger(__name__)
 
@@ -90,26 +92,74 @@ def _webhook_fingerprint(url):
     return hashlib.sha256(str(url or "").encode("utf-8")).hexdigest()[:16]
 
 
-def _dump_json_private(path, payload):
-    """v2.4.2: atomically write `payload` as JSON with owner-only mode 0600.
-
-    State files live next to the config and may be written by any tuner
-    thread: per-thread tmp file (defense in depth, callers hold the lock),
-    created 0600 so a secret-bearing state is never world-readable, even
-    transiently. `os.replace` keeps the write atomic.
-    """
+def _dump_json_atomic(path, payload, mode):
+    """Atomically write JSON with an explicit mode and a per-thread tmp."""
     tmp = f"{path}.tmp.{threading.get_ident()}"
     try:
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             json.dump(payload, fh, indent=2, ensure_ascii=False)
-        os.chmod(tmp, 0o600)   # O_CREAT mode is umask-masked; force it
+        os.chmod(tmp, mode)   # O_CREAT mode is umask-masked; force it
         os.replace(tmp, path)
     finally:
         try:
             os.unlink(tmp)      # no-op after a successful replace
         except OSError:
             pass
+
+
+def _dump_json_private(path, payload):
+    """Write an owner-only (0600) private state file atomically."""
+    _dump_json_atomic(path, payload, 0o600)
+
+
+def _dump_json_public(path, payload):
+    """Write a sanitized public (0644) status copy atomically."""
+    _dump_json_atomic(path, payload, 0o644)
+
+
+_PUBLIC_STATUS_SCALARS = ("miner", "mode", "ts", "state")
+_PUBLIC_STATUS_GROUPS = {
+    "target": ("frequency_mhz", "core_voltage_mv", "coreVoltage"),
+    "measured": ("hashrate_ghs", "chip_temp_c", "vr_temp_c", "power_w"),
+    "autonomy": ("enabled", "state", "reason", "recovery_remaining_s"),
+    "performance": ("hold", "hold_reason"),
+}
+
+
+def _public_status_copy(payload):
+    """Whitelist only the fields consumed by the simple status renderer."""
+    if not isinstance(payload, dict):
+        return {}
+    public = {key: payload[key] for key in _PUBLIC_STATUS_SCALARS
+              if key in payload}
+    for group, keys in _PUBLIC_STATUS_GROUPS.items():
+        values = payload.get(group)
+        if isinstance(values, dict):
+            public[group] = {key: values[key] for key in keys
+                             if key in values}
+    return public
+
+
+def _public_alerts_state_copy(state):
+    """Remove webhook fingerprints and unknown keys from public alert state."""
+    public = {"webhook": {}, "active": {}, "zombies": {}}
+    webhook = state.get("webhook") or {}
+    public["webhook"] = {
+        key: webhook[key]
+        for key in ("healthy", "fail_streak", "last_success_ts")
+        if key in webhook
+    }
+    active = state.get("active") or {}
+    for miner, codes in active.items():
+        if not isinstance(codes, dict):
+            continue
+        known = {code: level for code, level in codes.items()
+                 if code in messages_en.CODES
+                 and normalize_level(level) in LEVEL_ORDER}
+        if known:
+            public["active"][miner] = known
+    return public
 
 # Active alerts older than this are pruned from the persisted state, so
 # --status never shows entries frozen forever (TTL 2 h).
@@ -167,8 +217,14 @@ class Alerter:
     def __init__(self, status_dir, webhook_url=None, command=None,
                  repeat_alert_s=3600, dry_run=False, min_level="WARN",
                  language="fr", show_code=True, show_hint=True,
-                 prefixes=None, zombie_after_s=600):
+                 prefixes=None, zombie_after_s=600, public_status=False):
         self.status_dir = status_dir
+        self.public_status_dir = None
+        if public_status:
+            try:
+                self.public_status_dir = ensure_public_status_dir(status_dir)
+            except OSError as err:
+                logger.warning("cannot prepare public status directory: %s", err)
         self.webhook_url = webhook_url
         self.command = command
         self.repeat_alert_s = repeat_alert_s
@@ -215,6 +271,16 @@ class Alerter:
         self._persist_state(force=True)
 
     # ------------------------------------------------------------------ state
+    def _publish_public(self, filename, payload):
+        """Best-effort public copy; private state remains authoritative."""
+        if self.public_status_dir is None:
+            return
+        path = os.path.join(self.public_status_dir, filename)
+        try:
+            _dump_json_public(path, payload)
+        except OSError as err:
+            logger.warning("cannot write public status %s: %s", filename, err)
+
     def _persist_state(self, force=False):
         """Write alerts_state.json only when something changed since the last
         write (or when `force` is set, e.g. at shutdown)."""
@@ -252,6 +318,8 @@ class Alerter:
                 _dump_json_private(self._state_path, state)
             except OSError as err:
                 logger.warning("cannot write alerts state: %s", err)
+            self._publish_public(
+                "alerts_state.json", _public_alerts_state_copy(state))
 
     def flush_state(self):
         """Public force-write, used at daemon shutdown."""
@@ -276,6 +344,8 @@ class Alerter:
             _dump_json_private(path, payload)
         except OSError as err:
             logger.warning("cannot write status for %s: %s", miner_name, err)
+        self._publish_public(
+            f"{miner_name}.json", _public_status_copy(payload))
 
     # ------------------------------------------------------------- formatting
     def _prefix(self, miner_name):
@@ -439,11 +509,11 @@ class Alerter:
             "ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
         }
         host = urllib.parse.urlparse(url).netloc.lower()
-        if "discord.com" not in host and "discordapp.com" not in host \
-                and "api.telegram.org" not in host:
+        if host not in ("discord.com", "discordapp.com",
+                        "api.telegram.org"):
             return url, generic
 
-        if "api.telegram.org" in host:
+        if host == "api.telegram.org":
             parsed = urllib.parse.urlparse(url)
             chat_id = (urllib.parse.parse_qs(parsed.query).get("chat_id")
                        or [None])[0]
@@ -510,8 +580,8 @@ class Alerter:
             return False
         try:
             ok = self._deliver(miner_name, code, text, level, None)
-        except (OSError, ValueError) as err:
-            logger.warning("webhook failed: %s", err)
+        except (http.client.HTTPException, OSError, ValueError) as err:
+            logger.warning("webhook failed: %s", _mask_webhook_url(err))
             ok = False
         self._note_webhook_result(ok)
         return ok
@@ -742,20 +812,24 @@ class Alerter:
               bypass_level=False):
         """Emit an alert, throttled per (miner, code)."""
         now = time.monotonic()
+        # Issue #2 finding 9: start zombie tracking before the alert
+        # throttle. A second outage must be timed even when its unreachable
+        # notification is suppressed. Only note_reachable() may clear this
+        # tracking; unrelated alerts must not erase an ongoing outage.
+        zombie_started = False
+        if code == "unreachable" and miner_name not in self._zombies:
+            self._zombies[miner_name] = now
+            zombie_started = True
+            self._state_dirty = True
         last = self._last_alert.get(miner_name, {}).get(code)
         if last is not None and now - last < self.repeat_alert_s:
+            if zombie_started:
+                self._persist_state()
             return
         self._last_alert.setdefault(miner_name, {})[code] = now
 
         lvl = self.effective_level(code, level) if not bypass_level \
             else normalize_level(level)
-        # zombie bookkeeping: any alert other than "unreachable" clears it,
-        # EXCEPT miner_zombie itself, which must not clear its own tracking
-        if code == "unreachable":
-            self._zombies.setdefault(miner_name, now)
-        elif code != "miner_zombie":
-            self._zombies.pop(miner_name, None)
-            self._zombie_alerted.discard(miner_name)
         self._active.setdefault(miner_name, {})[code] = lvl
         self._active_since.setdefault(miner_name, {})[code] = now
         if code in ("cores_recovered", "reachable"):
@@ -781,7 +855,8 @@ class Alerter:
                 try:
                     ok = self._deliver(miner_name, code, text, lvl, data,
                                        raw_message=message)
-                except (OSError, ValueError) as err:
+                except (http.client.HTTPException, OSError,
+                        ValueError) as err:
                     logger.warning("webhook failed: %s", err)
                     ok = False
                 self._note_webhook_result(ok)
