@@ -31,6 +31,7 @@ import threading
 import time
 from collections import deque
 
+from .alerts import _mask_webhook_url
 from .api import AxeOSClient
 from .autonomy import AutonomyController
 from .corewatcher import CoreWatcher, cores_for_model
@@ -521,7 +522,7 @@ class MinerTuner(threading.Thread):
                              self.cfg["name"])
             diag = "network diagnostic: unavailable"
         logger.error("%s: INTERVENTION REQUIRED: %s (%s)",
-                     self.cfg["name"], reason, diag)
+                     self.cfg["name"], reason, _mask_webhook_url(diag))
         self.alerter.alert(self.cfg["name"], "autonomy_intervention",
                            f"{reason} ({diag})", level="ERROR")
 
