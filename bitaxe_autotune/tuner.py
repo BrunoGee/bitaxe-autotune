@@ -3165,6 +3165,15 @@ class MinerTuner(threading.Thread):
 
     # ------------------------------------------------------------- main loop
 
+    def _pair_within_hard_limits(self, freq, volt):
+        """v2.4.6 (garde-fou D-02, contrat M-01 acté par hivan le 31/12) :
+        le couple rapporté est-il dans les limites dures configurées
+        (bornes matérielles, pas l'enveloppe validée optionnelle) ?"""
+        return (float(self.limits["min_frequency"]) <= freq
+                <= float(self.limits["max_frequency"])
+                and float(self.limits["min_core_voltage"]) <= volt
+                <= float(self.limits["max_core_voltage"]))
+
     def _initialize_base(self, info):
         """Choose the startup baseline without adopting an unsafe pair.
 
@@ -3191,6 +3200,16 @@ class MinerTuner(threading.Thread):
                 self._base_volt = self.volt
                 self._apply("restored snapshot")
         if not restored:
+            # v2.4.6 (contrat M-01 et garde-fou D-02 actés par hivan le
+            # 31/12) : en climb/thermal, un couple rapporté hors limites
+            # dures configurées n'est pas adopté ; l'initialisation reste
+            # en attente (return False) au lieu d'adopter une paire externe
+            # au-dessus des limites.
+            pair = _valid_reported_pair(info)
+            if (pair is not None
+                    and self.cfg["mode"] in ("climb", "thermal")
+                    and not self._pair_within_hard_limits(*pair)):
+                return False
             # Without a validated envelope this preserves the legacy behaviour:
             # adopt the miner's current settings instead of fighting them.
             if info and _finite_number(info.get("frequency")) \
@@ -3203,8 +3222,19 @@ class MinerTuner(threading.Thread):
             # this value whenever a core-related backoff fires
             self._base_volt = self.volt
         if self.cfg["mode"] == "hold":
-            self.freq = float(self.cfg["start"]["frequency"])
-            self.volt = float(self.cfg["start"]["coreVoltage"])
+            target_f = float(self.cfg["start"]["frequency"])
+            target_v = float(self.cfg["start"]["coreVoltage"])
+            if not restored:
+                # v2.4.6 (audit 31/12, B-01) : le réessai de la baseline
+                # hold ne doit jamais remonter le couple après un recul
+                # protecteur. Sans instantané, self.freq/self.volt reflètent
+                # à ce stade la paire rapportée (déjà abaissée par un
+                # backoff le cas échéant) : la cible de config est bornée à
+                # ce niveau sur les deux axes, aucun PATCH ascendant ne peut
+                # annuler un recul. Avec instantané, comportement inchangé.
+                target_f = min(target_f, self.freq)
+                target_v = min(target_v, self.volt)
+            self.freq, self.volt = target_f, target_v
             self._base_volt = self.volt
             self._base_initialized = self._apply("hold mode baseline")
             return self._base_initialized
@@ -3460,10 +3490,23 @@ class MinerTuner(threading.Thread):
                         or self._pair_mismatch_hold
                         or (self.performance is not None
                             and self.performance.hold))
-                    if (not acted and not post_restart_blocked
-                            and not protected_hold and pair is not None):
-                        self._base_initialized = \
-                            self._initialize_base(info) is not False
+                    if not acted and not post_restart_blocked \
+                            and pair is not None:
+                        # v2.4.6 (contrat M-01 acté par hivan le 31/12) :
+                        # en climb/thermal sans restore_on_start ni enveloppe
+                        # validée, _initialize_base n'envoie aucun PATCH ;
+                        # l'adoption sans écriture est donc autorisée même
+                        # sous verrou thermique (bornée aux limites dures
+                        # dans _initialize_base). Avec instantané ou
+                        # enveloppe, et en hold/efficiency, les PATCH
+                        # restent subordonnés aux verrous (protected_hold).
+                        write_free = (
+                            self.cfg["mode"] in ("climb", "thermal")
+                            and not self.global_cfg.get("restore_on_start")
+                            and not self.validated)
+                        if write_free or not protected_hold:
+                            self._base_initialized = \
+                                self._initialize_base(info) is not False
                     self._state = "initializing"
                 health = self.watcher.health() if self.watcher else None
                 self._write_status(info, health)

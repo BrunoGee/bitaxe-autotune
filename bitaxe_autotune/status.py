@@ -65,6 +65,10 @@ def format_simple_status(payload, lang="fr", alerts_state=None):
         label = labels.get("stopped", "ARRÊTÉ")
     elif state == "unreachable":
         label = labels.get("unreachable", "HORS LIGNE")
+    elif state == "initializing":
+        # v2.4.6 (audit 31/12, D-01) : l'attente d'initialisation ne doit
+        # jamais être présentée comme « OK ».
+        label = labels.get("initializing", "INITIALISATION EN ATTENTE")
     elif autonomy_state == "recovery":
         label = labels.get("recovery", "RÉCUPÉRATION AUTOMATIQUE")
     elif performance.get("hold"):

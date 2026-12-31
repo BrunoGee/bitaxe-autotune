@@ -70,6 +70,11 @@ def _mask_webhook_url(url):
     chat_id value, keep scheme + host for diagnostics.
     """
     s = str(url or "")
+    # v2.4.6 (audit 31/12, B-02) : assainir les caractères de contrôle
+    # injectés (saut de ligne, retour chariot, etc.) qui permettraient de
+    # forger des lignes de journal ; remplacés par une espace pour garder
+    # la séparation des jetons.
+    s = re.sub(r"[\x00-\x1f\x7f]", " ", s)
     s = re.sub(r"bot[^/?&\s]*", "bot***", s)            # Telegram bot<token>
     s = re.sub(r"(?<=/)[^/?&\s.]{16,}", "***", s)      # opaque tokens (Discord, ntfy); hosts keep their dots
     s = re.sub(r"([?&]chat_id=)[^&\s]*", r"\1***", s)   # chat id
@@ -508,12 +513,20 @@ class Alerter:
             "data": data or {},
             "ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
         }
-        host = urllib.parse.urlparse(url).netloc.lower()
-        if host not in ("discord.com", "discordapp.com",
-                        "api.telegram.org"):
+        # Issue #3 (alertes #2-#6), complété en v2.4.6 (audit 31/12) :
+        # comparer le hostname analysé (sans userinfo ni port), jamais
+        # netloc ni une sous-chaîne. Telegram : hôte exact. Discord : hôte
+        # exact ou sous-domaine explicitement autorisé (*.discord.com).
+        # Suffixes trompeurs (api.telegram.org.evil.example) et informations
+        # utilisateur (api.telegram.org@evil.example) => cas générique.
+        host = (urllib.parse.urlparse(url).hostname or "").lower()
+        is_telegram = host == "api.telegram.org"
+        is_discord = (host in ("discord.com", "discordapp.com")
+                      or host.endswith(".discord.com"))
+        if not is_telegram and not is_discord:
             return url, generic
 
-        if host == "api.telegram.org":
+        if is_telegram:
             parsed = urllib.parse.urlparse(url)
             chat_id = (urllib.parse.parse_qs(parsed.query).get("chat_id")
                        or [None])[0]
@@ -581,7 +594,10 @@ class Alerter:
         try:
             ok = self._deliver(miner_name, code, text, level, None)
         except (http.client.HTTPException, OSError, ValueError) as err:
-            logger.warning("webhook failed: %s", _mask_webhook_url(err))
+            # v2.4.6 (audit 31/12, B-02) : type d'erreur + URL masquée,
+            # jamais le message d'exception (cf. alert()).
+            logger.warning("webhook failed (%s): %s", type(err).__name__,
+                           _mask_webhook_url(self.webhook_url))
             ok = False
         self._note_webhook_result(ok)
         return ok
@@ -857,7 +873,14 @@ class Alerter:
                                        raw_message=message)
                 except (http.client.HTTPException, OSError,
                         ValueError) as err:
-                    logger.warning("webhook failed: %s", err)
+                    # v2.4.6 (audit 31/12, B-02) : ne jamais journaliser le
+                    # message d'exception (il peut contenir l'URL webhook
+                    # secrète sous toute forme, y compris hors forme URL) ;
+                    # on journalise le type d'erreur et l'URL masquée,
+                    # comme prescrit par l'arbitrage du 31/12.
+                    logger.warning("webhook failed (%s): %s",
+                                   type(err).__name__,
+                                   _mask_webhook_url(self.webhook_url))
                     ok = False
                 self._note_webhook_result(ok)
                 if ok and self.welcome_args:
@@ -869,4 +892,5 @@ class Alerter:
                 subprocess.run(self.command, shell=True, timeout=30,
                                check=False)
             except (OSError, subprocess.SubprocessError) as err:
-                logger.warning("alert command failed: %s", err)
+                logger.warning("alert command failed: %s",
+                               _mask_webhook_url(err))
