@@ -754,6 +754,7 @@ UI = {
         "ok": "OK", "stopped": "ARRÊTÉ", "unreachable": "HORS LIGNE",
         "recovery": "RÉCUPÉRATION AUTOMATIQUE", "intervention": "INTERVENTION NÉCESSAIRE",
         "hold": "EN PAUSE",
+        "initializing": "INITIALISATION EN ATTENTE",
     },
     "causes": {
         "reject": "parts rejetées", "temp": "température",

@@ -34,6 +34,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+from .alerts import _mask_webhook_url
 from .config import (DEFAULT_AUTONOMY, DEFAULT_COREWATCH, DEFAULT_EFFICIENCY,
                      DEFAULT_GLOBAL, DEFAULT_HASHRATE_WATCHDOG, DEFAULT_LIMITS,
                      DEFAULT_PERFORMANCE, DEFAULT_SAFE, DEFAULT_THERMAL,
@@ -493,9 +494,15 @@ def probe_webhook(url, timeout=10):
     (False, "reason") on failure - a network error is a failure, never a
     crash.
     """
-    host = urllib.parse.urlparse(url).netloc.lower()
+    # Issue #3 (alertes #2-#6), complété en v2.4.6 (audit 31/12) : hostname
+    # analysé (sans userinfo ni port), jamais netloc ni sous-chaîne.
+    # Telegram : hôte exact ; Discord : hôte exact ou *.discord.com.
+    host = (urllib.parse.urlparse(url).hostname or "").lower()
+    is_telegram = host == "api.telegram.org"
+    is_discord = (host in ("discord.com", "discordapp.com")
+                  or host.endswith(".discord.com"))
     text = "bitaxe-autotune wizard: webhook test OK"
-    if host == "api.telegram.org":
+    if is_telegram:
         parsed = urllib.parse.urlparse(url)
         chat_id = (urllib.parse.parse_qs(parsed.query)
                    .get("chat_id") or [None])[0]
@@ -503,7 +510,7 @@ def probe_webhook(url, timeout=10):
             return False, "the Telegram URL has no ?chat_id=..."
         target = urllib.parse.urlunparse(parsed._replace(query=""))
         payload = {"chat_id": chat_id, "text": text}
-    elif host in ("discord.com", "discordapp.com"):
+    elif is_discord:
         target, payload = url, {"content": text}
     else:
         target, payload = url, {"text": text,
@@ -517,8 +524,10 @@ def probe_webhook(url, timeout=10):
     except urllib.error.HTTPError as err:
         return False, f"HTTP {err.code} from the webhook"
     except (OSError, ValueError) as err:
-        return False, f"{type(err).__name__}: {err}"
-    if host == "api.telegram.org":
+        # v2.4.6 (audit 31/12, B-02) : ne jamais retourner err brut, il
+        # peut contenir l'URL webhook secrète et des caractères de contrôle.
+        return False, f"{type(err).__name__}: {_mask_webhook_url(err)}"
+    if is_telegram:
         try:
             if json.loads(body).get("ok"):
                 return True, ""

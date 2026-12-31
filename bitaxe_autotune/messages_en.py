@@ -720,6 +720,7 @@ UI = {
         "ok": "OK", "stopped": "STOPPED", "unreachable": "OFFLINE",
         "recovery": "AUTOMATIC RECOVERY", "intervention": "INTERVENTION REQUIRED",
         "hold": "ON HOLD",
+        "initializing": "INITIALIZATION PENDING",
     },
     "causes": {
         "reject": "rejected shares", "temp": "temperature",
