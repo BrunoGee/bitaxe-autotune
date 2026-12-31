@@ -1133,7 +1133,7 @@ class MinerTuner(threading.Thread):
         self._curve_identity_bound = True
         if self.curve.mac == mac:
             return
-        tail = mac[-4:].upper()
+        tail = "****"  # constant: no MAC-derived value may reach logs (CodeQL #7/#9)
         if self.curve.mac is None:
             previous = find_curve_by_mac(self._curve_dir, mac)
             if previous and os.path.abspath(previous) != os.path.abspath(
@@ -1166,7 +1166,7 @@ class MinerTuner(threading.Thread):
         self.alerter.alert(
             self.cfg["name"], "curve_mac_conflict",
             f"curve file {os.path.basename(self.curve.path)} is bound to "
-            f"another card (…{self.curve.mac[-4:].upper()}) but this miner "
+            f"another card (…{tail}) but this miner "
             f"is …{tail}; nothing was overwritten, the learned curve is "
             "disabled for this session - rename the miner or the file to "
             "separate the two cards", level="ERROR")
