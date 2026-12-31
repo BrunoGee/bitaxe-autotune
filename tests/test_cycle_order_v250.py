@@ -18,15 +18,15 @@ golden la démontre :
     identité de courve (passifs ici) ;
  4. restauration après redémarrage : _restore_start_after_restart
     ré-applique la paire start AVANT toute adoption ou sonde (cycle 9) ;
- 5. enveloppe validée : _check_validated rejette la paire externe hors
-    enveloppe AVANT la sûreté (cycle 3 : 900/1210 + surchauffe en même
-    temps, l'enveloppe gagne) ;
- 6. sync paire validée/efficacité (la paire rapportée correspond à la
-    cible interne : silence) ;
- 7. sûreté : _check_safety, plafonds durs dans l'ordre température ->
-    VR -> puissance (cycles 4 et 5) ;
+ 5. sûreté : _check_safety, plafonds durs dans l'ordre température ->
+    VR -> puissance (cycles 3, 4 et 5) ;
+ 6. enveloppe validée : _check_validated ne rejette la paire externe
+    hors enveloppe que si la sûreté n'a pas agi (cycle 3 : 900/1210 +
+    surchauffe en même temps, la sûreté gagne), puis sync paire
+    validée/efficacité ;
+ 7. hang : _check_hang, le gel persistant demande un restart au cycle 8 ;
  8. rejets : _check_rejects, signal PUR évalué dans le MÊME cycle que
-    l'action de l'enveloppe (cycle 3 : reject_rate après le PATCH sûr) ;
+    l'action de sûreté (cycle 3 : reject_rate après le PATCH protecteur) ;
  9. protections puis fan : _protective_checks (rien à faire ici) ;
 10. efficacité/sonde : _fan_evaluate + _tuning_step ne courent qu'aucun
     chien de garde n'a agi (la sonde du cycle 2 est la dernière décision
@@ -79,8 +79,8 @@ BASE_MINER = {
 #   r5  cycle 3 : SIMULTANÉ : paire externe 900/1210 (hors enveloppe) +
 #       chip 70 °C (>= 66) + VR 90 °C (>= 85) + 45 W (>= 40) + hashrate
 #       gelé + 30 parts rejetées sur 100 ;
-#   r6  cycle 4 : la carte est sur la paire sûre 525/1150, la surchauffe
-#       chip persiste (70 °C) -> recul protecteur ;
+#   r6  cycle 4 : la carte est sur la paire du premier recul 600/1180,
+#       la surchauffe chip persiste (70 °C) -> nouveau recul protecteur ;
 #   r7  cycle 5 : chip revenu normal, VR rouge persiste (90 °C) ;
 #   r8  cycle 6 : tout normal, hashrate gelé (fenêtre post-recul 1/2) ;
 #   r9  cycle 7 : hashrate gelé (fenêtre 2/2 -> re-baseline ; la sonde
@@ -220,23 +220,22 @@ GOLDEN = [
     ("alert", "performance_baseline", "INFO"),
     ("alert", "performance_non_conform", "WARN"),
     ("patch", 1200.0, 625.0),
-    # cycle 3 SIMULTANÉ : l'enveloppe validée gagne sur la sûreté
-    # (point 5 avant point 7) : PATCH du couple sûr, puis le signal
-    # PUR de rejets dans le même cycle (point 8 après l'action)
-    ("patch", 1150.0, 525.0),
-    ("alert", "safe_mode", "WARN"),
-    ("alert", "validated_range", "WARN"),
-    ("alert", "reject_rate", "WARN"),
-    # cycle 4 : sûreté, plafond dur chip d'abord (température avant
-    # VR avant puissance) : recul protecteur 500/1150
-    ("patch", 1150.0, 500.0),
+    # cycle 3 SIMULTANÉ : la sûreté gagne sur l'enveloppe validée
+    # (point 5 avant point 6) : recul protecteur 600/1180 calculé sur
+    # la paire rapportée, sans preset safe qui pourrait remonter la
+    # paire, puis le signal PUR de rejets dans le même cycle (point 8)
+    ("patch", 1180.0, 600.0),
     ("alert", "overtemp", "WARN"),
-    # cycle 5 : le plafond dur VR à son tour : recul 475/1150
-    ("patch", 1150.0, 475.0),
+    ("alert", "reject_rate", "WARN"),
+    # cycle 4 : la surchauffe chip persiste : nouveau recul 575/1160
+    ("patch", 1160.0, 575.0),
+    ("alert", "overtemp", "WARN"),
+    # cycle 5 : le plafond dur VR à son tour : recul 550/1150
+    ("patch", 1150.0, 550.0),
     ("alert", "vr_overtemp", "WARN"),
     # cycle 7 : les reculs protecteurs ont invalidé la mesure ; la
     # fenêtre se re-mesure sur les lectures gelées et re-certifie une
-    # baseline (475/1150). La sonde de montée est bloquée par la garde
+    # baseline (550/1150). La sonde de montée est bloquée par la garde
     # de reprise VR (resume_stability_s non écoulé) : aucun PATCH.
     ("alert", "performance_baseline", "INFO"),
     # cycle 8 : hang (3 lectures gelées, confirmation désactivée) :
@@ -276,26 +275,32 @@ class TestCycleOrderGolden(unittest.TestCase):
                     return i
             self.fail(f"événement absent : {kind} {detail}")
 
-        # point 5 avant point 7 : l'enveloppe validée est traitée avant
-        # la sûreté quand les deux sont vraies en même temps.
-        self.assertLess(idx("alert", "validated_range"),
+        # point 5 avant point 6 : la sûreté est traitée avant l'enveloppe
+        # validée quand les deux sont vraies en même temps, sans preset
+        # safe qui pourrait remonter la paire pendant la surchauffe.
+        alert_codes = [e[1] for e in events if e[0] == "alert"]
+        self.assertNotIn("validated_range", alert_codes)
+        self.assertNotIn("safe_mode", alert_codes)
+        self.assertLess(idx("patch", (1180.0, 600.0)),
                         idx("alert", "overtemp"))
-        # point 7 : dans la sûreté, plafond dur chip avant plafond dur VR.
-        self.assertLess(idx("alert", "overtemp"),
-                        idx("alert", "vr_overtemp"))
-        # point 7 avant le hang : la protection thermique précède le
+        # point 5 : dans la sûreté, plafond dur chip avant plafond dur VR.
+        first_overtemp = idx("alert", "overtemp")
+        second_overtemp = events.index(
+            ("alert", "overtemp", "WARN"), first_overtemp + 1)
+        self.assertLess(second_overtemp, idx("alert", "vr_overtemp"))
+        # point 5 avant le hang : la protection thermique précède le
         # chien de garde de gel.
         self.assertLess(idx("alert", "vr_overtemp"), idx("alert", "hang"))
         # point 8 : le signal de rejets est évalué dans le même cycle que
         # l'action, après elle, et avant toute action du cycle suivant.
         self.assertGreater(idx("alert", "reject_rate"),
-                            idx("patch", (1150.0, 525.0)))
+                            idx("patch", (1180.0, 600.0)))
         self.assertLess(idx("alert", "reject_rate"),
-                        idx("patch", (1150.0, 500.0)))
+                        idx("patch", (1160.0, 575.0)))
         # point 10 : la sonde de montée est la dernière décision de son
         # cycle ; la décision suivante appartient au cycle d'après.
         self.assertLess(idx("patch", (1200.0, 625.0)),
-                        idx("patch", (1150.0, 525.0)))
+                        idx("patch", (1180.0, 600.0)))
         # point 2/4 : la restauration suit immédiatement la confirmation
         # du redémarrage ; le PATCH juste après le POST de restart est
         # la paire start, jamais autre chose.
