@@ -11,7 +11,7 @@ from logging.handlers import RotatingFileHandler
 
 from . import __version__
 from .alerts import (Alerter, assign_prefixes, get_catalog,
-                     read_alerts_state)
+                     read_alerts_state, _mask_webhook_url)
 from .config import load_config, write_public_config
 from .status import format_simple_status
 from .tuner import MinerTuner
@@ -35,7 +35,7 @@ def _setup_logging(global_cfg):
 def _log_config_warnings(cfg):
     logger = logging.getLogger("config")
     for warning in cfg["warnings"]:
-        logger.warning("%s", warning)
+        logger.warning("%s", _mask_webhook_url(warning))
 
 
 def _check_tuner_updated(alerter, version):

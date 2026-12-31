@@ -495,7 +495,7 @@ def probe_webhook(url, timeout=10):
     """
     host = urllib.parse.urlparse(url).netloc.lower()
     text = "bitaxe-autotune wizard: webhook test OK"
-    if "api.telegram.org" in host:
+    if host == "api.telegram.org":
         parsed = urllib.parse.urlparse(url)
         chat_id = (urllib.parse.parse_qs(parsed.query)
                    .get("chat_id") or [None])[0]
@@ -503,7 +503,7 @@ def probe_webhook(url, timeout=10):
             return False, "the Telegram URL has no ?chat_id=..."
         target = urllib.parse.urlunparse(parsed._replace(query=""))
         payload = {"chat_id": chat_id, "text": text}
-    elif "discord.com" in host or "discordapp.com" in host:
+    elif host in ("discord.com", "discordapp.com"):
         target, payload = url, {"content": text}
     else:
         target, payload = url, {"text": text,
@@ -518,7 +518,7 @@ def probe_webhook(url, timeout=10):
         return False, f"HTTP {err.code} from the webhook"
     except (OSError, ValueError) as err:
         return False, f"{type(err).__name__}: {err}"
-    if "api.telegram.org" in host:
+    if host == "api.telegram.org":
         try:
             if json.loads(body).get("ok"):
                 return True, ""
